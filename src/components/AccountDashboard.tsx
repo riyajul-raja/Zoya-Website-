@@ -68,9 +68,6 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
   const [revealError, setRevealError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
 
-  const [loggingOutLicense, setLoggingOutLicense] = useState(false);
-  const [logoutLicenseError, setLogoutLicenseError] = useState<string | null>(null);
-
   const shouldReduceMotion = useReducedMotion();
 
   useEffect(() => {
@@ -114,7 +111,6 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
         setLicenseSummary(data.licenseSummary);
         setRevealedKey(null);
         setRevealError(null);
-        setLogoutLicenseError(null);
       } catch {
         setError('Network error while loading your Zoyalive account. Please check your connection.');
       } finally {
@@ -186,58 +182,6 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
       window.setTimeout(() => setCopiedKey(false), 2000);
     } catch {
       // Clipboard API unavailable
-    }
-  };
-
-  const handleLogoutLicense = async () => {
-    const license = licenseSummary?.license;
-    if (!license || loggingOutLicense || signingOut) return;
-
-    setLoggingOutLicense(true);
-    setLogoutLicenseError(null);
-
-    try {
-      const res = await fetch('/api/account/license/logout', {
-        method: 'POST',
-        credentials: 'include',
-        cache: 'no-store',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({ licenseId: license.id }),
-      });
-
-      if (res.status === 401) {
-        setRevealedKey(null);
-        setRevealError(null);
-        setCopiedKey(false);
-        onSessionExpired();
-        return;
-      }
-
-      const data = (await res.json().catch(() => ({}))) as {
-        success?: boolean;
-        error?: string;
-      };
-
-      if (!res.ok || !data.success) {
-        setLogoutLicenseError(
-          data.error || 'Unable to log out of your license session right now. Please try again.'
-        );
-        return;
-      }
-
-      setRevealedKey(null);
-      setRevealError(null);
-      setCopiedKey(false);
-      await onSignOut();
-    } catch {
-      setLogoutLicenseError(
-        'Network error while logging out of your license session. Please check your connection and try again.'
-      );
-    } finally {
-      setLoggingOutLicense(false);
     }
   };
 
@@ -480,23 +424,6 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                   )}
                 </dl>
               </div>
-
-              {/* Account Management Actions */}
-              <div className="mt-6 pt-5 border-t border-pink-100 flex flex-col sm:flex-row gap-2.5">
-                <button
-                  type="button"
-                  onClick={handleSignOutClick}
-                  disabled={signingOut}
-                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl text-sm font-semibold text-zinc-800 bg-white hover:bg-rose-50 hover:text-rose-700 border border-pink-200/80 hover:border-rose-200 transition-colors cursor-pointer disabled:opacity-60"
-                >
-                  {signingOut ? (
-                    <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <LogOut className="w-4 h-4" aria-hidden="true" />
-                  )}
-                  <span>Sign Out of Zoyalive</span>
-                </button>
-              </div>
             </section>
 
             {/* 2. License Management Card */}
@@ -603,32 +530,7 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                           <Smartphone className="w-4 h-4 text-pink-600" aria-hidden="true" />
                           <span>Device Activation</span>
                         </div>
-
-                        <button
-                          type="button"
-                          onClick={handleLogoutLicense}
-                          disabled={loggingOutLicense || signingOut}
-                          data-testid="logout-license-button"
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold text-rose-700 bg-white hover:bg-rose-50 border border-rose-200/90 transition-colors cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed"
-                        >
-                          {loggingOutLicense ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                          ) : (
-                            <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                          )}
-                          <span>Logout License</span>
-                        </button>
                       </div>
-
-                      {logoutLicenseError && (
-                        <div
-                          role="alert"
-                          className="rounded-xl bg-rose-50/95 border border-rose-200 p-3 flex items-start gap-2 text-xs text-rose-800"
-                        >
-                          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
-                          <span>{logoutLicenseError}</span>
-                        </div>
-                      )}
 
                       {licenseSummary.license.linkedDevice ? (
                         <div className="space-y-3">

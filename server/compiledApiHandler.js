@@ -2724,9 +2724,6 @@ async function getAllLicenses() {
     );
     return all;
   }
-  if (allLicensesCache && Date.now() - allLicensesCache.cachedAt < CACHE_TTL_MS) {
-    return allLicensesCache.data;
-  }
   assertStorageAvailable();
   try {
     const docs = await serverGetCollectionDocs("licenses");
@@ -2758,10 +2755,6 @@ async function getLicenseById(id) {
   if (useInMemoryStoreForTesting) {
     assertStorageAvailable();
     return inMemoryTestStore.get(cleanId) || null;
-  }
-  const cached = idToLicenseCache.get(cleanId);
-  if (cached && Date.now() - cached.cachedAt < CACHE_TTL_MS) {
-    return cached.data;
   }
   assertStorageAvailable();
   try {
@@ -4185,23 +4178,33 @@ async function logoutLicenseForUser(licenseId, user) {
 }
 var CANONICAL_OWNER_EMAIL = "riyajulansari113b@gmail.com";
 var CANONICAL_OWNER_DEVICE_MODEL = "Realme P1 5G";
+function normalizeCanonicalOwnerDeviceModel(rawModel) {
+  const trimmed = typeof rawModel === "string" ? rawModel.trim().replace(/\s+/g, " ") : "";
+  if (!trimmed) return "";
+  if (trimmed === CANONICAL_OWNER_DEVICE_MODEL || /^(?:realme\s+)?RMX3870$/i.test(trimmed)) {
+    return CANONICAL_OWNER_DEVICE_MODEL;
+  }
+  return trimmed;
+}
 function extractVerifiedUnboundDeviceFromAudit(record, expectedDeviceId) {
   const entries = Array.isArray(record.auditLog) ? [...record.auditLog].reverse() : [];
   const patterns = [
     /Released from (.+?) \(([^()]+)\)\./i,
-    /permanently bound to (.+?) \(([^()]+)\)\./i
+    /permanently bound to (.+?) \(([^()]+)\)\./i,
+    /Verified owner device binding restored to (.+?) \(([^()]+)\)/i
   ];
   for (const entry of entries) {
     const details = typeof entry?.details === "string" ? entry.details : "";
     for (const regex of patterns) {
       const match = details.match(regex);
       if (match) {
-        const model = match[1]?.trim() || "";
+        const rawModel = match[1]?.trim() || "";
         const id = match[2]?.trim() || "";
-        if (id === expectedDeviceId && model.length >= 2) {
+        if (id === expectedDeviceId && rawModel.length >= 2) {
           return {
             deviceId: id,
-            deviceModel: model
+            deviceModel: normalizeCanonicalOwnerDeviceModel(rawModel),
+            rawDeviceModel: rawModel
           };
         }
       }

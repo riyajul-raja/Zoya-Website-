@@ -927,7 +927,7 @@ async function runTests() {
     setLicenseFcmSenderForTesting(null);
     console.log('PASS 12: Disabled HTTP unbind sends zero FCM events, while underlying unbind dispatches post-commit FCM notification with deviceId, unique eventId & bindingVersion.');
 
-    // 13. Narrowly Scoped Correction: User Dashboard Unbind Removal, Logout License Semantics & Verified Owner Device Restoration
+    // 13. Narrowly Scoped Correction: User Dashboard Logout Cleanup, Single Sign Out Control & Verified Owner Device Restoration
     resetRateLimits();
     const dashboardSource = fs.readFileSync(
       path.resolve(process.cwd(), 'src/components/AccountDashboard.tsx'),
@@ -945,13 +945,29 @@ async function runTests() {
     );
     assert.equal(
       dashboardSource.includes('Logout License'),
-      true,
-      'User AccountDashboard.tsx must expose the Logout License action'
+      false,
+      'User AccountDashboard.tsx must NOT display any Logout License button in Device Activation'
+    );
+    assert.equal(
+      dashboardSource.includes('handleLogoutLicense'),
+      false,
+      'User AccountDashboard.tsx must NOT retain the handleLogoutLicense frontend handler'
     );
     assert.equal(
       dashboardSource.includes('/api/account/license/logout'),
-      true,
-      'User AccountDashboard.tsx must invoke /api/account/license/logout'
+      false,
+      'User AccountDashboard.tsx must NOT invoke /api/account/license/logout'
+    );
+    assert.equal(
+      dashboardSource.includes('Sign Out of Zoyalive'),
+      false,
+      'User AccountDashboard.tsx must NOT display the duplicate Sign Out of Zoyalive button'
+    );
+    const signOutButtonMatches = dashboardSource.match(/<span>Sign Out<\/span>/g) || [];
+    assert.equal(
+      signOutButtonMatches.length,
+      1,
+      'User AccountDashboard.tsx must expose exactly ONE Sign Out control (the top-right header Sign Out button)'
     );
 
     const adminManagerSource = fs.readFileSync(
@@ -984,6 +1000,27 @@ async function runTests() {
         adminManagerSource.includes("openActionConfirmDialog('revoke', selectedLicense)"),
       true,
       'All three Admin License Management actions must open the confirmation dialog before executing'
+    );
+    assert.equal(
+      adminManagerSource.includes('setSelectedLicenseId(loadedLicenses[0].id)'),
+      false,
+      'Admin LicenseManager.tsx must NOT auto-select the first license on page load'
+    );
+    assert.equal(
+      adminManagerSource.includes('{selectedLicense && (') &&
+        adminManagerSource.includes('data-testid="license-record-details-card"') &&
+        adminManagerSource.includes('data-testid="close-license-details-button"') &&
+        adminManagerSource.includes('<span>Close Details</span>'),
+      true,
+      'Admin LicenseManager.tsx must keep LICENSE RECORD DETAILS card hidden until a license is selected and provide a Close Details control'
+    );
+    const unbindIdx = adminManagerSource.indexOf('<span>Unbind / Rebind</span>');
+    const restoreIdx = adminManagerSource.indexOf('<span>Restore Owner Device (Realme P1 5G)</span>');
+    const revokeIdx = adminManagerSource.indexOf('<span>Revoke License</span>');
+    assert.equal(
+      unbindIdx > 0 && restoreIdx > unbindIdx && revokeIdx > restoreIdx,
+      true,
+      'Admin LicenseManager.tsx must render Unbind / Rebind and Restore Owner Device (Realme P1 5G) above Revoke License'
     );
 
     // Create owner account & active Realme P1 5G license
@@ -1150,12 +1187,65 @@ async function runTests() {
     assert.equal(differentDeviceAfterLogout.statusCode, 403, 'Different device must still be blocked after Logout License');
     assert.equal(differentDeviceAfterLogout.json?.code, 'DEVICE_MISMATCH');
 
+    // Verify top-right "Sign Out" control (POST /api/auth/logout) logs out ONLY the website session and leaves license binding untouched
+    const { signedCookie: ownerCookieVal2 } = await createUserSession(
+      ownerUser,
+      fakeReq,
+      process.env.SESSION_SECRET!
+    );
+    const ownerCookie2 = `${USER_SESSION_COOKIE_NAME}=${ownerCookieVal2}`;
+    const beforeWebsiteSignOutDoc = JSON.parse(
+      JSON.stringify(collections.get('licenses')?.get(ownerLicId))
+    );
+    const topRightSignOutRes = await invokeApi({
+      method: 'POST',
+      url: '/api/auth/logout',
+      headers: {
+        cookie: ownerCookie2,
+        origin: 'https://zoyalive.vercel.app',
+      },
+    });
+    assert.equal(topRightSignOutRes.statusCode, 200);
+    assert.equal(topRightSignOutRes.json?.success, true);
+
+    const dashAfterTopRightSignOut = await invokeApi({
+      method: 'GET',
+      url: '/api/account/dashboard',
+      headers: { cookie: ownerCookie2 },
+    });
+    assert.equal(
+      dashAfterTopRightSignOut.statusCode,
+      401,
+      'Top-right Sign Out must invalidate the website dashboard session'
+    );
+    const afterWebsiteSignOutDoc = collections.get('licenses')?.get(ownerLicId);
+    assert.deepEqual(
+      afterWebsiteSignOutDoc,
+      beforeWebsiteSignOutDoc,
+      'Top-right Sign Out must NOT modify linkedDevice, bindingVersion, status, activation history, or auditLog'
+    );
+
     // Admin Unbind / Rebind still works, and verified Owner-Device Restoration is strictly restricted to verified identity
     const { rebindLicenseDeviceByAdmin, restoreOwnerDeviceBindingByAdmin } = await import(
       '../server/licenses'
     );
-    const { isEligibleForOwnerDeviceRestoration } = await import(
-      '../src/components/admin/LicenseManager'
+    const {
+      isEligibleForOwnerDeviceRestoration,
+      diagnoseOwnerDeviceRestorationEligibility,
+    } = await import('../src/components/admin/LicenseManager');
+
+    // Newly issued unactivated owner license without lastUnboundDeviceId must be diagnosed as ineligible without guessing
+    const neverActivatedOwnerDiagnosis = diagnoseOwnerDeviceRestorationEligibility({
+      ...(collections.get('licenses')?.get(ownerLicId) as any),
+      status: 'unactivated',
+      linkedDevice: null,
+      lastUnboundDeviceId: null,
+    });
+    assert.equal(neverActivatedOwnerDiagnosis.isCanonicalOwner, true);
+    assert.equal(neverActivatedOwnerDiagnosis.eligible, false);
+    assert.equal(
+      neverActivatedOwnerDiagnosis.reason.includes('lastUnboundDeviceId is not recorded'),
+      true
     );
 
     // While active and bound, owner license is NOT eligible for restoration button
@@ -1181,6 +1271,12 @@ async function runTests() {
         true,
         'Unbound canonical owner license with Realme P1 5G audit corroboration must be eligible for Restore Owner Device action'
       );
+      const eligibleDiagnosis = diagnoseOwnerDeviceRestorationEligibility(
+        adminUnbindOwner.license as any
+      );
+      assert.equal(eligibleDiagnosis.eligible, true);
+      assert.equal(eligibleDiagnosis.recordedLastUnboundDeviceId, realmeP1Device.deviceId);
+      assert.equal(eligibleDiagnosis.auditCorroboratedModel, 'Realme P1 5G');
     }
 
     // 7a. Arbitrary non-owner user license CANNOT use restoreOwnerDeviceBindingByAdmin or show the restoration UI button
@@ -1373,6 +1469,97 @@ async function runTests() {
     });
     assert.equal(httpAdminRevoke.statusCode, 200, 'HTTP Admin Revoke License action must succeed on Confirm');
     assert.equal(httpAdminRevoke.json?.license?.status, 'revoked');
+
+    // 7d-bis. Verify "realme RMX3870" (Android hardware identifier for Realme P1 5G) audit history normalization & restoration
+    const { normalizeCanonicalOwnerDeviceModel } = await import(
+      '../src/components/admin/LicenseManager'
+    );
+    assert.equal(normalizeCanonicalOwnerDeviceModel('realme RMX3870'), 'Realme P1 5G');
+    assert.equal(normalizeCanonicalOwnerDeviceModel('RMX3870'), 'Realme P1 5G');
+    assert.equal(normalizeCanonicalOwnerDeviceModel('Realme P1 5G'), 'Realme P1 5G');
+    assert.equal(normalizeCanonicalOwnerDeviceModel('realme RMX3871'), 'realme RMX3871');
+    assert.equal(normalizeCanonicalOwnerDeviceModel('Nothing Phone (2)'), 'Nothing Phone (2)');
+
+    // Create a second owner license activated with Android raw model "realme RMX3870", unbind it, and restore it
+    const ownerRmxLicCreate = await createLifetimeLicense(
+      {
+        customerName: 'Riyajul Ansari',
+        customerEmail: 'riyajulansari113b@gmail.com',
+        licenseType: 'Lifetime',
+      },
+      adminUser
+    );
+    assert.equal(ownerRmxLicCreate.success, true);
+    const ownerRmxLicId = ownerRmxLicCreate.success ? ownerRmxLicCreate.license.id : '';
+    const ownerRmxLicKey = ownerRmxLicCreate.success ? ownerRmxLicCreate.generatedKey : '';
+    const rmx3870AndroidDevice = {
+      deviceId: 'android_rmx3870_owner_hardware_id_01',
+      deviceModel: 'realme RMX3870',
+      androidVersion: 'Android 14',
+      appVersion: '2.7.0',
+    };
+
+    const actOwnerRmx = await invokeApi({
+      method: 'POST',
+      url: '/api/licenses/activate',
+      body: { licenseKey: ownerRmxLicKey, deviceInfo: rmx3870AndroidDevice },
+    });
+    assert.equal(actOwnerRmx.statusCode, 200);
+    assert.equal(actOwnerRmx.json?.license?.linkedDevice?.deviceModel, 'realme RMX3870');
+
+    const unbindOwnerRmx = await rebindLicenseDeviceByAdmin(
+      ownerRmxLicId,
+      { reason: 'Unbind realme RMX3870 to test hardware model normalization' },
+      adminUser
+    );
+    assert.equal(unbindOwnerRmx.success, true);
+    if (unbindOwnerRmx.success) {
+      assert.equal(unbindOwnerRmx.license.status, 'unactivated');
+      assert.equal(unbindOwnerRmx.license.lastUnboundDeviceId, rmx3870AndroidDevice.deviceId);
+      const rmxDiagnosis = diagnoseOwnerDeviceRestorationEligibility(unbindOwnerRmx.license as any);
+      assert.equal(rmxDiagnosis.isCanonicalOwner, true);
+      assert.equal(
+        rmxDiagnosis.eligible,
+        true,
+        'Owner license with "realme RMX3870" audit entry must be eligible for Restore Owner Device (Realme P1 5G)'
+      );
+      assert.equal(rmxDiagnosis.auditCorroboratedModel, 'Realme P1 5G');
+      assert.equal(rmxDiagnosis.rawAuditDeviceModel, 'realme RMX3870');
+      assert.equal(isEligibleForOwnerDeviceRestoration(unbindOwnerRmx.license as any), true);
+    }
+
+    const httpAdminRestoreRmx = await invokeApi({
+      method: 'POST',
+      url: `/api/admin/licenses/${ownerRmxLicId}`,
+      headers: {
+        authorization: `Bearer ${adminSessionToken}`,
+        origin: 'https://zoyalive.vercel.app',
+      },
+      body: {
+        action: 'restore_device',
+        deviceId: rmx3870AndroidDevice.deviceId,
+        expectedDeviceModel: 'Realme P1 5G',
+        reason: 'Restored verified owner Realme P1 5G (realme RMX3870) device binding',
+      },
+    });
+    assert.equal(
+      httpAdminRestoreRmx.statusCode,
+      200,
+      'Backend restore_device must accept audit-corroborated "realme RMX3870" as canonical owner Realme P1 5G'
+    );
+    assert.equal(httpAdminRestoreRmx.json?.license?.status, 'active');
+    assert.equal(
+      httpAdminRestoreRmx.json?.license?.linkedDevice?.deviceId,
+      rmx3870AndroidDevice.deviceId
+    );
+    assert.equal(httpAdminRestoreRmx.json?.license?.linkedDevice?.deviceModel, 'Realme P1 5G');
+    assert.equal(
+      httpAdminRestoreRmx.json?.license?.auditLog?.some((e: any) =>
+        String(e.details || '').includes('realme RMX3870')
+      ),
+      true,
+      'Original "realme RMX3870" audit entries must be preserved intact'
+    );
 
     // 7e. Verify server/compiledApiHandler.js accurately reflects latest source implementations
     const compiledBundleSource = fs.readFileSync(

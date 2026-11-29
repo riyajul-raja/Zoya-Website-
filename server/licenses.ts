@@ -592,10 +592,6 @@ export async function getAllLicenses(): Promise<LicenseRecord[]> {
     return all;
   }
 
-  if (allLicensesCache && Date.now() - allLicensesCache.cachedAt < CACHE_TTL_MS) {
-    return allLicensesCache.data;
-  }
-
   assertStorageAvailable();
 
   try {
@@ -634,11 +630,6 @@ export async function getLicenseById(id: string): Promise<LicenseRecord | null> 
   if (useInMemoryStoreForTesting) {
     assertStorageAvailable();
     return inMemoryTestStore.get(cleanId) || null;
-  }
-
-  const cached = idToLicenseCache.get(cleanId);
-  if (cached && Date.now() - cached.cachedAt < CACHE_TTL_MS) {
-    return cached.data;
   }
 
   assertStorageAvailable();
@@ -2799,6 +2790,28 @@ export async function logoutLicenseForUser(
 
 export const CANONICAL_OWNER_EMAIL = 'riyajulansari113b@gmail.com';
 export const CANONICAL_OWNER_DEVICE_MODEL = 'Realme P1 5G';
+export const CANONICAL_OWNER_HARDWARE_MODEL_CODE = 'RMX3870';
+
+/**
+ * Normalizes the verified Android hardware model identifier for the canonical owner's
+ * Realme P1 5G (`"realme RMX3870"`, `"RMX3870"`, or `"Realme P1 5G"`) to the canonical
+ * display name `"Realme P1 5G"`.
+ *
+ * On Android (`Build.MANUFACTURER` + " " + `Build.MODEL`), Realme P1 5G reports `"realme RMX3870"`
+ * (corroborated by the existing repository device identifier `android_realme_p1_5g_rmx3870_verified_01`).
+ * All other model strings are returned unchanged so non-matching models still fail validation.
+ */
+export function normalizeCanonicalOwnerDeviceModel(rawModel: string | null | undefined): string {
+  const trimmed = typeof rawModel === 'string' ? rawModel.trim().replace(/\s+/g, ' ') : '';
+  if (!trimmed) return '';
+  if (
+    trimmed === CANONICAL_OWNER_DEVICE_MODEL ||
+    /^(?:realme\s+)?RMX3870$/i.test(trimmed)
+  ) {
+    return CANONICAL_OWNER_DEVICE_MODEL;
+  }
+  return trimmed;
+}
 
 export interface RestoreOwnerDeviceBindingInput {
   deviceId?: unknown;
@@ -2833,11 +2846,12 @@ export type RestoreOwnerDeviceBindingResult =
 function extractVerifiedUnboundDeviceFromAudit(
   record: LicenseRecord,
   expectedDeviceId: string
-): { deviceId: string; deviceModel: string } | null {
+): { deviceId: string; deviceModel: string; rawDeviceModel: string } | null {
   const entries = Array.isArray(record.auditLog) ? [...record.auditLog].reverse() : [];
   const patterns = [
     /Released from (.+?) \(([^()]+)\)\./i,
     /permanently bound to (.+?) \(([^()]+)\)\./i,
+    /Verified owner device binding restored to (.+?) \(([^()]+)\)/i,
   ];
 
   for (const entry of entries) {
@@ -2845,12 +2859,13 @@ function extractVerifiedUnboundDeviceFromAudit(
     for (const regex of patterns) {
       const match = details.match(regex);
       if (match) {
-        const model = match[1]?.trim() || '';
+        const rawModel = match[1]?.trim() || '';
         const id = match[2]?.trim() || '';
-        if (id === expectedDeviceId && model.length >= 2) {
+        if (id === expectedDeviceId && rawModel.length >= 2) {
           return {
             deviceId: id,
-            deviceModel: model,
+            deviceModel: normalizeCanonicalOwnerDeviceModel(rawModel),
+            rawDeviceModel: rawModel,
           };
         }
       }

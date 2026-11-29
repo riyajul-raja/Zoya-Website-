@@ -30,8 +30,150 @@ import type {
 
 export const CANONICAL_OWNER_EMAIL = 'riyajulansari113b@gmail.com';
 export const CANONICAL_OWNER_DEVICE_MODEL = 'Realme P1 5G';
+export const CANONICAL_OWNER_HARDWARE_MODEL_CODE = 'RMX3870';
+
+/**
+ * Normalizes the verified Android hardware model identifier for the canonical owner's
+ * Realme P1 5G (`"realme RMX3870"`, `"RMX3870"`, or `"Realme P1 5G"`) to `"Realme P1 5G"`.
+ * All other model strings are returned unchanged.
+ */
+export function normalizeCanonicalOwnerDeviceModel(rawModel: string | null | undefined): string {
+  const trimmed = typeof rawModel === 'string' ? rawModel.trim().replace(/\s+/g, ' ') : '';
+  if (!trimmed) return '';
+  if (
+    trimmed === CANONICAL_OWNER_DEVICE_MODEL ||
+    /^(?:realme\s+)?RMX3870$/i.test(trimmed)
+  ) {
+    return CANONICAL_OWNER_DEVICE_MODEL;
+  }
+  return trimmed;
+}
 
 export type AdminLicenseConfirmAction = 'rebind' | 'revoke' | 'restore_device';
+
+export interface OwnerDeviceRestorationDiagnosis {
+  isCanonicalOwner: boolean;
+  eligible: boolean;
+  reason: string;
+  recordedLastUnboundDeviceId: string | null;
+  auditCorroboratedModel: string | null;
+  rawAuditDeviceModel?: string | null;
+}
+
+/**
+ * Inspects a license record and returns a detailed read-only diagnosis of whether
+ * it satisfies every security condition for "Restore Owner Device (Realme P1 5G)".
+ */
+export function diagnoseOwnerDeviceRestorationEligibility(
+  lic: LicenseRecord | null | undefined
+): OwnerDeviceRestorationDiagnosis {
+  if (!lic) {
+    return {
+      isCanonicalOwner: false,
+      eligible: false,
+      reason: 'No license selected.',
+      recordedLastUnboundDeviceId: null,
+      auditCorroboratedModel: null,
+      rawAuditDeviceModel: null,
+    };
+  }
+
+  const isCanonicalOwner =
+    (lic.customerEmail || '').trim().toLowerCase() === CANONICAL_OWNER_EMAIL;
+  if (!isCanonicalOwner) {
+    return {
+      isCanonicalOwner: false,
+      eligible: false,
+      reason: 'License does not belong to the canonical owner account.',
+      recordedLastUnboundDeviceId: null,
+      auditCorroboratedModel: null,
+      rawAuditDeviceModel: null,
+    };
+  }
+
+  if (lic.status === 'revoked') {
+    return {
+      isCanonicalOwner: true,
+      eligible: false,
+      reason: 'License is revoked.',
+      recordedLastUnboundDeviceId: null,
+      auditCorroboratedModel: null,
+      rawAuditDeviceModel: null,
+    };
+  }
+
+  if (lic.linkedDevice && lic.linkedDevice.deviceId) {
+    return {
+      isCanonicalOwner: true,
+      eligible: false,
+      reason: `License is already actively bound to ${lic.linkedDevice.deviceModel} (${lic.linkedDevice.deviceId}).`,
+      recordedLastUnboundDeviceId: null,
+      auditCorroboratedModel: lic.linkedDevice.deviceModel || null,
+      rawAuditDeviceModel: lic.linkedDevice.deviceModel || null,
+    };
+  }
+
+  const lastUnboundId =
+    typeof lic.lastUnboundDeviceId === 'string' ? lic.lastUnboundDeviceId.trim() : '';
+  if (!lastUnboundId) {
+    return {
+      isCanonicalOwner: true,
+      eligible: false,
+      reason:
+        'Restore Owner Device (Realme P1 5G) is unavailable because lastUnboundDeviceId is not recorded on this license document (the license has no recorded previous device unbind to restore).',
+      recordedLastUnboundDeviceId: null,
+      auditCorroboratedModel: null,
+      rawAuditDeviceModel: null,
+    };
+  }
+
+  const entries = Array.isArray(lic.auditLog) ? [...lic.auditLog].reverse() : [];
+  const patterns = [
+    /Released from (.+?) \(([^()]+)\)\./i,
+    /permanently bound to (.+?) \(([^()]+)\)\./i,
+    /Verified owner device binding restored to (.+?) \(([^()]+)\)/i,
+  ];
+
+  let mismatchedModelFound: string | null = null;
+  for (const entry of entries) {
+    const details = typeof entry?.details === 'string' ? entry.details : '';
+    for (const regex of patterns) {
+      const match = details.match(regex);
+      if (match) {
+        const rawModel = match[1]?.trim() || '';
+        const normalizedModel = normalizeCanonicalOwnerDeviceModel(rawModel);
+        const id = match[2]?.trim() || '';
+        if (id === lastUnboundId) {
+          if (normalizedModel === CANONICAL_OWNER_DEVICE_MODEL) {
+            return {
+              isCanonicalOwner: true,
+              eligible: true,
+              reason:
+                rawModel !== CANONICAL_OWNER_DEVICE_MODEL
+                  ? `Eligible to restore verified ${CANONICAL_OWNER_DEVICE_MODEL} (${rawModel} · ${lastUnboundId}).`
+                  : `Eligible to restore verified ${CANONICAL_OWNER_DEVICE_MODEL} (${lastUnboundId}).`,
+              recordedLastUnboundDeviceId: lastUnboundId,
+              auditCorroboratedModel: CANONICAL_OWNER_DEVICE_MODEL,
+              rawAuditDeviceModel: rawModel,
+            };
+          }
+          mismatchedModelFound = rawModel;
+        }
+      }
+    }
+  }
+
+  return {
+    isCanonicalOwner: true,
+    eligible: false,
+    reason: mismatchedModelFound
+      ? `Restore Owner Device (Realme P1 5G) is unavailable because audit history for device ${lastUnboundId} recorded model "${mismatchedModelFound}" instead of "${CANONICAL_OWNER_DEVICE_MODEL}".`
+      : `Restore Owner Device (Realme P1 5G) is unavailable because immutable audit history does not contain a corroborating "${CANONICAL_OWNER_DEVICE_MODEL}" entry for device ${lastUnboundId}.`,
+    recordedLastUnboundDeviceId: lastUnboundId,
+    auditCorroboratedModel: mismatchedModelFound,
+    rawAuditDeviceModel: mismatchedModelFound,
+  };
+}
 
 /**
  * Determines whether a license record in the Admin Portal is eligible for the
@@ -39,38 +181,10 @@ export type AdminLicenseConfirmAction = 'rebind' | 'revoke' | 'restore_device';
  * - Must belong to the canonical owner account (`riyajulansari113b@gmail.com`)
  * - Must not be revoked and must not currently have an active bound device
  * - Must have a non-empty recorded `lastUnboundDeviceId`
- * - Must have immutable `auditLog` history corroborating `lastUnboundDeviceId` with model `"Realme P1 5G"`
+ * - Must have immutable `auditLog` history corroborating `lastUnboundDeviceId` with model `"Realme P1 5G"` (or verified hardware identifier `"realme RMX3870"` / `"RMX3870"`)
  */
 export function isEligibleForOwnerDeviceRestoration(lic: LicenseRecord | null | undefined): boolean {
-  if (!lic) return false;
-  if (lic.status === 'revoked') return false;
-  if (lic.linkedDevice && lic.linkedDevice.deviceId) return false;
-  if ((lic.customerEmail || '').trim().toLowerCase() !== CANONICAL_OWNER_EMAIL) return false;
-
-  const lastUnboundId =
-    typeof lic.lastUnboundDeviceId === 'string' ? lic.lastUnboundDeviceId.trim() : '';
-  if (!lastUnboundId) return false;
-
-  const entries = Array.isArray(lic.auditLog) ? [...lic.auditLog].reverse() : [];
-  const patterns = [
-    /Released from (.+?) \(([^()]+)\)\./i,
-    /permanently bound to (.+?) \(([^()]+)\)\./i,
-  ];
-
-  for (const entry of entries) {
-    const details = typeof entry?.details === 'string' ? entry.details : '';
-    for (const regex of patterns) {
-      const match = details.match(regex);
-      if (match) {
-        const model = match[1]?.trim() || '';
-        const id = match[2]?.trim() || '';
-        if (id === lastUnboundId && model === CANONICAL_OWNER_DEVICE_MODEL) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
+  return diagnoseOwnerDeviceRestorationEligibility(lic).eligible;
 }
 
 interface LicenseManagerProps {
@@ -169,9 +283,10 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
       if (data.stats) {
         setStats(data.stats);
       }
-      if (!selectedLicenseId && loadedLicenses.length > 0) {
-        setSelectedLicenseId(loadedLicenses[0].id);
-      }
+      // Keep details card hidden by default on page load; if a previously selected license no longer exists, clear selection
+      setSelectedLicenseId((prevId) =>
+        prevId && loadedLicenses.some((item) => item.id === prevId) ? prevId : null
+      );
     } catch (err: unknown) {
       setFetchError(err instanceof Error ? err.message : 'Unable to fetch licenses.');
     } finally {
@@ -475,7 +590,6 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
    */
   const handleToggleReveal = async (e: React.MouseEvent, lic: LicenseRecord) => {
     e.stopPropagation();
-    setSelectedLicenseId(lic.id);
     setActionFeedback(null);
 
     const isCurrentlyRevealed = Boolean(revealedKeyIds[lic.id]);
@@ -508,7 +622,6 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
    */
   const handleCopyRowKey = async (e: React.MouseEvent, lic: LicenseRecord) => {
     e.stopPropagation();
-    setSelectedLicenseId(lic.id);
     setActionFeedback(null);
 
     let fullKey = getFullKeyForLicense(lic);
@@ -534,6 +647,24 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
     setTimeout(() => {
       setCopiedRowId((prev) => (prev === lic.id ? null : prev));
     }, 2500);
+  };
+
+  /**
+   * Selects a license from the list and reveals its LICENSE RECORD DETAILS card below the list.
+   */
+  const handleSelectLicense = (licenseId: string) => {
+    setSelectedLicenseId(licenseId);
+    setActionFeedback(null);
+    closeActionConfirmDialog();
+  };
+
+  /**
+   * Closes/hides the LICENSE RECORD DETAILS card and clears the current license selection.
+   */
+  const handleCloseLicenseDetails = () => {
+    setSelectedLicenseId(null);
+    setActionFeedback(null);
+    closeActionConfirmDialog();
   };
 
   /**
@@ -641,6 +772,12 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
               : action === 'restore_device'
                 ? `Failed to restore owner device binding (${res.status}).`
                 : `Failed to revoke license (${res.status}).`)
+        );
+      }
+
+      if (data.license && typeof data.license === 'object' && data.license.id) {
+        setLicenses((prev) =>
+          prev.map((item) => (item.id === data.license.id ? (data.license as LicenseRecord) : item))
         );
       }
 
@@ -1002,10 +1139,10 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
         </form>
       </section>
 
-      {/* C. LICENSE DIRECTORY & DETAILS VIEW */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left Column: Search, Status Filter, and License List */}
-        <div className="lg:col-span-7 space-y-4">
+      {/* C. LICENSE DIRECTORY & ON-DEMAND DETAILS VIEW */}
+      <div className="space-y-6">
+        {/* License Directory: Search, Status Filter, and License List */}
+        <div className="space-y-4">
           <div className="p-4 rounded-2xl bg-[#071319] border border-slate-800 space-y-3">
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
               <div className="relative flex-1">
@@ -1078,11 +1215,8 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                 return (
                   <div
                     key={lic.id}
-                    onClick={() => {
-                      setSelectedLicenseId(lic.id);
-                      setActionFeedback(null);
-                      closeActionConfirmDialog();
-                    }}
+                    data-testid={`license-list-card-${lic.id}`}
+                    onClick={() => handleSelectLicense(lic.id)}
                     className={`p-4 rounded-xl border transition-all cursor-pointer ${
                       isSelected
                         ? 'bg-[#0b1f29] border-teal-400/60 shadow-[0_0_0_1px_rgba(45,212,191,0.2)]'
@@ -1192,10 +1326,18 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                           )}
                         </span>
                       </div>
-                      <span className="text-teal-400/90 inline-flex items-center gap-1 font-medium">
+                      <button
+                        type="button"
+                        data-testid={`inspect-details-button-${lic.id}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleSelectLicense(lic.id);
+                        }}
+                        className="text-teal-400/90 hover:text-teal-300 inline-flex items-center gap-1 font-medium cursor-pointer"
+                      >
                         <Eye className="w-3 h-3" />
                         <span>Inspect Details</span>
-                      </span>
+                      </button>
                     </div>
                   </div>
                 );
@@ -1204,320 +1346,351 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
           )}
         </div>
 
-        {/* Right Column: Selected License Details, Device Binding, Activation & Revocation */}
-        <div className="lg:col-span-5">
-          {selectedLicense ? (
-            <div className="p-4 sm:p-5 rounded-2xl bg-[#071319] border border-teal-500/30 space-y-4 sticky top-4">
-              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-800 pb-3">
-                <div>
-                  <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400 block mb-1">
-                    License Record Details
-                  </span>
-                  {(() => {
-                    const fullKey = getFullKeyForLicense(selectedLicense);
-                    const isRevealed = Boolean(revealedKeyIds[selectedLicense.id]);
-                    const displayedKey = isRevealed && fullKey ? fullKey : 'ZOYA-XXXX-XXXX-XXXX';
-                    return (
-                      <div className="flex items-center gap-1.5">
-                        <code className="font-mono text-base font-bold text-teal-300 tracking-wider">
-                          {displayedKey}
-                        </code>
+        {/* Selected License Details Card — Hidden by default; shown below the list ONLY when a license is selected */}
+        {selectedLicense && (
+          <div
+            data-testid="license-record-details-card"
+            className="p-4 sm:p-6 rounded-2xl bg-[#071319] border border-teal-500/30 space-y-4 animate-fade-in"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800 pb-3">
+              <div>
+                <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400 block mb-1">
+                  License Record Details
+                </span>
+                {(() => {
+                  const fullKey = getFullKeyForLicense(selectedLicense);
+                  const isRevealed = Boolean(revealedKeyIds[selectedLicense.id]);
+                  const displayedKey = isRevealed && fullKey ? fullKey : 'ZOYA-XXXX-XXXX-XXXX';
+                  return (
+                    <div className="flex items-center gap-1.5">
+                      <code className="font-mono text-base font-bold text-teal-300 tracking-wider">
+                        {displayedKey}
+                      </code>
 
-                        {/* Eye Icon */}
-                        <button
-                          type="button"
-                          onClick={(e) => handleToggleReveal(e, selectedLicense)}
-                          disabled={Boolean(loadingKeyIds[selectedLicense.id])}
-                          aria-label={isRevealed ? 'Hide license key' : 'Reveal license key'}
-                          title={
-                            loadingKeyIds[selectedLicense.id]
-                              ? 'Decrypting license key...'
-                              : isRevealed
-                                ? 'Hide license key'
-                                : 'Reveal complete license key'
-                          }
-                          className={`p-1 rounded-md transition-colors cursor-pointer shrink-0 disabled:opacity-60 ${
-                            isRevealed
-                              ? 'text-teal-300 bg-teal-500/20 hover:bg-teal-500/30'
-                              : 'text-slate-400 hover:text-teal-300 hover:bg-slate-800/60'
-                          }`}
-                        >
-                          {loadingKeyIds[selectedLicense.id] ? (
-                            <Loader2 className="w-4 h-4 animate-spin text-teal-300" />
-                          ) : isRevealed ? (
-                            <EyeOff className="w-4 h-4" />
-                          ) : (
-                            <Eye className="w-4 h-4" />
-                          )}
-                        </button>
-
-                        {/* Copy Icon */}
-                        <button
-                          type="button"
-                          onClick={(e) => handleCopyRowKey(e, selectedLicense)}
-                          disabled={Boolean(loadingKeyIds[selectedLicense.id])}
-                          aria-label="Copy license key"
-                          title={
-                            loadingKeyIds[selectedLicense.id]
-                              ? 'Decrypting and copying...'
-                              : 'Copy license key to clipboard'
-                          }
-                          className="p-1 rounded-md text-slate-400 hover:text-teal-300 hover:bg-slate-800/60 transition-colors cursor-pointer shrink-0 disabled:opacity-60"
-                        >
-                          {copiedRowId === selectedLicense.id ? (
-                            <Check className="w-4 h-4 text-teal-400" />
-                          ) : (
-                            <Copy className="w-4 h-4" />
-                          )}
-                        </button>
-
-                        {copiedRowId === selectedLicense.id && (
-                          <span className="text-[11px] font-semibold text-teal-300 animate-fade-in shrink-0">
-                            Copied
-                          </span>
+                      {/* Eye Icon */}
+                      <button
+                        type="button"
+                        onClick={(e) => handleToggleReveal(e, selectedLicense)}
+                        disabled={Boolean(loadingKeyIds[selectedLicense.id])}
+                        aria-label={isRevealed ? 'Hide license key' : 'Reveal license key'}
+                        title={
+                          loadingKeyIds[selectedLicense.id]
+                            ? 'Decrypting license key...'
+                            : isRevealed
+                              ? 'Hide license key'
+                              : 'Reveal complete license key'
+                        }
+                        className={`p-1 rounded-md transition-colors cursor-pointer shrink-0 disabled:opacity-60 ${
+                          isRevealed
+                            ? 'text-teal-300 bg-teal-500/20 hover:bg-teal-500/30'
+                            : 'text-slate-400 hover:text-teal-300 hover:bg-slate-800/60'
+                        }`}
+                      >
+                        {loadingKeyIds[selectedLicense.id] ? (
+                          <Loader2 className="w-4 h-4 animate-spin text-teal-300" />
+                        ) : isRevealed ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
                         )}
-                      </div>
-                    );
-                  })()}
-                </div>
-                {renderStatusBadge(selectedLicense.status)}
+                      </button>
+
+                      {/* Copy Icon */}
+                      <button
+                        type="button"
+                        onClick={(e) => handleCopyRowKey(e, selectedLicense)}
+                        disabled={Boolean(loadingKeyIds[selectedLicense.id])}
+                        aria-label="Copy license key"
+                        title={
+                          loadingKeyIds[selectedLicense.id]
+                            ? 'Decrypting and copying...'
+                            : 'Copy license key to clipboard'
+                        }
+                        className="p-1 rounded-md text-slate-400 hover:text-teal-300 hover:bg-slate-800/60 transition-colors cursor-pointer shrink-0 disabled:opacity-60"
+                      >
+                        {copiedRowId === selectedLicense.id ? (
+                          <Check className="w-4 h-4 text-teal-400" />
+                        ) : (
+                          <Copy className="w-4 h-4" />
+                        )}
+                      </button>
+
+                      {copiedRowId === selectedLicense.id && (
+                        <span className="text-[11px] font-semibold text-teal-300 animate-fade-in shrink-0">
+                          Copied
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
-              {actionFeedback && (
-                <div
-                  role="status"
-                  className={`p-3 rounded-xl text-xs flex items-start gap-2 ${
-                    actionFeedback.type === 'success'
-                      ? 'bg-teal-950/40 border border-teal-500/40 text-teal-200'
-                      : 'bg-red-950/40 border border-red-500/40 text-red-200'
-                  }`}
+              <div className="flex items-center gap-2">
+                {renderStatusBadge(selectedLicense.status)}
+                <button
+                  type="button"
+                  onClick={handleCloseLicenseDetails}
+                  data-testid="close-license-details-button"
+                  aria-label="Close license details"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold text-slate-300 hover:text-white bg-slate-900 hover:bg-slate-800 border border-slate-700/80 transition-colors cursor-pointer"
                 >
-                  {actionFeedback.type === 'success' ? (
-                    <CheckCircle2 className="w-4 h-4 text-teal-400 shrink-0 mt-0.5" />
-                  ) : (
-                    <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <X className="w-3.5 h-3.5" />
+                  <span>Close Details</span>
+                </button>
+              </div>
+            </div>
+
+            {actionFeedback && (
+              <div
+                role="status"
+                className={`p-3 rounded-xl text-xs flex items-start gap-2 ${
+                  actionFeedback.type === 'success'
+                    ? 'bg-teal-950/40 border border-teal-500/40 text-teal-200'
+                    : 'bg-red-950/40 border border-red-500/40 text-red-200'
+                }`}
+              >
+                {actionFeedback.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-teal-400 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                )}
+                <span>{actionFeedback.text}</span>
+              </div>
+            )}
+
+            {/* Primary Metadata Grid */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+              <div className="p-2.5 rounded-xl bg-[#050d12] border border-slate-800/90">
+                <span className="block text-[10px] uppercase tracking-wider text-slate-400 mb-0.5">
+                  Customer Name
+                </span>
+                <strong className="text-white break-words">{selectedLicense.customerName}</strong>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-[#050d12] border border-slate-800/90">
+                <span className="block text-[10px] uppercase tracking-wider text-slate-400 mb-0.5">
+                  Customer Email
+                </span>
+                <strong className="text-slate-200 font-mono text-[11px] break-all">
+                  {selectedLicense.customerEmail}
+                </strong>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-[#050d12] border border-slate-800/90">
+                <span className="block text-[10px] uppercase tracking-wider text-slate-400 mb-0.5">
+                  License Tier
+                </span>
+                <strong className="text-teal-300 font-mono">{selectedLicense.licenseType}</strong>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-[#050d12] border border-slate-800/90">
+                <span className="block text-[10px] uppercase tracking-wider text-slate-400 mb-0.5">
+                  Creation Date
+                </span>
+                <strong className="text-white font-mono text-[11px] tabular-nums">
+                  {formatTimestamp(selectedLicense.createdAt)}
+                </strong>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-[#050d12] border border-slate-800/90">
+                <span className="block text-[10px] uppercase tracking-wider text-slate-400 mb-0.5">
+                  Activation Date
+                </span>
+                <strong className="text-slate-200 font-mono text-[11px] tabular-nums">
+                  {formatTimestamp(selectedLicense.activatedAt, 'Not activated yet')}
+                </strong>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-[#050d12] border border-slate-800/90">
+                <span className="block text-[10px] uppercase tracking-wider text-slate-400 mb-0.5">
+                  Last Seen Active
+                </span>
+                <strong className="text-slate-200 font-mono text-[11px] tabular-nums">
+                  {formatTimestamp(selectedLicense.lastSeenAt, 'Not available')}
+                </strong>
+              </div>
+            </div>
+
+            {/* Bound Android Phone Status Card */}
+            <div className="p-3.5 rounded-xl bg-[#050d12] border border-slate-800 space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                  <Smartphone className="w-3.5 h-3.5 text-teal-400" />
+                  <span>Bound Android Phone (1-Phone Lifetime)</span>
+                </span>
+                <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                  Validations: {selectedLicense.validationCount || 0}
+                </span>
+              </div>
+
+              {selectedLicense.linkedDevice ? (
+                <div className="space-y-1.5 text-slate-300 text-[11px] font-mono">
+                  <div className="flex justify-between border-b border-slate-800/60 pb-1">
+                    <span className="text-slate-400">Phone Model:</span>
+                    <strong className="text-white">{selectedLicense.linkedDevice.deviceModel}</strong>
+                  </div>
+                  <div className="flex justify-between border-b border-slate-800/60 pb-1">
+                    <span className="text-slate-400">Device ID:</span>
+                    <span className="text-teal-300 truncate max-w-[200px]" title={selectedLicense.linkedDevice.deviceId}>
+                      {selectedLicense.linkedDevice.deviceId}
+                    </span>
+                  </div>
+                  {selectedLicense.linkedDevice.androidVersion && (
+                    <div className="flex justify-between border-b border-slate-800/60 pb-1">
+                      <span className="text-slate-400">Android:</span>
+                      <span className="text-slate-200">{selectedLicense.linkedDevice.androidVersion}</span>
+                    </div>
                   )}
-                  <span>{actionFeedback.text}</span>
+                  {selectedLicense.linkedDevice.appVersion && (
+                    <div className="flex justify-between border-b border-slate-800/60 pb-1">
+                      <span className="text-slate-400">App Version:</span>
+                      <span className="text-slate-200">{selectedLicense.linkedDevice.appVersion}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between text-slate-400 text-[10px] pt-0.5">
+                    <span>Bound At:</span>
+                    <span>{formatTimestamp(selectedLicense.linkedDevice.linkedAt)}</span>
+                  </div>
+                </div>
+              ) : selectedLicense.lastUnboundDeviceId ? (
+                <div className="p-2.5 rounded-lg bg-amber-950/20 border border-amber-500/20 text-amber-200/90 text-xs space-y-1">
+                  <div>
+                    <strong>Device Unbound:</strong> Previous phone binding was cleared. Ready to bind to a replacement phone or restore verified owner device.
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-300 break-all">
+                    Last Unbound Device ID: <span className="text-teal-300">{selectedLicense.lastUnboundDeviceId}</span>
+                  </div>
+                </div>
+              ) : (
+                <div className="p-2.5 rounded-lg bg-amber-950/20 border border-amber-500/20 text-amber-200/90 text-xs">
+                  <strong>No Phone Bound:</strong> This license key has not been activated on any phone yet.
+                  It will bind automatically to the first phone that activates it.
                 </div>
               )}
 
-              {/* Primary Metadata Grid */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-                <div className="p-2.5 rounded-xl bg-[#050d12] border border-slate-800/90">
-                  <span className="block text-[10px] uppercase tracking-wider text-slate-400 mb-0.5">
-                    Customer Name
+              {selectedLicense.unbindCount > 0 && (
+                <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-slate-400">
+                  <span>
+                    Unbinds: {selectedLicense.unbindCount} (v{selectedLicense.bindingVersion || 1})
                   </span>
-                  <strong className="text-white break-words">{selectedLicense.customerName}</strong>
+                  {selectedLicense.lastUnboundAt && (
+                    <span>Last Unbound: {formatTimestamp(selectedLicense.lastUnboundAt)}</span>
+                  )}
                 </div>
+              )}
 
-                <div className="p-2.5 rounded-xl bg-[#050d12] border border-slate-800/90">
-                  <span className="block text-[10px] uppercase tracking-wider text-slate-400 mb-0.5">
-                    Customer Email
-                  </span>
-                  <strong className="text-slate-200 font-mono text-[11px] break-all">
-                    {selectedLicense.customerEmail}
-                  </strong>
+              {selectedLicense.status === 'revoked' && (
+                <div className="pt-2 border-t border-red-900/50 text-red-300 text-[11px]">
+                  <strong>Revoked:</strong> {selectedLicense.revokeReason || 'Revoked by admin'} (
+                  {formatTimestamp(selectedLicense.revokedAt)})
                 </div>
+              )}
 
-                <div className="p-2.5 rounded-xl bg-[#050d12] border border-slate-800/90">
-                  <span className="block text-[10px] uppercase tracking-wider text-slate-400 mb-0.5">
-                    License Tier
-                  </span>
-                  <strong className="text-teal-300 font-mono">{selectedLicense.licenseType}</strong>
-                </div>
+              {(() => {
+                const ownerDiagnosis = diagnoseOwnerDeviceRestorationEligibility(selectedLicense);
+                if (
+                  ownerDiagnosis.isCanonicalOwner &&
+                  !ownerDiagnosis.eligible &&
+                  selectedLicense.status !== 'revoked' &&
+                  !selectedLicense.linkedDevice
+                ) {
+                  return (
+                    <div
+                      data-testid="owner-restore-ineligible-note"
+                      className="pt-2 border-t border-slate-800/80 text-[11px] text-slate-400 leading-relaxed"
+                    >
+                      <strong className="text-slate-300">Owner Restoration Status:</strong>{' '}
+                      {ownerDiagnosis.reason}
+                    </div>
+                  );
+                }
+                return null;
+              })()}
+            </div>
 
-                <div className="p-2.5 rounded-xl bg-[#050d12] border border-slate-800/90">
-                  <span className="block text-[10px] uppercase tracking-wider text-slate-400 mb-0.5">
-                    Creation Date
-                  </span>
-                  <strong className="text-white font-mono text-[11px] tabular-nums">
-                    {formatTimestamp(selectedLicense.createdAt)}
-                  </strong>
-                </div>
+            {/* Administrative Action Controls (1. Unbind/Rebind or Restore Owner Device, 2. Revoke License) */}
+            <div className="space-y-2.5 pt-1">
+              {/* 1. UNBIND / REBIND ACTION (Only if active and has bound phone) */}
+              {selectedLicense.status === 'active' && selectedLicense.linkedDevice && (
+                <button
+                  type="button"
+                  disabled={submittingAction}
+                  onClick={() => openActionConfirmDialog('rebind', selectedLicense)}
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[40px] rounded-xl font-semibold text-xs text-amber-300 bg-amber-950/30 hover:bg-amber-900/40 border border-amber-500/30 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                  <span>Unbind / Rebind</span>
+                </button>
+              )}
 
-                <div className="p-2.5 rounded-xl bg-[#050d12] border border-slate-800/90">
-                  <span className="block text-[10px] uppercase tracking-wider text-slate-400 mb-0.5">
-                    Activation Date
-                  </span>
-                  <strong className="text-slate-200 font-mono text-[11px] tabular-nums">
-                    {formatTimestamp(selectedLicense.activatedAt, 'Not activated yet')}
-                  </strong>
-                </div>
+              {/* 2. RESTORE OWNER DEVICE (REALME P1 5G) ACTION (Only for canonical owner license when eligible, positioned above Revoke License) */}
+              {isEligibleForOwnerDeviceRestoration(selectedLicense) && (
+                <button
+                  type="button"
+                  disabled={submittingAction}
+                  onClick={() => openActionConfirmDialog('restore_device', selectedLicense)}
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[40px] rounded-xl font-semibold text-xs text-teal-200 bg-teal-950/40 hover:bg-teal-900/50 border border-teal-400/40 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                  <span>Restore Owner Device (Realme P1 5G)</span>
+                </button>
+              )}
 
-                <div className="p-2.5 rounded-xl bg-[#050d12] border border-slate-800/90">
-                  <span className="block text-[10px] uppercase tracking-wider text-slate-400 mb-0.5">
-                    Last Seen Active
-                  </span>
-                  <strong className="text-slate-200 font-mono text-[11px] tabular-nums">
-                    {formatTimestamp(selectedLicense.lastSeenAt, 'Not available')}
-                  </strong>
-                </div>
+              {/* 3. REVOKE LICENSE ACTION (If not revoked) */}
+              {selectedLicense.status !== 'revoked' && (
+                <button
+                  type="button"
+                  disabled={submittingAction}
+                  onClick={() => openActionConfirmDialog('revoke', selectedLicense)}
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[40px] rounded-xl font-semibold text-xs text-red-300 bg-red-950/40 hover:bg-red-900/50 border border-red-500/30 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Ban className="w-3.5 h-3.5 shrink-0" />
+                  <span>Revoke License</span>
+                </button>
+              )}
+            </div>
+
+            {/* Audit History Log */}
+            <div className="pt-3 border-t border-slate-800 space-y-2">
+              <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                <Activity className="w-3.5 h-3.5 text-teal-400" />
+                <span>Audit History ({selectedLicense.auditLog?.length || 0})</span>
               </div>
-
-              {/* Bound Android Phone Status Card */}
-              <div className="p-3.5 rounded-xl bg-[#050d12] border border-slate-800 space-y-2 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-300">
-                    <Smartphone className="w-3.5 h-3.5 text-teal-400" />
-                    <span>Bound Android Phone (1-Phone Lifetime)</span>
-                  </span>
-                  <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                    Validations: {selectedLicense.validationCount || 0}
-                  </span>
-                </div>
-
-                {selectedLicense.linkedDevice ? (
-                  <div className="space-y-1.5 text-slate-300 text-[11px] font-mono">
-                    <div className="flex justify-between border-b border-slate-800/60 pb-1">
-                      <span className="text-slate-400">Phone Model:</span>
-                      <strong className="text-white">{selectedLicense.linkedDevice.deviceModel}</strong>
-                    </div>
-                    <div className="flex justify-between border-b border-slate-800/60 pb-1">
-                      <span className="text-slate-400">Device ID:</span>
-                      <span className="text-teal-300 truncate max-w-[200px]" title={selectedLicense.linkedDevice.deviceId}>
-                        {selectedLicense.linkedDevice.deviceId}
-                      </span>
-                    </div>
-                    {selectedLicense.linkedDevice.androidVersion && (
-                      <div className="flex justify-between border-b border-slate-800/60 pb-1">
-                        <span className="text-slate-400">Android:</span>
-                        <span className="text-slate-200">{selectedLicense.linkedDevice.androidVersion}</span>
+              <div className="max-h-48 overflow-y-auto space-y-2 pr-1">
+                {(selectedLicense.auditLog || [])
+                  .slice()
+                  .reverse()
+                  .map((entry) => (
+                    <div
+                      key={entry.id}
+                      className="p-2.5 rounded-lg bg-[#050d12] border border-slate-800/80 text-[11px] space-y-0.5"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-slate-400 font-mono text-[10px]">
+                        <span
+                          className={`uppercase font-semibold ${
+                            entry.action === 'device_unbound' || entry.action === 'device_rebound'
+                              ? 'text-amber-300'
+                              : entry.action === 'revoked'
+                                ? 'text-red-300'
+                                : 'text-teal-300'
+                          }`}
+                        >
+                          {entry.action === 'device_unbound'
+                            ? 'DEVICE UNBOUND (USER)'
+                            : entry.action === 'device_rebound'
+                              ? 'DEVICE UNBOUND / REBOUND (ADMIN)'
+                              : entry.action.replace(/_/g, ' ')}
+                        </span>
+                        <span>{formatTimestamp(entry.timestamp)}</span>
                       </div>
-                    )}
-                    {selectedLicense.linkedDevice.appVersion && (
-                      <div className="flex justify-between border-b border-slate-800/60 pb-1">
-                        <span className="text-slate-400">App Version:</span>
-                        <span className="text-slate-200">{selectedLicense.linkedDevice.appVersion}</span>
-                      </div>
-                    )}
-                    <div className="flex justify-between text-slate-400 text-[10px] pt-0.5">
-                      <span>Bound At:</span>
-                      <span>{formatTimestamp(selectedLicense.linkedDevice.linkedAt)}</span>
+                      <p className="text-slate-200 leading-relaxed">{entry.details}</p>
+                      <div className="text-[10px] text-slate-500">Actor: {entry.actor}</div>
                     </div>
-                  </div>
-                ) : selectedLicense.lastUnboundDeviceId ? (
-                  <div className="p-2.5 rounded-lg bg-amber-950/20 border border-amber-500/20 text-amber-200/90 text-xs space-y-1">
-                    <div>
-                      <strong>Device Unbound:</strong> Previous phone binding was cleared. Ready to bind to a replacement phone or restore verified owner device.
-                    </div>
-                    <div className="text-[11px] font-mono text-slate-300 break-all">
-                      Last Unbound Device ID: <span className="text-teal-300">{selectedLicense.lastUnboundDeviceId}</span>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="p-2.5 rounded-lg bg-amber-950/20 border border-amber-500/20 text-amber-200/90 text-xs">
-                    <strong>No Phone Bound:</strong> This license key has not been activated on any phone yet.
-                    It will bind automatically to the first phone that activates it.
-                  </div>
-                )}
-
-                {selectedLicense.unbindCount > 0 && (
-                  <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-slate-400">
-                    <span>
-                      Unbinds: {selectedLicense.unbindCount} (v{selectedLicense.bindingVersion || 1})
-                    </span>
-                    {selectedLicense.lastUnboundAt && (
-                      <span>Last Unbound: {formatTimestamp(selectedLicense.lastUnboundAt)}</span>
-                    )}
-                  </div>
-                )}
-
-                {selectedLicense.status === 'revoked' && (
-                  <div className="pt-2 border-t border-red-900/50 text-red-300 text-[11px]">
-                    <strong>Revoked:</strong> {selectedLicense.revokeReason || 'Revoked by admin'} (
-                    {formatTimestamp(selectedLicense.revokedAt)})
-                  </div>
-                )}
-              </div>
-
-              {/* Administrative Action Controls */}
-              <div className="space-y-2.5 pt-1">
-                {/* 1. UNBIND / REBIND ACTION (Only if active and has bound phone) */}
-                {selectedLicense.status === 'active' && selectedLicense.linkedDevice && (
-                  <button
-                    type="button"
-                    disabled={submittingAction}
-                    onClick={() => openActionConfirmDialog('rebind', selectedLicense)}
-                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[40px] rounded-xl font-semibold text-xs text-amber-300 bg-amber-950/30 hover:bg-amber-900/40 border border-amber-500/30 transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    <Smartphone className="w-3.5 h-3.5 shrink-0" />
-                    <span>Unbind / Rebind</span>
-                  </button>
-                )}
-
-                {/* 2. RESTORE OWNER DEVICE (REALME P1 5G) ACTION (Only for canonical owner license when eligible) */}
-                {isEligibleForOwnerDeviceRestoration(selectedLicense) && (
-                  <button
-                    type="button"
-                    disabled={submittingAction}
-                    onClick={() => openActionConfirmDialog('restore_device', selectedLicense)}
-                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[40px] rounded-xl font-semibold text-xs text-teal-200 bg-teal-950/40 hover:bg-teal-900/50 border border-teal-400/40 transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5 shrink-0" />
-                    <span>Restore Owner Device (Realme P1 5G)</span>
-                  </button>
-                )}
-
-                {/* 3. REVOKE LICENSE ACTION (If not revoked) */}
-                {selectedLicense.status !== 'revoked' && (
-                  <button
-                    type="button"
-                    disabled={submittingAction}
-                    onClick={() => openActionConfirmDialog('revoke', selectedLicense)}
-                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[40px] rounded-xl font-semibold text-xs text-red-300 bg-red-950/40 hover:bg-red-900/50 border border-red-500/30 transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    <Ban className="w-3.5 h-3.5 shrink-0" />
-                    <span>Revoke License</span>
-                  </button>
-                )}
-              </div>
-
-              {/* Audit History Log */}
-              <div className="pt-3 border-t border-slate-800 space-y-2">
-                <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-300">
-                  <Activity className="w-3.5 h-3.5 text-teal-400" />
-                  <span>Audit History ({selectedLicense.auditLog?.length || 0})</span>
-                </div>
-                <div className="max-h-48 overflow-y-auto space-y-2 pr-1">
-                  {(selectedLicense.auditLog || [])
-                    .slice()
-                    .reverse()
-                    .map((entry) => (
-                      <div
-                        key={entry.id}
-                        className="p-2.5 rounded-lg bg-[#050d12] border border-slate-800/80 text-[11px] space-y-0.5"
-                      >
-                        <div className="flex items-center justify-between gap-2 text-slate-400 font-mono text-[10px]">
-                          <span
-                            className={`uppercase font-semibold ${
-                              entry.action === 'device_unbound' || entry.action === 'device_rebound'
-                                ? 'text-amber-300'
-                                : entry.action === 'revoked'
-                                  ? 'text-red-300'
-                                  : 'text-teal-300'
-                            }`}
-                          >
-                            {entry.action === 'device_unbound'
-                              ? 'DEVICE UNBOUND (USER)'
-                              : entry.action === 'device_rebound'
-                                ? 'DEVICE UNBOUND / REBOUND (ADMIN)'
-                                : entry.action.replace(/_/g, ' ')}
-                          </span>
-                          <span>{formatTimestamp(entry.timestamp)}</span>
-                        </div>
-                        <p className="text-slate-200 leading-relaxed">{entry.details}</p>
-                        <div className="text-[10px] text-slate-500">Actor: {entry.actor}</div>
-                      </div>
-                    ))}
-                </div>
+                  ))}
               </div>
             </div>
-          ) : (
-            <div className="p-6 rounded-2xl bg-[#071319] border border-slate-800 text-center text-xs text-slate-400">
-              Select a license from the list to inspect its bound phone, activation status, and audit history.
-            </div>
-          )}
-        </div>
+          </div>
+        )}
       </div>
 
       {/* CONFIRMATION POPUP MODAL FOR ALL THREE ADMIN LICENSE ACTIONS */}
