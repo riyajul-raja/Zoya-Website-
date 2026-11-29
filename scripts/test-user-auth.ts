@@ -530,7 +530,7 @@ async function runTests() {
       fakeReq,
       process.env.SESSION_SECRET!
     );
-    const aliceFreshCookie = `${USER_SESSION_COOKIE_NAME}=${aliceFreshCookieVal}`;
+    let aliceFreshCookie = `${USER_SESSION_COOKIE_NAME}=${aliceFreshCookieVal}`;
     const aliceLicId = aliceLic.success ? aliceLic.license.id : '';
     const aliceLicKey = aliceLic.success ? aliceLic.generatedKey : '';
     const bobLicId = bobLic.success ? bobLic.license.id : '';
@@ -790,6 +790,19 @@ async function runTests() {
     assert.equal(alicePhone2Activate.statusCode, 200);
     assert.equal(alicePhone2Activate.json.license.linkedDevice.deviceId, alicePhone2.deviceId);
 
+    // Also run /api/licenses/validate on Phone 2 to ensure periodic validation never clears or overwrites lastUserUnboundAt
+    const alicePhone2Validate = await invokeApi({
+      method: 'POST',
+      url: '/api/licenses/validate',
+      body: { licenseKey: aliceLicKey, deviceInfo: alicePhone2 },
+    });
+    assert.equal(alicePhone2Validate.statusCode, 200);
+    assert.equal(
+      collections.get('licenses')?.get(aliceLicId)?.lastUserUnboundAt,
+      winningUnbind.json.licenseSummary.license.lastUserUnboundAt,
+      'Activating and validating the same license key on a replacement phone must NEVER reset, clear, or overwrite lastUserUnboundAt'
+    );
+
     // 11g. 24-hour cooldown is enforced on HTTP endpoint & service helper after re-activation
     const cooldownHttpUnbind = await invokeApi({
       method: 'POST',
@@ -802,9 +815,12 @@ async function runTests() {
     });
     assert.equal(cooldownHttpUnbind.statusCode, 429);
     assert.equal(cooldownHttpUnbind.json.code, 'UNBIND_COOLDOWN_ACTIVE');
-    assert.ok(cooldownHttpUnbind.json.nextUnbindAvailableAt);
+    assert.equal(
+      cooldownHttpUnbind.json.nextUnbindAvailableAt,
+      winningUnbind.json.licenseSummary.license.nextUnbindAvailableAt
+    );
 
-    // Confirm dashboard refresh / re-login returns authoritative lastUserUnboundAt, nextUnbindAvailableAt & canUnbindDevice: false during cooldown
+    // Confirm dashboard refresh returns authoritative lastUserUnboundAt, nextUnbindAvailableAt & canUnbindDevice: false during cooldown
     const dashDuringCooldown = await invokeApi({
       method: 'GET',
       url: '/api/account/dashboard',
@@ -815,14 +831,54 @@ async function runTests() {
     assert.equal(
       dashDuringCooldown.json.licenseSummary.license.lastUserUnboundAt,
       winningUnbind.json.licenseSummary.license.lastUserUnboundAt,
-      'Dashboard reload must return the exact authoritative lastUserUnboundAt timestamp'
+      'Dashboard reload after replacement phone activation must return the exact original lastUserUnboundAt timestamp'
     );
-    assert.ok(dashDuringCooldown.json.licenseSummary.license.nextUnbindAvailableAt);
+    assert.equal(
+      dashDuringCooldown.json.licenseSummary.license.nextUnbindAvailableAt,
+      winningUnbind.json.licenseSummary.license.nextUnbindAvailableAt,
+      'Dashboard reload after replacement phone activation must return the exact same nextUnbindAvailableAt unlock time'
+    );
     assert.equal(
       dashDuringCooldown.json.licenseSummary.license.linkedDevice?.deviceModel,
       alicePhone2.deviceModel,
       'Dashboard must display the newly activated replacement phone model during cooldown'
     );
+
+    // Confirm logout + re-login preserves the exact same lastUserUnboundAt and nextUnbindAvailableAt unlock time
+    const logoutDuringCooldown = await invokeApi({
+      method: 'POST',
+      url: '/api/auth/logout',
+      headers: {
+        cookie: aliceFreshCookie,
+        origin: 'https://zoyalive.vercel.app',
+      },
+    });
+    assert.equal(logoutDuringCooldown.statusCode, 200);
+
+    const { signedCookie: aliceReloginCookieVal } = await createUserSession(
+      userSecond,
+      fakeReq,
+      process.env.SESSION_SECRET!
+    );
+    aliceFreshCookie = `${USER_SESSION_COOKIE_NAME}=${aliceReloginCookieVal}`;
+
+    const dashAfterRelogin = await invokeApi({
+      method: 'GET',
+      url: '/api/account/dashboard',
+      headers: { cookie: aliceFreshCookie },
+    });
+    assert.equal(dashAfterRelogin.statusCode, 200);
+    assert.equal(
+      dashAfterRelogin.json.licenseSummary.license.lastUserUnboundAt,
+      winningUnbind.json.licenseSummary.license.lastUserUnboundAt,
+      'Logout and re-login must preserve the exact original lastUserUnboundAt timestamp'
+    );
+    assert.equal(
+      dashAfterRelogin.json.licenseSummary.license.nextUnbindAvailableAt,
+      winningUnbind.json.licenseSummary.license.nextUnbindAvailableAt,
+      'Logout and re-login must preserve the exact same nextUnbindAvailableAt unlock time'
+    );
+    assert.equal(dashAfterRelogin.json.licenseSummary.license.canUnbindDevice, false);
 
     // 11h. Exactly 24 hours after lastUserUnboundAt, cooldown expires and replacement phone can be unlinked normally
     const storedAliceDoc = collections.get('licenses')?.get(aliceLicId);
@@ -1096,16 +1152,26 @@ async function runTests() {
     );
     assert.equal(
       dashboardSource.includes('data-testid="unlink-cooldown-countdown"') &&
+        dashboardSource.includes('data-testid="unlink-cooldown-unlock-time"') &&
+        dashboardSource.includes('Next unlink available:') &&
         dashboardSource.includes('Next device unlink available in:') &&
+        dashboardSource.includes('data-testid="unlink-device-cooldown-explanation"') &&
+        dashboardSource.includes('is temporarily unavailable during the 24-hour cooldown') &&
+        dashboardSource.includes('disabled={unlinkingDevice || cooldownUiState.active}') &&
         dashboardSource.includes('data-testid="unlink-cooldown-expired"') &&
         dashboardSource.includes('Device unlink available again'),
       true,
-      'User AccountDashboard.tsx must render the live HH:MM:SS cooldown countdown and "Device unlink available again" expiry notice'
+      'User AccountDashboard.tsx must prominently display local unlock time ("Next unlink available: ..."), live HH:MM:SS countdown, keep "Unlink This Device" visible but disabled with explanation during cooldown, and display "Device unlink available again" on expiry'
     );
     assert.equal(
       dashboardSource.includes('localStorage') || dashboardSource.includes('sessionStorage'),
       false,
       'Cooldown countdown must derive strictly from server authoritative lastUserUnboundAt and never depend on localStorage or sessionStorage'
+    );
+    assert.equal(
+      dashboardSource.includes('Asia/Kolkata') || dashboardSource.includes('IST'),
+      false,
+      'AccountDashboard.tsx must use the browser/device local timezone and never hardcode India timezone'
     );
     assert.equal(
       dashboardSource.includes('/api/account/license/unbind') &&
@@ -1114,10 +1180,12 @@ async function runTests() {
       'User AccountDashboard.tsx must call POST /api/account/license/unbind with an empty JSON body so device identity is derived strictly server-side'
     );
 
-    // Verify computeUnlinkCooldownUiState & formatCooldownDurationHhMmSs across all boundary conditions
+    // Verify computeUnlinkCooldownUiState, formatLocalUnlockTime12Hour, resolveAuthoritativeUserUnboundAt & formatCooldownDurationHhMmSs
     const {
       computeUnlinkCooldownUiState,
       formatCooldownDurationHhMmSs,
+      formatLocalUnlockTime12Hour,
+      resolveAuthoritativeUserUnboundAt,
       USER_UNLINK_COOLDOWN_MS,
     } = await import('../src/components/AccountDashboard');
     assert.equal(USER_UNLINK_COOLDOWN_MS, 24 * 60 * 60 * 1000, 'Cooldown duration must remain exactly 24 hours');
@@ -1127,33 +1195,60 @@ async function runTests() {
     assert.equal(formatCooldownDurationHhMmSs(0), '00:00:00');
     assert.equal(formatCooldownDurationHhMmSs(-100), '00:00:00', 'Negative seconds must clamp to 00:00:00');
 
+    // Verify resolveAuthoritativeUserUnboundAt prioritizes lastUserUnboundAt and falls back to nextUnbindAvailableAt - 24h
+    const sampleUnbindIso = '2026-11-29T10:00:00.000Z';
+    const sampleNextIso = new Date(Date.parse(sampleUnbindIso) + USER_UNLINK_COOLDOWN_MS).toISOString();
+    assert.equal(
+      resolveAuthoritativeUserUnboundAt({
+        lastUserUnboundAt: sampleUnbindIso,
+        nextUnbindAvailableAt: sampleNextIso,
+      }),
+      sampleUnbindIso
+    );
+    assert.equal(
+      resolveAuthoritativeUserUnboundAt({
+        lastUserUnboundAt: null,
+        nextUnbindAvailableAt: sampleNextIso,
+      }),
+      sampleUnbindIso
+    );
+
     // (a) No prior user unbind
     const noUnbindState = computeUnlinkCooldownUiState(null);
     assert.equal(noUnbindState.hasUserUnbindHistory, false);
     assert.equal(noUnbindState.active, false);
     assert.equal(noUnbindState.expired, false);
+    assert.equal(noUnbindState.formattedUnlockTime, null);
+    assert.equal(noUnbindState.unlockTimeLabel, null);
     assert.equal(noUnbindState.statusText, null);
 
-    // (b) Immediately upon successful unlink (t = unboundAtMs and t = unboundAtMs + 1000ms) -> 23:59:59
-    const baseUnbindIso = '2026-11-29T10:00:00.000Z';
-    const baseUnbindMs = Date.parse(baseUnbindIso);
+    // (b) Test 1: Unlink at 10:00 AM local time -> next eligible unlink is tomorrow at 10:00 AM ("Next unlink available: Tomorrow, 10:00 AM")
+    const localTenAmDate = new Date(2026, 10, 29, 10, 0, 0, 0); // 10:00:00.000 AM in device/browser local timezone
+    const baseUnbindIso = localTenAmDate.toISOString();
+    const baseUnbindMs = localTenAmDate.getTime();
     const immediateState = computeUnlinkCooldownUiState(baseUnbindIso, baseUnbindMs);
     assert.equal(immediateState.active, true);
     assert.equal(immediateState.expired, false);
     assert.equal(immediateState.formattedCountdown, '23:59:59');
-    assert.equal(immediateState.statusText, 'Next device unlink available in: 23:59:59');
+    assert.equal(immediateState.formattedUnlockTime, 'Tomorrow, 10:00 AM');
+    assert.equal(immediateState.unlockTimeLabel, 'Next unlink available: Tomorrow, 10:00 AM');
+    assert.equal(immediateState.statusText, 'Next unlink available: Tomorrow, 10:00 AM');
+    assert.equal(
+      formatLocalUnlockTime12Hour(baseUnbindMs + USER_UNLINK_COOLDOWN_MS, baseUnbindMs),
+      'Tomorrow, 10:00 AM'
+    );
 
     const oneSecondLaterState = computeUnlinkCooldownUiState(baseUnbindIso, baseUnbindMs + 1000);
     assert.equal(oneSecondLaterState.active, true);
     assert.equal(oneSecondLaterState.formattedCountdown, '23:59:59');
-    assert.equal(oneSecondLaterState.statusText, 'Next device unlink available in: 23:59:59');
+    assert.equal(oneSecondLaterState.unlockTimeLabel, 'Next unlink available: Tomorrow, 10:00 AM');
 
     const twoSecondsLaterState = computeUnlinkCooldownUiState(baseUnbindIso, baseUnbindMs + 2000);
     assert.equal(twoSecondsLaterState.active, true);
     assert.equal(twoSecondsLaterState.formattedCountdown, '23:59:58');
-    assert.equal(twoSecondsLaterState.statusText, 'Next device unlink available in: 23:59:58');
+    assert.equal(twoSecondsLaterState.unlockTimeLabel, 'Next unlink available: Tomorrow, 10:00 AM');
 
-    // (c) Simulated page refresh / re-login 6 hours 30 minutes 15 seconds after unlink
+    // (c) Simulated page refresh / re-login 6 hours 30 minutes 15 seconds after 10:00 AM unlink (4:30:15 PM same day) -> unlock time remains "Tomorrow, 10:00 AM"
     const refreshElapsedMs = (6 * 3600 + 30 * 60 + 15) * 1000;
     const afterRefreshState = computeUnlinkCooldownUiState(
       baseUnbindIso,
@@ -1162,15 +1257,27 @@ async function runTests() {
     assert.equal(afterRefreshState.active, true);
     assert.equal(afterRefreshState.expired, false);
     assert.equal(afterRefreshState.formattedCountdown, '17:29:45');
-    assert.equal(afterRefreshState.statusText, 'Next device unlink available in: 17:29:45');
+    assert.equal(afterRefreshState.formattedUnlockTime, 'Tomorrow, 10:00 AM');
+    assert.equal(afterRefreshState.unlockTimeLabel, 'Next unlink available: Tomorrow, 10:00 AM');
+
+    // (c-bis) Checking the next morning at 8:00 AM local time (22 hours after unlink, same calendar day as 10:00 AM expiry) -> "Today, 10:00 AM"
+    const nextMorningState = computeUnlinkCooldownUiState(
+      baseUnbindIso,
+      baseUnbindMs + 22 * 3600 * 1000
+    );
+    assert.equal(nextMorningState.active, true);
+    assert.equal(nextMorningState.formattedCountdown, '02:00:00');
+    assert.equal(nextMorningState.formattedUnlockTime, 'Today, 10:00 AM');
+    assert.equal(nextMorningState.unlockTimeLabel, 'Next unlink available: Today, 10:00 AM');
 
     // (d) Client clock slightly behind server timestamp (never exceeds 24 hours)
     const clockBehindState = computeUnlinkCooldownUiState(baseUnbindIso, baseUnbindMs - 5000);
     assert.equal(clockBehindState.active, true);
     assert.equal(clockBehindState.remainingMs <= USER_UNLINK_COOLDOWN_MS, true);
     assert.equal(clockBehindState.formattedCountdown, '23:59:59');
+    assert.equal(clockBehindState.unlockTimeLabel, 'Next unlink available: Tomorrow, 10:00 AM');
 
-    // (e) 1 second before 24 hours complete -> still active (00:00:01)
+    // (e) 1 second before 24 hours complete -> still active (00:00:01, "Today, 10:00 AM")
     const oneSecBeforeExpiry = computeUnlinkCooldownUiState(
       baseUnbindIso,
       baseUnbindMs + USER_UNLINK_COOLDOWN_MS - 1000
@@ -1178,7 +1285,7 @@ async function runTests() {
     assert.equal(oneSecBeforeExpiry.active, true);
     assert.equal(oneSecBeforeExpiry.expired, false);
     assert.equal(oneSecBeforeExpiry.formattedCountdown, '00:00:01');
-    assert.equal(oneSecBeforeExpiry.statusText, 'Next device unlink available in: 00:00:01');
+    assert.equal(oneSecBeforeExpiry.unlockTimeLabel, 'Next unlink available: Today, 10:00 AM');
 
     // (f) Exactly 24 hours complete -> automatically expires and displays "Device unlink available again"
     const exactExpiryState = computeUnlinkCooldownUiState(
@@ -1190,6 +1297,8 @@ async function runTests() {
     assert.equal(exactExpiryState.remainingMs, 0);
     assert.equal(exactExpiryState.remainingSeconds, 0);
     assert.equal(exactExpiryState.formattedCountdown, '00:00:00');
+    assert.equal(exactExpiryState.formattedUnlockTime, null);
+    assert.equal(exactExpiryState.unlockTimeLabel, null);
     assert.equal(exactExpiryState.statusText, 'Device unlink available again');
 
     // (g) Well past 24 hours -> never negative

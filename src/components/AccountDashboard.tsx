@@ -48,6 +48,8 @@ export interface UnlinkCooldownUiState {
   remainingMs: number;
   remainingSeconds: number;
   formattedCountdown: string;
+  formattedUnlockTime: string | null;
+  unlockTimeLabel: string | null;
   statusText: string | null;
 }
 
@@ -58,6 +60,83 @@ export function formatCooldownDurationHhMmSs(totalSeconds: number): string {
   const minutes = Math.floor((clamped % 3600) / 60);
   const seconds = clamped % 60;
   return [hours, minutes, seconds].map((unit) => String(unit).padStart(2, '0')).join(':');
+}
+
+/**
+ * Formats the next eligible unlink timestamp (lastUserUnboundAt + 24 hours) using the
+ * browser/device local timezone and 12-hour clock (e.g., "Tomorrow, 10:00 AM" or "Today, 10:00 AM").
+ * Never hardcodes India timezone or any specific timezone.
+ */
+export function formatLocalUnlockTime12Hour(
+  unlockAtMs: number,
+  nowMs: number = Date.now()
+): string {
+  if (!Number.isFinite(unlockAtMs)) return '';
+  const unlockDate = new Date(unlockAtMs);
+  const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const nowDate = new Date(safeNowMs);
+
+  const hours24 = unlockDate.getHours();
+  const minutes = unlockDate.getMinutes();
+  const period = hours24 >= 12 ? 'PM' : 'AM';
+  const hours12 = hours24 % 12 === 0 ? 12 : hours24 % 12;
+  const time12h = `${hours12}:${String(minutes).padStart(2, '0')} ${period}`;
+
+  const todayStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate());
+  const unlockDayStart = new Date(
+    unlockDate.getFullYear(),
+    unlockDate.getMonth(),
+    unlockDate.getDate()
+  );
+  const dayDiff = Math.round(
+    (unlockDayStart.getTime() - todayStart.getTime()) / (24 * 60 * 60 * 1000)
+  );
+
+  if (dayDiff === 1) {
+    return `Tomorrow, ${time12h}`;
+  }
+  if (dayDiff === 0) {
+    return `Today, ${time12h}`;
+  }
+
+  const monthDay = new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+  }).format(unlockDate);
+  return `${monthDay}, ${time12h}`;
+}
+
+/**
+ * Resolves the authoritative user self-unbind ISO timestamp from the server license view.
+ * Prioritizes `lastUserUnboundAt` and falls back to `nextUnbindAvailableAt - 24 hours` if needed.
+ */
+export function resolveAuthoritativeUserUnboundAt(
+  license:
+    | {
+        lastUserUnboundAt?: string | null;
+        nextUnbindAvailableAt?: string | null;
+      }
+    | null
+    | undefined
+): string | null {
+  if (!license) return null;
+  if (
+    typeof license.lastUserUnboundAt === 'string' &&
+    license.lastUserUnboundAt.trim() &&
+    Number.isFinite(Date.parse(license.lastUserUnboundAt.trim()))
+  ) {
+    return license.lastUserUnboundAt.trim();
+  }
+  if (
+    typeof license.nextUnbindAvailableAt === 'string' &&
+    license.nextUnbindAvailableAt.trim() &&
+    Number.isFinite(Date.parse(license.nextUnbindAvailableAt.trim()))
+  ) {
+    return new Date(
+      Date.parse(license.nextUnbindAvailableAt.trim()) - USER_UNLINK_COOLDOWN_MS
+    ).toISOString();
+  }
+  return null;
 }
 
 export function computeUnlinkCooldownUiState(
@@ -74,6 +153,8 @@ export function computeUnlinkCooldownUiState(
       remainingMs: 0,
       remainingSeconds: 0,
       formattedCountdown: '00:00:00',
+      formattedUnlockTime: null,
+      unlockTimeLabel: null,
       statusText: null,
     };
   }
@@ -89,6 +170,8 @@ export function computeUnlinkCooldownUiState(
       remainingMs: 0,
       remainingSeconds: 0,
       formattedCountdown: '00:00:00',
+      formattedUnlockTime: null,
+      unlockTimeLabel: null,
       statusText: null,
     };
   }
@@ -108,6 +191,8 @@ export function computeUnlinkCooldownUiState(
       remainingMs: 0,
       remainingSeconds: 0,
       formattedCountdown: '00:00:00',
+      formattedUnlockTime: null,
+      unlockTimeLabel: null,
       statusText: 'Device unlink available again',
     };
   }
@@ -118,6 +203,8 @@ export function computeUnlinkCooldownUiState(
     Math.max(1, Math.floor(remainingMs / 1000))
   );
   const formattedCountdown = formatCooldownDurationHhMmSs(remainingSeconds);
+  const formattedUnlockTime = formatLocalUnlockTime12Hour(expiresAtMs, safeNowMs);
+  const unlockTimeLabel = `Next unlink available: ${formattedUnlockTime}`;
 
   return {
     hasUserUnbindHistory: true,
@@ -128,7 +215,9 @@ export function computeUnlinkCooldownUiState(
     remainingMs,
     remainingSeconds,
     formattedCountdown,
-    statusText: `Next device unlink available in: ${formattedCountdown}`,
+    formattedUnlockTime,
+    unlockTimeLabel,
+    statusText: unlockTimeLabel,
   };
 }
 
@@ -230,7 +319,9 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
     fetchDashboard(false);
   }, [fetchDashboard]);
 
-  const authoritativeLastUserUnboundAt = licenseSummary?.license?.lastUserUnboundAt ?? null;
+  const authoritativeLastUserUnboundAt = resolveAuthoritativeUserUnboundAt(
+    licenseSummary?.license
+  );
 
   useEffect(() => {
     if (!authoritativeLastUserUnboundAt) return;
@@ -762,25 +853,34 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                           role="status"
                           aria-live="polite"
                           data-testid="unlink-cooldown-countdown"
-                          className="rounded-xl bg-amber-50/95 border border-amber-200 p-3 flex items-start gap-2.5 text-xs text-amber-900"
+                          className="rounded-xl bg-amber-50/95 border border-amber-200 p-3.5 flex items-start gap-2.5 text-xs text-amber-900"
                         >
                           <Clock
                             className="w-4 h-4 text-amber-600 shrink-0 mt-0.5"
                             aria-hidden="true"
                           />
-                          <div className="space-y-0.5">
-                            <p
-                              data-testid="unlink-cooldown-timer-text"
-                              className="font-semibold text-amber-950"
-                            >
-                              Next device unlink available in:{' '}
-                              <span className="font-mono font-bold tracking-wider">
-                                {cooldownUiState.formattedCountdown}
-                              </span>
-                            </p>
+                          <div className="space-y-1 flex-1">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <p
+                                data-testid="unlink-cooldown-unlock-time"
+                                className="font-bold text-amber-950 text-xs sm:text-sm"
+                              >
+                                Next unlink available: {cooldownUiState.formattedUnlockTime}
+                              </p>
+                              <p
+                                data-testid="unlink-cooldown-timer-text"
+                                className="font-semibold text-amber-900"
+                              >
+                                Next device unlink available in:{' '}
+                                <span className="font-mono font-bold tracking-wider">
+                                  {cooldownUiState.formattedCountdown}
+                                </span>
+                              </p>
+                            </div>
                             <p className="text-amber-800/90 leading-relaxed">
-                              24-hour self-unlink cooldown is active. You can still activate this
-                              Lifetime license key on your replacement Android phone at any time.
+                              {licenseSummary.license.linkedDevice
+                                ? 'Self-service device unlink is temporarily unavailable during the 24-hour cooldown after your last unlink.'
+                                : '24-hour self-unlink cooldown is active. You can still activate this Lifetime license key on your replacement Android phone at any time.'}
                             </p>
                           </div>
                         </div>
@@ -844,19 +944,37 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
 
                           {canShowUnlinkDeviceAction && (
                             <div className="pt-2 border-t border-pink-100/80 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                              <p className="text-xs text-zinc-600 leading-relaxed">
-                                Moving to a replacement phone? Unlink{' '}
-                                <strong className="font-semibold text-zinc-900">
-                                  {licenseSummary.license.linkedDevice.deviceModel}
-                                </strong>{' '}
-                                to activate this Lifetime key on another Android device.
-                              </p>
+                              {cooldownUiState.active ? (
+                                <p
+                                  data-testid="unlink-device-cooldown-explanation"
+                                  className="text-xs text-amber-800 leading-relaxed"
+                                >
+                                  Another self-unlink for{' '}
+                                  <strong className="font-semibold text-zinc-900">
+                                    {licenseSummary.license.linkedDevice.deviceModel}
+                                  </strong>{' '}
+                                  is temporarily unavailable during the 24-hour cooldown (
+                                  <strong className="font-semibold text-amber-950">
+                                    Next unlink available: {cooldownUiState.formattedUnlockTime}
+                                  </strong>
+                                  ).
+                                </p>
+                              ) : (
+                                <p className="text-xs text-zinc-600 leading-relaxed">
+                                  Moving to a replacement phone? Unlink{' '}
+                                  <strong className="font-semibold text-zinc-900">
+                                    {licenseSummary.license.linkedDevice.deviceModel}
+                                  </strong>{' '}
+                                  to activate this Lifetime key on another Android device.
+                                </p>
+                              )}
                               <button
                                 type="button"
                                 data-testid="unlink-device-button"
                                 onClick={handleOpenUnlinkModal}
                                 disabled={unlinkingDevice || cooldownUiState.active}
-                                className="inline-flex items-center justify-center gap-2 px-3.5 py-2 min-h-[38px] rounded-xl text-xs font-semibold text-rose-700 bg-white hover:bg-rose-50 border border-rose-200/90 transition-colors cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+                                aria-disabled={unlinkingDevice || cooldownUiState.active}
+                                className="inline-flex items-center justify-center gap-2 px-3.5 py-2 min-h-[38px] rounded-xl text-xs font-semibold text-rose-700 bg-white hover:bg-rose-50 border border-rose-200/90 transition-colors cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-white"
                               >
                                 <Unlink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                                 <span>Unlink This Device</span>

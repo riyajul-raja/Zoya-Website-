@@ -460,6 +460,39 @@ export function clearLicenseInMemoryCache(): void {
   allLicensesCache = null;
 }
 
+function extractAuthoritativeLastUserUnboundAt(raw: Record<string, any>): string | null {
+  if (typeof raw.lastUserUnboundAt === 'string' && raw.lastUserUnboundAt.trim()) {
+    const trimmed = raw.lastUserUnboundAt.trim();
+    if (Number.isFinite(Date.parse(trimmed))) {
+      return trimmed;
+    }
+  }
+
+  if (Array.isArray(raw.auditLog)) {
+    let latestMs = -Infinity;
+    let latestIso: string | null = null;
+    for (const entry of raw.auditLog) {
+      if (
+        entry &&
+        typeof entry === 'object' &&
+        entry.action === 'device_unbound' &&
+        typeof entry.timestamp === 'string' &&
+        entry.timestamp.trim()
+      ) {
+        const trimmed = entry.timestamp.trim();
+        const parsed = Date.parse(trimmed);
+        if (Number.isFinite(parsed) && parsed > latestMs) {
+          latestMs = parsed;
+          latestIso = trimmed;
+        }
+      }
+    }
+    return latestIso;
+  }
+
+  return null;
+}
+
 /**
  * Normalizes legacy records on read so they match current LicenseRecord schema.
  */
@@ -520,7 +553,7 @@ function normalizeRecordOnRead(raw: Record<string, any>): LicenseRecord {
               : 0) + 1
           ),
     lastUnboundAt: raw.lastUnboundAt ? String(raw.lastUnboundAt) : null,
-    lastUserUnboundAt: raw.lastUserUnboundAt ? String(raw.lastUserUnboundAt) : null,
+    lastUserUnboundAt: extractAuthoritativeLastUserUnboundAt(raw),
     unbindCount:
       typeof raw.unbindCount === 'number' && Number.isInteger(raw.unbindCount) && raw.unbindCount >= 0
         ? raw.unbindCount
@@ -1661,7 +1694,7 @@ export async function validateLicenseForAndroid(
             });
           }
 
-          const updated: LicenseRecord = {
+          const updated: LicenseRecord = sanitizeRecordForStorage({
             ...current,
             status: 'active',
             lastSeenAt: nowIso,
@@ -1672,9 +1705,11 @@ export async function validateLicenseForAndroid(
               androidVersion: clientDevice.androidVersion || current.linkedDevice.androidVersion,
               appVersion: clientDevice.appVersion || current.linkedDevice.appVersion,
             },
+            lastUnboundAt: current.lastUnboundAt ?? null,
+            lastUserUnboundAt: current.lastUserUnboundAt ?? null,
             updatedAt: nowIso,
             auditLog: updatedAudit,
-          };
+          });
 
           tx.set('licenses', current.id, updated);
           return { type: 'success' as const, record: updated, isFirstActivation: false };
@@ -1705,7 +1740,7 @@ export async function validateLicenseForAndroid(
           details: `Lifetime license activated and permanently bound to ${clientDevice.deviceModel} (${clientDevice.deviceId}).`,
         });
 
-        const updated: LicenseRecord = {
+        const updated: LicenseRecord = sanitizeRecordForStorage({
           ...current,
           status: 'active',
           bindingVersion: current.bindingVersion >= 1 ? current.bindingVersion : 1,
@@ -1713,12 +1748,14 @@ export async function validateLicenseForAndroid(
           lastSeenAt: nowIso,
           validationCount: 1,
           linkedDevice: newLinkedDevice,
+          lastUnboundAt: current.lastUnboundAt ?? null,
+          lastUserUnboundAt: current.lastUserUnboundAt ?? null,
           lastUnboundDeviceId: null,
           deviceFcmToken: null,
           deviceFcmTokenUpdatedAt: null,
           updatedAt: nowIso,
           auditLog: updatedAudit,
-        };
+        });
 
         tx.set('licenses', current.id, updated);
         return { type: 'success' as const, record: updated, isFirstActivation: true };
@@ -2030,7 +2067,7 @@ export async function activateLicenseForAndroid(
           details: `Lifetime license activated and permanently bound to ${clientDevice.deviceModel} (${clientDevice.deviceId}).`,
         });
 
-        const updated: LicenseRecord = {
+        const updated: LicenseRecord = sanitizeRecordForStorage({
           ...current,
           status: 'active',
           bindingVersion: current.bindingVersion >= 1 ? current.bindingVersion : 1,
@@ -2038,12 +2075,14 @@ export async function activateLicenseForAndroid(
           lastSeenAt: nowIso,
           validationCount: 1,
           linkedDevice: newLinkedDevice,
+          lastUnboundAt: current.lastUnboundAt ?? null,
+          lastUserUnboundAt: current.lastUserUnboundAt ?? null,
           lastUnboundDeviceId: null,
           deviceFcmToken: null,
           deviceFcmTokenUpdatedAt: null,
           updatedAt: nowIso,
           auditLog: updatedAudit,
-        };
+        });
 
         tx.set('licenses', current.id, updated);
         return { type: 'activated' as const, record: updated };
