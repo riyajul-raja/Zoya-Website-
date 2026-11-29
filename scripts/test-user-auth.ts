@@ -524,7 +524,7 @@ async function runTests() {
     assert.equal(replayDash.statusCode, 401);
     console.log('PASS 10: Logout enforces same-origin CSRF protection, invalidates Firestore session & blocks cookie replay.');
 
-    // 11. User Dashboard License Logout / Device Unbind (Ownership, 24h Cooldown, CSRF, Unauth, Previous-Device & Vercel Rewrite)
+    // 11. User Self-Unbind API Disabled (403 USER_UNBIND_DISABLED) + Underlying Service Cooldown & Ownership Safeguards
     const { signedCookie: aliceFreshCookieVal } = await createUserSession(
       userSecond,
       fakeReq,
@@ -558,7 +558,7 @@ async function runTests() {
     assert.equal(csrfUnbind.statusCode, 403);
     assert.equal(csrfUnbind.json.code, 'CSRF_ORIGIN_MISMATCH');
 
-    // 11c. Unactivated license cannot be unbound (400 LICENSE_NOT_BOUND)
+    // 11c. Authenticated user self-unbind on POST /api/account/license/unbind is permanently rejected (403 USER_UNBIND_DISABLED)
     const unactivatedUnbind = await invokeApi({
       method: 'POST',
       url: '/api/account/license/unbind',
@@ -568,8 +568,8 @@ async function runTests() {
       },
       body: { licenseId: aliceLicId },
     });
-    assert.equal(unactivatedUnbind.statusCode, 400);
-    assert.equal(unactivatedUnbind.json.code, 'LICENSE_NOT_BOUND');
+    assert.equal(unactivatedUnbind.statusCode, 403);
+    assert.equal(unactivatedUnbind.json.code, 'USER_UNBIND_DISABLED');
 
     // Activate Alice's license on Phone 1 and Bob's license on Bob's Phone
     const alicePhone1 = {
@@ -605,7 +605,7 @@ async function runTests() {
     });
     assert.equal(actBob.statusCode, 200);
 
-    // 11d. Cross-user unbind rejected (403 UNAUTHORIZED)
+    // 11d. Both direct and Vercel-rewritten POST /api/account/license/unbind reject authenticated owner & non-owner with 403 USER_UNBIND_DISABLED
     const crossUserUnbind = await invokeApi({
       method: 'POST',
       url: '/api/account/license/unbind',
@@ -616,14 +616,13 @@ async function runTests() {
       body: { licenseId: bobLicId },
     });
     assert.equal(crossUserUnbind.statusCode, 403);
-    assert.equal(crossUserUnbind.json.code, 'UNAUTHORIZED');
+    assert.equal(crossUserUnbind.json.code, 'USER_UNBIND_DISABLED');
 
     // Confirm Bob's license was NOT altered
     const bobRawDoc = collections.get('licenses')?.get(bobLicId);
     assert.equal(bobRawDoc?.status, 'active');
     assert.equal(bobRawDoc?.linkedDevice?.deviceId, bobPhone.deviceId);
 
-    // 11e. Owner unbind succeeds via Vercel rewrite route, preserves account ownership, hides sensitive fields
     const vercelConfig = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf-8'));
     assert.ok(
       (vercelConfig.rewrites as Array<{ source: string; destination: string }>).some(
@@ -634,7 +633,7 @@ async function runTests() {
       'vercel.json must rewrite /api/account/license/unbind to /api/auth'
     );
 
-    const ownerUnbind = await invokeApi({
+    const disabledOwnerHttpUnbind = await invokeApi({
       method: 'POST',
       url: '/api/auth?__route=/api/account/license/unbind',
       headers: {
@@ -643,19 +642,47 @@ async function runTests() {
       },
       body: { licenseId: aliceLicId },
     });
-    assert.equal(ownerUnbind.statusCode, 200);
-    assert.equal(ownerUnbind.json.success, true);
-    assert.equal(ownerUnbind.json.licenseSummary.status, 'unactivated');
-    assert.equal(ownerUnbind.json.licenseSummary.hasLicense, true);
-    assert.equal(ownerUnbind.json.licenseSummary.license.linkedDevice, null);
-    assert.equal(ownerUnbind.json.licenseSummary.license.canUnbindDevice, false);
-    assert.ok(ownerUnbind.json.licenseSummary.license.nextUnbindAvailableAt);
-    // Security: no sensitive fields exposed to dashboard
-    assert.equal(ownerUnbind.json.licenseSummary.license.keyHash, undefined);
-    assert.equal(ownerUnbind.json.licenseSummary.license.encryptedKey, undefined);
-    assert.equal(ownerUnbind.json.licenseSummary.license.auditLog, undefined);
-    assert.equal(JSON.stringify(ownerUnbind.json).includes(alicePhone1.deviceId), false);
-    assert.equal(JSON.stringify(ownerUnbind.json).includes(aliceLicKey), false);
+    assert.equal(disabledOwnerHttpUnbind.statusCode, 403);
+    assert.equal(disabledOwnerHttpUnbind.json.code, 'USER_UNBIND_DISABLED');
+
+    // Confirm Alice's active device binding was NOT modified by calling POST /api/account/license/unbind
+    const aliceDocAfterBlockedHttpUnbind = collections.get('licenses')?.get(aliceLicId);
+    assert.equal(aliceDocAfterBlockedHttpUnbind?.status, 'active');
+    assert.equal(aliceDocAfterBlockedHttpUnbind?.linkedDevice?.deviceId, alicePhone1.deviceId);
+    assert.equal(aliceDocAfterBlockedHttpUnbind?.bindingVersion, 1);
+    assert.equal(aliceDocAfterBlockedHttpUnbind?.unbindCount, 0);
+
+    // 11e. Verify internal service helper unbindLicenseDeviceForUser preserves ownership, 24h cooldown & previous-device protections
+    const { unbindLicenseDeviceForUser } = await import('../server/licenses');
+    const crossServiceUnbind = await unbindLicenseDeviceForUser(bobLicId, {
+      googleSub: userSecond.googleSub,
+      email: userSecond.email,
+      emailVerified: true,
+    });
+    assert.equal(crossServiceUnbind.success, false);
+    if (!crossServiceUnbind.success) {
+      assert.equal(crossServiceUnbind.status, 403);
+      assert.equal(crossServiceUnbind.code, 'UNAUTHORIZED');
+    }
+
+    const ownerUnbind = await unbindLicenseDeviceForUser(aliceLicId, {
+      googleSub: userSecond.googleSub,
+      email: userSecond.email,
+      emailVerified: true,
+    });
+    assert.equal(ownerUnbind.success, true);
+    if (ownerUnbind.success && ownerUnbind.licenseSummary) {
+      assert.equal(ownerUnbind.licenseSummary.status, 'unactivated');
+      assert.equal(ownerUnbind.licenseSummary.hasLicense, true);
+      assert.equal(ownerUnbind.licenseSummary.license?.linkedDevice, null);
+      assert.equal(ownerUnbind.licenseSummary.license?.canUnbindDevice, false);
+      assert.ok(ownerUnbind.licenseSummary.license?.nextUnbindAvailableAt);
+      assert.equal((ownerUnbind.licenseSummary.license as any)?.keyHash, undefined);
+      assert.equal((ownerUnbind.licenseSummary.license as any)?.encryptedKey, undefined);
+      assert.equal((ownerUnbind.licenseSummary.license as any)?.auditLog, undefined);
+      assert.equal(JSON.stringify(ownerUnbind).includes(alicePhone1.deviceId), false);
+      assert.equal(JSON.stringify(ownerUnbind).includes(aliceLicKey), false);
+    }
 
     // Confirm Firestore state: ownership anchored to Google sub, bindingVersion incremented, audit recorded
     const aliceDocAfterUnbind = collections.get('licenses')?.get(aliceLicId);
@@ -685,21 +712,20 @@ async function runTests() {
     assert.equal(alicePhone2Activate.statusCode, 200);
     assert.equal(alicePhone2Activate.json.license.linkedDevice.deviceId, alicePhone2.deviceId);
 
-    // 11g. 24-hour user cooldown is enforced on the server
-    const cooldownUnbind = await invokeApi({
-      method: 'POST',
-      url: '/api/account/license/unbind',
-      headers: {
-        cookie: aliceFreshCookie,
-        origin: 'https://zoyalive.vercel.app',
-      },
-      body: { licenseId: aliceLicId },
+    // 11g. 24-hour cooldown is enforced in service helper
+    const cooldownUnbind = await unbindLicenseDeviceForUser(aliceLicId, {
+      googleSub: userSecond.googleSub,
+      email: userSecond.email,
+      emailVerified: true,
     });
-    assert.equal(cooldownUnbind.statusCode, 429);
-    assert.equal(cooldownUnbind.json.code, 'UNBIND_COOLDOWN_ACTIVE');
-    assert.ok(cooldownUnbind.json.nextUnbindAvailableAt);
+    assert.equal(cooldownUnbind.success, false);
+    if (!cooldownUnbind.success) {
+      assert.equal(cooldownUnbind.status, 429);
+      assert.equal(cooldownUnbind.code, 'UNBIND_COOLDOWN_ACTIVE');
+      assert.ok(cooldownUnbind.nextUnbindAvailableAt);
+    }
 
-    // Confirm dashboard also reflects cooldown accurately
+    // Confirm dashboard always sets canUnbindDevice: false
     const dashDuringCooldown = await invokeApi({
       method: 'GET',
       url: '/api/account/dashboard',
@@ -709,41 +735,38 @@ async function runTests() {
     assert.equal(dashDuringCooldown.json.licenseSummary.license.canUnbindDevice, false);
     assert.ok(dashDuringCooldown.json.licenseSummary.license.nextUnbindAvailableAt);
 
-    // 11h. After 24 hours pass, user can unbind again
+    // 11h. After 24 hours pass, service helper can unbind again
     const storedAliceDoc = collections.get('licenses')?.get(aliceLicId);
     assert.ok(storedAliceDoc);
     storedAliceDoc.lastUserUnboundAt = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
     clearLicenseInMemoryCache();
 
-    const postCooldownUnbind = await invokeApi({
-      method: 'POST',
-      url: '/api/account/license/unbind',
-      headers: {
-        cookie: aliceFreshCookie,
-        origin: 'https://zoyalive.vercel.app',
-      },
-      body: { licenseId: aliceLicId },
+    const postCooldownUnbind = await unbindLicenseDeviceForUser(aliceLicId, {
+      googleSub: userSecond.googleSub,
+      email: userSecond.email,
+      emailVerified: true,
     });
-    assert.equal(postCooldownUnbind.statusCode, 200);
-    assert.equal(postCooldownUnbind.json.licenseSummary.status, 'unactivated');
+    assert.equal(postCooldownUnbind.success, true);
+    if (postCooldownUnbind.success && postCooldownUnbind.licenseSummary) {
+      assert.equal(postCooldownUnbind.licenseSummary.status, 'unactivated');
+    }
 
-    // 11i. Revoked license cannot be unbound by user (403 LICENSE_REVOKED)
+    // 11i. Revoked license cannot be unbound (403 LICENSE_REVOKED)
     await revokeLicense(aliceLicId, { reason: 'Test revocation before user unbind' }, adminUser);
-    const revokedUserUnbind = await invokeApi({
-      method: 'POST',
-      url: '/api/account/license/unbind',
-      headers: {
-        cookie: aliceFreshCookie,
-        origin: 'https://zoyalive.vercel.app',
-      },
-      body: { licenseId: aliceLicId },
+    const revokedUserUnbind = await unbindLicenseDeviceForUser(aliceLicId, {
+      googleSub: userSecond.googleSub,
+      email: userSecond.email,
+      emailVerified: true,
     });
-    assert.equal(revokedUserUnbind.statusCode, 403);
-    assert.equal(revokedUserUnbind.json.code, 'LICENSE_REVOKED');
+    assert.equal(revokedUserUnbind.success, false);
+    if (!revokedUserUnbind.success) {
+      assert.equal(revokedUserUnbind.status, 403);
+      assert.equal(revokedUserUnbind.code, 'LICENSE_REVOKED');
+    }
 
-    console.log('PASS 11: User Dashboard device unbind enforces ownership, CSRF, 24h cooldown, previous-device block & safe response shape.');
+    console.log('PASS 11: POST /api/account/license/unbind permanently rejects user self-unbind with 403 USER_UNBIND_DISABLED while preserving auth, CSRF, rate-limit & cooldown safeguards.');
 
-    // 12. User Dashboard Logout / Unbind FCM Notifications (Post-commit dispatch, non-rollback on FCM failure, zero token leakage)
+    // 12. FCM Unbind Notifications (Post-commit dispatch, non-rollback on FCM failure, zero token leakage)
     resetRateLimits();
     const userFcmPayloads: LicenseFcmTransportPayload[] = [];
     setLicenseFcmSenderForTesting(async (payload) => {
@@ -798,7 +821,7 @@ async function runTests() {
     assert.equal(dashWithToken.statusCode, 200);
     assert.equal(JSON.stringify(dashWithToken.json).includes(aliceFcmToken1), false, 'User dashboard must never expose FCM token');
 
-    // Cross-user unbind attempt fails -> NO FCM notification sent
+    // Disabled HTTP endpoint POST /api/account/license/unbind returns 403 USER_UNBIND_DISABLED and sends ZERO FCM notifications
     userFcmPayloads.length = 0;
     const { signedCookie: bobCookieVal } = await createUserSession(
       await upsertGoogleUser({
@@ -811,20 +834,7 @@ async function runTests() {
       fakeReq,
       process.env.SESSION_SECRET!
     );
-    const bobCrossAttempt = await invokeApi({
-      method: 'POST',
-      url: '/api/account/license/unbind',
-      headers: {
-        cookie: `${USER_SESSION_COOKIE_NAME}=${bobCookieVal}`,
-        origin: 'https://zoyalive.vercel.app',
-      },
-      body: { licenseId: userFcmLicId },
-    });
-    assert.equal(bobCrossAttempt.statusCode, 403);
-    assert.equal(userFcmPayloads.length, 0, 'Failed cross-user unbind must not send FCM notification');
-
-    // Owner unbind succeeds -> commits transaction, clears token, sends device-specific license_unbound notification
-    const ownerFcmUnbind = await invokeApi({
+    const disabledHttpUnbindFcm = await invokeApi({
       method: 'POST',
       url: '/api/account/license/unbind',
       headers: {
@@ -833,16 +843,26 @@ async function runTests() {
       },
       body: { licenseId: userFcmLicId },
     });
-    assert.equal(ownerFcmUnbind.statusCode, 200);
-    assert.equal(JSON.stringify(ownerFcmUnbind.json).includes(aliceFcmToken1), false, 'User unbind response must never expose FCM token');
-    assert.equal(userFcmPayloads.length, 1, 'User unbind must dispatch exactly one device-specific FCM message');
+    assert.equal(disabledHttpUnbindFcm.statusCode, 403);
+    assert.equal(disabledHttpUnbindFcm.json.code, 'USER_UNBIND_DISABLED');
+    assert.equal(userFcmPayloads.length, 0, 'Disabled user unbind endpoint must never send FCM notification');
+
+    // Service-level unbind commits transaction, clears token, sends device-specific license_unbound notification
+    const ownerFcmUnbind = await unbindLicenseDeviceForUser(userFcmLicId, {
+      googleSub: userSecond.googleSub,
+      email: userSecond.email,
+      emailVerified: true,
+    });
+    assert.equal(ownerFcmUnbind.success, true);
+    assert.equal(JSON.stringify(ownerFcmUnbind).includes(aliceFcmToken1), false, 'Unbind response must never expose FCM token');
+    assert.equal(userFcmPayloads.length, 1, 'Unbind must dispatch exactly one device-specific FCM message');
     assert.equal(userFcmPayloads[0].token, aliceFcmToken1);
     assert.equal(userFcmPayloads[0].eventType, 'license_unbound');
     assert.equal(userFcmPayloads[0].data.event, 'license_unbound');
     assert.equal(userFcmPayloads[0].data.type, 'license_unbound');
     assert.equal(userFcmPayloads[0].data.action, 'OPEN_LICENSE_ACTIVATION');
-    assert.equal(userFcmPayloads[0].data.deviceId, aliceFcmPhone1.deviceId, 'User unbind FCM event must carry exact Phone 1 deviceId');
-    assert.equal(userFcmPayloads[0].data.bindingVersion, '1', 'User unbind FCM event must carry terminated bindingVersion (1)');
+    assert.equal(userFcmPayloads[0].data.deviceId, aliceFcmPhone1.deviceId, 'Unbind FCM event must carry exact Phone 1 deviceId');
+    assert.equal(userFcmPayloads[0].data.bindingVersion, '1', 'Unbind FCM event must carry terminated bindingVersion (1)');
     assert.ok(typeof userFcmPayloads[0].data.eventId === 'string' && userFcmPayloads[0].data.eventId.startsWith('evt_'));
     const firstUserEventId = userFcmPayloads[0].data.eventId;
     assert.equal(userFcmPayloads[0].data.initiatedBy, 'user');
@@ -867,19 +887,18 @@ async function runTests() {
     assert.equal(regUserFcm2.statusCode, 200);
 
     userFcmPayloads.length = 0;
-    const cooldownBlocked = await invokeApi({
-      method: 'POST',
-      url: '/api/account/license/unbind',
-      headers: {
-        cookie: aliceFreshCookie,
-        origin: 'https://zoyalive.vercel.app',
-      },
-      body: { licenseId: userFcmLicId },
+    const cooldownBlocked = await unbindLicenseDeviceForUser(userFcmLicId, {
+      googleSub: userSecond.googleSub,
+      email: userSecond.email,
+      emailVerified: true,
     });
-    assert.equal(cooldownBlocked.statusCode, 429);
+    assert.equal(cooldownBlocked.success, false);
+    if (!cooldownBlocked.success) {
+      assert.equal(cooldownBlocked.status, 429);
+    }
     assert.equal(userFcmPayloads.length, 0, 'Cooldown-blocked unbind must not send FCM notification');
 
-    // Expire cooldown, simulate FCM throw -> unbind MUST still commit and return 200
+    // Expire cooldown, simulate FCM throw -> unbind MUST still commit
     const userFcmDoc = collections.get('licenses')?.get(userFcmLicId);
     assert.ok(userFcmDoc);
     userFcmDoc.lastUserUnboundAt = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
@@ -890,29 +909,405 @@ async function runTests() {
       throw new Error('Simulated FCM outage during user unbind');
     });
 
-    const userUnbindFcmOutage = await invokeApi({
-      method: 'POST',
-      url: '/api/account/license/unbind',
-      headers: {
-        cookie: aliceFreshCookie,
-        origin: 'https://zoyalive.vercel.app',
-      },
-      body: { licenseId: userFcmLicId },
+    const userUnbindFcmOutage = await unbindLicenseDeviceForUser(userFcmLicId, {
+      googleSub: userSecond.googleSub,
+      email: userSecond.email,
+      emailVerified: true,
     });
-    assert.equal(userUnbindFcmOutage.statusCode, 200, 'User unbind must not roll back when FCM fails');
+    assert.equal(userUnbindFcmOutage.success, true, 'Unbind must not roll back when FCM fails');
     assert.equal(userFcmPayloads.length, 1);
     assert.equal(userFcmPayloads[0].token, aliceFcmToken2);
-    assert.equal(userFcmPayloads[0].data.deviceId, aliceFcmPhone2.deviceId, 'Second user unbind FCM event must carry Phone 2 deviceId');
-    assert.equal(userFcmPayloads[0].data.bindingVersion, '2', 'Second user unbind FCM event must carry terminated bindingVersion (2)');
-    assert.ok(typeof userFcmPayloads[0].data.eventId === 'string' && userFcmPayloads[0].data.eventId !== firstUserEventId, 'Each user unbind event must have a unique eventId');
+    assert.equal(userFcmPayloads[0].data.deviceId, aliceFcmPhone2.deviceId, 'Second unbind FCM event must carry Phone 2 deviceId');
+    assert.equal(userFcmPayloads[0].data.bindingVersion, '2', 'Second unbind FCM event must carry terminated bindingVersion (2)');
+    assert.ok(typeof userFcmPayloads[0].data.eventId === 'string' && userFcmPayloads[0].data.eventId !== firstUserEventId, 'Each unbind event must have a unique eventId');
     assert.equal(collections.get('licenses')?.get(userFcmLicId)?.status, 'unactivated');
     assert.equal(collections.get('licenses')?.get(userFcmLicId)?.bindingVersion, 3);
     assert.equal(collections.get('licenses')?.get(userFcmLicId)?.deviceFcmToken, null);
 
     setLicenseFcmSenderForTesting(null);
-    console.log('PASS 12: User Dashboard unbind dispatches post-commit FCM notification with deviceId, unique eventId & bindingVersion, preserves non-rollback on FCM failure & leaks no tokens.');
+    console.log('PASS 12: Disabled HTTP unbind sends zero FCM events, while underlying unbind dispatches post-commit FCM notification with deviceId, unique eventId & bindingVersion.');
 
-    console.log('\nALL 12 STAGE 1, STAGE 2, DEVICE UNBIND & FCM NOTIFICATION SECURITY & ACCOUNT TESTS PASSED!');
+    // 13. Narrowly Scoped Correction: User Dashboard Unbind Removal, Logout License Semantics & Verified Owner Device Restoration
+    resetRateLimits();
+    const dashboardSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/AccountDashboard.tsx'),
+      'utf-8'
+    );
+    assert.equal(
+      dashboardSource.includes('Unbind Device'),
+      false,
+      'User AccountDashboard.tsx must not expose any Unbind Device button or confirmation text'
+    );
+    assert.equal(
+      dashboardSource.includes('/api/account/license/unbind'),
+      false,
+      'User AccountDashboard.tsx must not call the device-unbind API'
+    );
+    assert.equal(
+      dashboardSource.includes('Logout License'),
+      true,
+      'User AccountDashboard.tsx must expose the Logout License action'
+    );
+    assert.equal(
+      dashboardSource.includes('/api/account/license/logout'),
+      true,
+      'User AccountDashboard.tsx must invoke /api/account/license/logout'
+    );
+
+    const adminManagerSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/admin/LicenseManager.tsx'),
+      'utf-8'
+    );
+    assert.equal(
+      adminManagerSource.includes('Unbind / Rebind Device'),
+      true,
+      'Admin LicenseManager.tsx must preserve Admin Unbind / Rebind Device controls'
+    );
+
+    // Create owner account & active Realme P1 5G license
+    const ownerUser = await upsertGoogleUser({
+      sub: 'owner_riyajul_sub_001',
+      email: 'riyajulansari113b@gmail.com',
+      emailVerified: true,
+      name: 'Riyajul Ansari',
+      picture: null,
+    });
+    const { signedCookie: ownerCookieVal } = await createUserSession(
+      ownerUser,
+      fakeReq,
+      process.env.SESSION_SECRET!
+    );
+    const ownerCookie = `${USER_SESSION_COOKIE_NAME}=${ownerCookieVal}`;
+
+    const ownerLicCreate = await createLifetimeLicense(
+      {
+        customerName: 'Riyajul Ansari',
+        customerEmail: 'riyajulansari113b@gmail.com',
+        licenseType: 'Lifetime',
+      },
+      adminUser
+    );
+    assert.equal(ownerLicCreate.success, true);
+    const ownerLicId = ownerLicCreate.success ? ownerLicCreate.license.id : '';
+    const ownerLicKey = ownerLicCreate.success ? ownerLicCreate.generatedKey : '';
+
+    const realmeP1Device = {
+      deviceId: 'android_realme_p1_5g_rmx3870_verified_01',
+      deviceModel: 'Realme P1 5G',
+      androidVersion: 'Android 14',
+      appVersion: '2.7.0',
+    };
+    const otherAndroidDevice = {
+      deviceId: 'android_intruder_phone_999',
+      deviceModel: 'Nothing Phone (2)',
+      androidVersion: 'Android 14',
+      appVersion: '2.7.0',
+    };
+
+    const actOwnerRealme = await invokeApi({
+      method: 'POST',
+      url: '/api/licenses/activate',
+      body: { licenseKey: ownerLicKey, deviceInfo: realmeP1Device },
+    });
+    assert.equal(actOwnerRealme.statusCode, 200);
+    assert.equal(actOwnerRealme.json?.license?.status, 'active');
+    assert.equal(actOwnerRealme.json?.license?.bindingVersion, 1);
+
+    // Dashboard summary for active bound license must report canUnbindDevice: false
+    const ownerDashBeforeLogout = await invokeApi({
+      method: 'GET',
+      url: '/api/account/dashboard',
+      headers: { cookie: ownerCookie },
+    });
+    assert.equal(ownerDashBeforeLogout.statusCode, 200);
+    assert.equal(ownerDashBeforeLogout.json?.licenseSummary?.status, 'active');
+    assert.equal(
+      ownerDashBeforeLogout.json?.licenseSummary?.license?.canUnbindDevice,
+      false,
+      'User dashboard summary must never enable user-facing device unbind'
+    );
+
+    // Cross-user Logout License attempt must be rejected (403 UNAUTHORIZED)
+    const crossUserLogout = await invokeApi({
+      method: 'POST',
+      url: '/api/account/license/logout',
+      headers: {
+        cookie: `${USER_SESSION_COOKIE_NAME}=${bobCookieVal}`,
+        origin: 'https://zoyalive.vercel.app',
+      },
+      body: { licenseId: ownerLicId },
+    });
+    assert.equal(crossUserLogout.statusCode, 403);
+    assert.equal(crossUserLogout.json?.code, 'UNAUTHORIZED');
+
+    // Snapshot Firestore record before Logout License
+    const beforeLogoutDoc = JSON.parse(
+      JSON.stringify(collections.get('licenses')?.get(ownerLicId))
+    );
+    assert.equal(beforeLogoutDoc.status, 'active');
+    assert.equal(beforeLogoutDoc.linkedDevice.deviceId, realmeP1Device.deviceId);
+    assert.equal(beforeLogoutDoc.bindingVersion, 1);
+    assert.equal(beforeLogoutDoc.unbindCount, 0);
+    assert.equal(beforeLogoutDoc.lastUnboundAt, null);
+    assert.equal(beforeLogoutDoc.lastUserUnboundAt, null);
+    assert.equal(beforeLogoutDoc.lastUnboundDeviceId, null);
+
+    // Track FCM to confirm Logout License sends ZERO unbind notifications
+    userFcmPayloads.length = 0;
+    setLicenseFcmSenderForTesting(async (payload) => {
+      userFcmPayloads.push(payload);
+      return { ok: true, messageId: 'should_not_send' };
+    });
+
+    // Owner executes Logout License via Vercel rewrite route
+    const ownerLogoutRes = await invokeApi({
+      method: 'POST',
+      url: '/api/auth?__route=/api/account/license/logout',
+      headers: {
+        cookie: ownerCookie,
+        origin: 'https://zoyalive.vercel.app',
+      },
+      body: { licenseId: ownerLicId },
+    });
+    setLicenseFcmSenderForTesting(null);
+    assert.equal(ownerLogoutRes.statusCode, 200);
+    assert.equal(ownerLogoutRes.json?.success, true);
+    assert.equal(ownerLogoutRes.json?.loggedOut, true);
+    assert.equal(ownerLogoutRes.json?.deviceBindingPreserved, true);
+    assert.equal(userFcmPayloads.length, 0, 'Logout License must never send a license_unbound FCM event');
+
+    // Website session must now be logged out (cookie cleared & session invalidated)
+    const dashAfterLogout = await invokeApi({
+      method: 'GET',
+      url: '/api/account/dashboard',
+      headers: { cookie: ownerCookie },
+    });
+    assert.equal(dashAfterLogout.statusCode, 401, 'Website dashboard session must be invalidated after Logout License');
+
+    // Server-side license binding, bindingVersion, timestamps, unbindCount & auditLog must remain 100% unchanged!
+    const afterLogoutDoc = collections.get('licenses')?.get(ownerLicId);
+    assert.ok(afterLogoutDoc);
+    assert.equal(afterLogoutDoc.status, 'active', 'Logout License must NOT reset active license to unactivated');
+    assert.deepEqual(
+      afterLogoutDoc.linkedDevice,
+      beforeLogoutDoc.linkedDevice,
+      'Logout License must NOT clear server-side linkedDevice binding'
+    );
+    assert.equal(afterLogoutDoc.bindingVersion, beforeLogoutDoc.bindingVersion, 'Logout License must NOT change bindingVersion');
+    assert.equal(afterLogoutDoc.lastUnboundAt, null, 'Logout License must NOT update lastUnboundAt');
+    assert.equal(afterLogoutDoc.lastUserUnboundAt, null, 'Logout License must NOT update lastUserUnboundAt');
+    assert.equal(afterLogoutDoc.lastUnboundDeviceId, null, 'Logout License must NOT update lastUnboundDeviceId');
+    assert.equal(afterLogoutDoc.unbindCount, 0, 'Logout License must NOT increment unbindCount');
+    assert.equal(afterLogoutDoc.licenseType, 'Lifetime', 'Lifetime entitlement must remain intact');
+    assert.deepEqual(afterLogoutDoc.auditLog, beforeLogoutDoc.auditLog, 'Audit history must remain intact');
+
+    // Same bound Android device (Realme P1 5G) can enter the same valid license key and authenticate again after logout
+    const sameDeviceReauthActivate = await invokeApi({
+      method: 'POST',
+      url: '/api/licenses/activate',
+      body: { licenseKey: ownerLicKey, deviceInfo: realmeP1Device },
+    });
+    assert.equal(sameDeviceReauthActivate.statusCode, 200, 'Same bound device must authenticate via /activate after logout');
+    assert.equal(sameDeviceReauthActivate.json?.valid, true);
+    assert.equal(sameDeviceReauthActivate.json?.status, 'active');
+
+    const sameDeviceReauthVerify = await invokeApi({
+      method: 'POST',
+      url: '/api/licenses/verify',
+      body: { licenseKey: ownerLicKey, deviceInfo: realmeP1Device },
+    });
+    assert.equal(sameDeviceReauthVerify.statusCode, 200, 'Same bound device must verify via /verify after logout');
+    assert.equal(sameDeviceReauthVerify.json?.valid, true);
+
+    // Different Android device must NOT gain access after user logged out
+    const differentDeviceAfterLogout = await invokeApi({
+      method: 'POST',
+      url: '/api/licenses/activate',
+      body: { licenseKey: ownerLicKey, deviceInfo: otherAndroidDevice },
+    });
+    assert.equal(differentDeviceAfterLogout.statusCode, 403, 'Different device must still be blocked after Logout License');
+    assert.equal(differentDeviceAfterLogout.json?.code, 'DEVICE_MISMATCH');
+
+    // Admin Unbind / Rebind still works, and verified Owner-Device Restoration is strictly restricted to verified identity
+    const { rebindLicenseDeviceByAdmin, restoreOwnerDeviceBindingByAdmin } = await import(
+      '../server/licenses'
+    );
+    const adminUnbindOwner = await rebindLicenseDeviceByAdmin(
+      ownerLicId,
+      { reason: 'Accidental unbind during testing' },
+      adminUser
+    );
+    assert.equal(adminUnbindOwner.success, true, 'Admin Unbind/Rebind must continue to work');
+    if (adminUnbindOwner.success) {
+      assert.equal(adminUnbindOwner.license.status, 'unactivated');
+      assert.equal(adminUnbindOwner.license.linkedDevice, null);
+      assert.equal(adminUnbindOwner.license.lastUnboundDeviceId, realmeP1Device.deviceId);
+      assert.equal(adminUnbindOwner.license.bindingVersion, 2);
+    }
+
+    // 7a. Arbitrary non-owner user license CANNOT use restoreOwnerDeviceBindingByAdmin
+    const nonOwnerUnbind = await rebindLicenseDeviceByAdmin(
+      bobLicId,
+      { reason: 'Admin unbind Bob phone' },
+      adminUser
+    );
+    assert.equal(nonOwnerUnbind.success, true);
+    const nonOwnerRestoreAttempt = await restoreOwnerDeviceBindingByAdmin(
+      bobLicId,
+      { deviceId: bobPhone.deviceId, expectedDeviceModel: 'Realme P1 5G' },
+      adminUser
+    );
+    assert.equal(nonOwnerRestoreAttempt.success, false, 'Non-owner license must NEVER be eligible for owner device restoration');
+    if (!nonOwnerRestoreAttempt.success) {
+      assert.equal(nonOwnerRestoreAttempt.status, 403);
+      assert.equal(nonOwnerRestoreAttempt.code, 'FORBIDDEN_NON_OWNER');
+    }
+
+    // 7b. Missing / guessed / mismatched deviceId or missing / empty / wrong-case / different expectedDeviceModel on owner license is rejected without modifying record
+    const missingIdRestore = await restoreOwnerDeviceBindingByAdmin(
+      ownerLicId,
+      { deviceId: '', expectedDeviceModel: 'Realme P1 5G' },
+      adminUser
+    );
+    assert.equal(missingIdRestore.success, false);
+    if (!missingIdRestore.success) {
+      assert.equal(missingIdRestore.code, 'UNVERIFIABLE_DEVICE_IDENTITY');
+    }
+
+    const missingModelRestore = await restoreOwnerDeviceBindingByAdmin(
+      ownerLicId,
+      { deviceId: realmeP1Device.deviceId },
+      adminUser
+    );
+    assert.equal(missingModelRestore.success, false, 'Missing expectedDeviceModel must be rejected');
+    if (!missingModelRestore.success) {
+      assert.equal(missingModelRestore.status, 403);
+      assert.equal(missingModelRestore.code, 'DEVICE_IDENTITY_MISMATCH');
+    }
+
+    const emptyModelRestore = await restoreOwnerDeviceBindingByAdmin(
+      ownerLicId,
+      { deviceId: realmeP1Device.deviceId, expectedDeviceModel: '   ' },
+      adminUser
+    );
+    assert.equal(emptyModelRestore.success, false, 'Empty expectedDeviceModel must be rejected');
+    if (!emptyModelRestore.success) {
+      assert.equal(emptyModelRestore.status, 403);
+      assert.equal(emptyModelRestore.code, 'DEVICE_IDENTITY_MISMATCH');
+    }
+
+    const wrongCaseModelRestore = await restoreOwnerDeviceBindingByAdmin(
+      ownerLicId,
+      { deviceId: realmeP1Device.deviceId, expectedDeviceModel: 'realme p1 5g' },
+      adminUser
+    );
+    assert.equal(wrongCaseModelRestore.success, false, 'Non-exact case expectedDeviceModel must be rejected');
+    if (!wrongCaseModelRestore.success) {
+      assert.equal(wrongCaseModelRestore.status, 403);
+      assert.equal(wrongCaseModelRestore.code, 'DEVICE_IDENTITY_MISMATCH');
+    }
+
+    const wrongIdRestore = await restoreOwnerDeviceBindingByAdmin(
+      ownerLicId,
+      { deviceId: 'android_guessed_wrong_device_id_999', expectedDeviceModel: 'Realme P1 5G' },
+      adminUser
+    );
+    assert.equal(wrongIdRestore.success, false);
+    if (!wrongIdRestore.success) {
+      assert.equal(wrongIdRestore.status, 403);
+      assert.equal(wrongIdRestore.code, 'DEVICE_IDENTITY_MISMATCH');
+    }
+
+    const wrongModelRestore = await restoreOwnerDeviceBindingByAdmin(
+      ownerLicId,
+      { deviceId: realmeP1Device.deviceId, expectedDeviceModel: 'Fake Model X' },
+      adminUser
+    );
+    assert.equal(wrongModelRestore.success, false);
+    if (!wrongModelRestore.success) {
+      assert.equal(wrongModelRestore.status, 403);
+      assert.equal(wrongModelRestore.code, 'DEVICE_IDENTITY_MISMATCH');
+    }
+
+    // Confirm owner record was NOT modified by any failed restoration attempt
+    const ownerDocAfterFailedRestores = collections.get('licenses')?.get(ownerLicId);
+    assert.equal(ownerDocAfterFailedRestores?.status, 'unactivated');
+    assert.equal(ownerDocAfterFailedRestores?.linkedDevice, null);
+    assert.equal(ownerDocAfterFailedRestores?.lastUnboundDeviceId, realmeP1Device.deviceId);
+
+    // 7c. Verified owner Realme P1 5G device identity succeeds, preserves lifetime entitlement & audit history, and allows phone to authenticate
+    const auditLenBeforeRestore = (ownerDocAfterFailedRestores?.auditLog || []).length;
+    const originalActivatedAt = ownerDocAfterFailedRestores?.activatedAt;
+    const verifiedRestore = await restoreOwnerDeviceBindingByAdmin(
+      ownerLicId,
+      {
+        deviceId: realmeP1Device.deviceId,
+        expectedDeviceModel: 'Realme P1 5G',
+        androidVersion: realmeP1Device.androidVersion,
+        appVersion: realmeP1Device.appVersion,
+        reason: 'Restoring verified owner Realme P1 5G binding after test unbind',
+      },
+      adminUser
+    );
+    assert.equal(verifiedRestore.success, true, 'Verified owner Realme P1 5G restoration must succeed');
+    if (verifiedRestore.success) {
+      assert.equal(verifiedRestore.license.status, 'active');
+      assert.equal(verifiedRestore.license.licenseType, 'Lifetime');
+      assert.equal(verifiedRestore.license.activatedAt, originalActivatedAt, 'Original activatedAt must be preserved');
+      assert.equal(verifiedRestore.license.linkedDevice?.deviceId, realmeP1Device.deviceId);
+      assert.equal(verifiedRestore.license.linkedDevice?.deviceModel, 'Realme P1 5G');
+      assert.equal(verifiedRestore.license.lastUnboundDeviceId, null);
+      assert.equal(verifiedRestore.license.bindingVersion, 2);
+      assert.equal(verifiedRestore.license.auditLog.length, auditLenBeforeRestore + 1, 'Full audit history must be preserved and appended');
+    }
+
+    const realmeVerifyAfterRestore = await invokeApi({
+      method: 'POST',
+      url: '/api/licenses/verify',
+      body: { licenseKey: ownerLicKey, deviceInfo: realmeP1Device },
+    });
+    assert.equal(realmeVerifyAfterRestore.statusCode, 200);
+    assert.equal(realmeVerifyAfterRestore.json?.valid, true);
+
+    // 7d. Verify server/compiledApiHandler.js accurately reflects latest source implementations
+    const compiledBundleSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'server/compiledApiHandler.js'),
+      'utf-8'
+    );
+    assert.equal(
+      compiledBundleSource.includes('/api/account/license/logout'),
+      true,
+      'compiledApiHandler.js must include POST /api/account/license/logout'
+    );
+    assert.equal(
+      compiledBundleSource.includes('USER_UNBIND_DISABLED'),
+      true,
+      'compiledApiHandler.js must include USER_UNBIND_DISABLED handling'
+    );
+    assert.equal(
+      compiledBundleSource.includes('restore_device'),
+      true,
+      'compiledApiHandler.js must include restore_device action'
+    );
+    assert.equal(
+      compiledBundleSource.includes('restoreOwnerDeviceBindingByAdmin'),
+      true,
+      'compiledApiHandler.js must include restoreOwnerDeviceBindingByAdmin'
+    );
+    assert.equal(
+      compiledBundleSource.includes('/api/licenses/jwks'),
+      true,
+      'compiledApiHandler.js must include GET /api/licenses/jwks'
+    );
+    assert.equal(
+      compiledBundleSource.includes('CANONICAL_OWNER_DEVICE_MODEL = "Realme P1 5G"'),
+      true,
+      'compiledApiHandler.js must include exact Realme P1 5G device model enforcement'
+    );
+
+    console.log('PASS 13: User Dashboard unbind removed, Logout License preserves server device binding, same-device re-auth works, intruder blocked, Admin Unbind/Rebind preserved, owner restoration restricted to verified Realme P1 5G identity & compiled bundle synced.');
+
+    console.log('\nALL 13 STAGE 1, STAGE 2, LOGOUT LICENSE, ADMIN UNBIND, FCM & OWNER RESTORATION TESTS PASSED!');
   } finally {
     setLicenseFcmSenderForTesting(null);
     setGoogleJwksProviderForTests(null);

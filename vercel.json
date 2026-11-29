@@ -98,6 +98,10 @@
       "destination": "/api/auth?__route=/api/account/license/unbind"
     },
     {
+      "source": "/api/account/license/logout",
+      "destination": "/api/auth?__route=/api/account/license/logout"
+    },
+    {
       "source": "/account",
       "destination": "/index.html"
     }

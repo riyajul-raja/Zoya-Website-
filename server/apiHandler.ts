@@ -54,6 +54,8 @@ import {
   getUserOwnedLicenseSummary,
   revealLicenseKeyForUser,
   unbindLicenseDeviceForUser,
+  logoutLicenseForUser,
+  restoreOwnerDeviceBindingByAdmin,
   registerLicenseDeviceFcmToken,
   sanitizeLicenseForResponse,
   LicenseStorageError,
@@ -725,7 +727,7 @@ export async function handleApiRequest(
         return true;
       }
 
-      // 7. POST /api/account/license/unbind (Protected owner-only device unbind / logout)
+      // 7. POST /api/account/license/unbind (Permanently disabled user self-unbind; preserves CSRF, rate-limit & auth checks)
       if (pathname === '/api/account/license/unbind') {
         if (method !== 'POST') {
           sendError(res, 405, `Method ${method} Not Allowed. Expected POST.`);
@@ -757,6 +759,47 @@ export async function handleApiRequest(
           return true;
         }
 
+        sendError(
+          res,
+          403,
+          'User-initiated device unbinding is permanently disabled. Use Logout License to sign out of your website session without unbinding your Android device.',
+          'USER_UNBIND_DISABLED'
+        );
+        return true;
+      }
+
+      // 8. POST /api/account/license/logout (Logs license out of website session WITHOUT unbinding server-side device)
+      if (pathname === '/api/account/license/logout') {
+        if (method !== 'POST') {
+          sendError(res, 405, `Method ${method} Not Allowed. Expected POST.`);
+          return true;
+        }
+
+        if (!verifySameOriginRequest(req)) {
+          sendError(res, 403, 'Cross-origin requests are not permitted.', 'CSRF_ORIGIN_MISMATCH');
+          return true;
+        }
+
+        const logoutLimit = checkRateLimit(req, {
+          namespace: 'account_license_logout',
+          maxRequests: 15,
+          windowMs: 60_000,
+        });
+        applyRateLimitHeaders(res, logoutLimit);
+        if (!logoutLimit.allowed) {
+          sendError(res, 429, `Too many requests. Please wait ${logoutLimit.retryAfterSeconds}s.`, 'RATE_LIMITED');
+          return true;
+        }
+
+        const authResult = await getAuthenticatedUserFromRequest(req);
+        if (!authResult.authenticated || !authResult.user) {
+          if (authResult.hadCookie && !authResult.storageUnavailable) {
+            clearUserSessionCookie(req, res);
+          }
+          sendError(res, 401, 'Authentication required.', 'UNAUTHENTICATED');
+          return true;
+        }
+
         let body: { licenseId?: unknown } = {};
         try {
           body = await parseJsonBody<{ licenseId?: unknown }>(req);
@@ -771,28 +814,25 @@ export async function handleApiRequest(
           return true;
         }
 
-        const unbound = await unbindLicenseDeviceForUser(licenseId, {
+        const loggedOut = await logoutLicenseForUser(licenseId, {
           googleSub: authResult.user.googleSub,
           email: authResult.user.email,
           emailVerified: authResult.user.emailVerified,
         });
 
-        if (!unbound.success) {
-          sendJson(res, unbound.status, {
-            success: false,
-            error: unbound.error || 'Unable to unbind license device.',
-            ...(unbound.code ? { code: unbound.code } : {}),
-            ...(unbound.nextUnbindAvailableAt
-              ? { nextUnbindAvailableAt: unbound.nextUnbindAvailableAt }
-              : {}),
-          });
+        if (!loggedOut.success) {
+          sendError(res, loggedOut.status, loggedOut.error || 'Unable to log out license.', loggedOut.code);
           return true;
         }
 
+        await invalidateUserSessionFromRequest(req, res);
         sendJson(res, 200, {
           success: true,
-          message: unbound.message,
-          licenseSummary: unbound.licenseSummary,
+          loggedOut: true,
+          deviceBindingPreserved: true,
+          message:
+            loggedOut.message ||
+            'License logged out of your website session. Your Android device binding remains active.',
         });
         return true;
       }
@@ -1921,6 +1961,20 @@ export async function handleApiRequest(
             return true;
           }
 
+          if (action === 'restore_device') {
+            const restored = await restoreOwnerDeviceBindingByAdmin(licenseId, body, user);
+            if (!restored.success) {
+              sendError(res, restored.status, restored.error, restored.code);
+              return true;
+            }
+            sendJson(res, 200, {
+              success: true,
+              message: `Verified owner device binding restored to ${restored.license.linkedDevice?.deviceModel} (${restored.license.linkedDevice?.deviceId}).`,
+              license: sanitizeLicenseForResponse(restored.license),
+            });
+            return true;
+          }
+
           if (action === 'revoke') {
             const revoked = await revokeLicense(licenseId, body, user);
             if (!revoked.success) {
@@ -1938,7 +1992,7 @@ export async function handleApiRequest(
           sendError(
             res,
             400,
-            'Invalid license action. Supported actions: "reveal", "rebind", "unbind", "revoke".'
+            'Invalid license action. Supported actions: "reveal", "rebind", "unbind", "restore_device", "revoke".'
           );
           return true;
         }

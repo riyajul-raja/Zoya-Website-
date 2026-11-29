@@ -2385,7 +2385,7 @@ export async function getUserOwnedLicenseSummary(user: {
       lastSeenAt: rec.lastSeenAt,
       revokedAt: rec.revokedAt,
       canRevealKey: Boolean(rec.encryptedKey && encryptionConfigured && rec.status !== 'revoked'),
-      canUnbindDevice: Boolean(rec.status === 'active' && rec.linkedDevice && !cooldown.active),
+      canUnbindDevice: false,
       lastUnboundAt: rec.lastUnboundAt ?? null,
       nextUnbindAvailableAt: cooldown.active ? cooldown.nextUnbindAvailableAt : null,
       matchMethod: primary.matchMethod,
@@ -2709,6 +2709,399 @@ export async function unbindLicenseDeviceForUser(
       }
       throw new LicenseStorageError(
         'Persistent license storage (Cloud Firestore) failed while unbinding license device.',
+        err
+      );
+    }
+  });
+}
+
+export interface UserLogoutLicenseResult {
+  success: boolean;
+  status: number;
+  loggedOut?: boolean;
+  deviceBindingPreserved?: boolean;
+  message?: string;
+  error?: string;
+  code?: 'LICENSE_NOT_FOUND' | 'UNAUTHORIZED' | 'STORAGE_UNAVAILABLE';
+}
+
+/**
+ * Logs an authenticated license owner out of their website/dashboard license session
+ * WITHOUT modifying the server-side device binding or license state.
+ * - Verifies license ownership strictly server-side (`userSub` or verified Google email).
+ * - Does NOT clear `linkedDevice`.
+ * - Does NOT change `bindingVersion`.
+ * - Does NOT update `lastUnboundAt`, `lastUserUnboundAt`, or `lastUnboundDeviceId`.
+ * - Does NOT increment `unbindCount`.
+ * - Does NOT reset an active license to `unactivated`.
+ * - Does NOT send any `license_unbound` FCM notification.
+ */
+export async function logoutLicenseForUser(
+  licenseId: string,
+  user: { googleSub: string; email: string; emailVerified: boolean }
+): Promise<UserLogoutLicenseResult> {
+  const cleanId = sanitizeText(licenseId, 100);
+  if (!cleanId) {
+    return {
+      success: false,
+      status: 400,
+      error: 'License ID is required.',
+    };
+  }
+
+  try {
+    assertStorageAvailable();
+
+    const snap = await serverGetDocumentById('licenses', cleanId);
+    if (!snap.exists || !snap.data) {
+      return {
+        success: false,
+        status: 404,
+        code: 'LICENSE_NOT_FOUND',
+        error: 'License record not found.',
+      };
+    }
+
+    const current = normalizeRecordOnRead(snap.data);
+    const ownership = isLicenseOwnedByAuthenticatedUser(current, user);
+    if (!ownership) {
+      return {
+        success: false,
+        status: 403,
+        code: 'UNAUTHORIZED',
+        error: 'You are not authorized to access or log out this license.',
+      };
+    }
+
+    return {
+      success: true,
+      status: 200,
+      loggedOut: true,
+      deviceBindingPreserved: true,
+      message:
+        'License logged out of your website session. Your Android device binding remains active and unchanged.',
+    };
+  } catch (err) {
+    if (err instanceof LicenseStorageError) {
+      return {
+        success: false,
+        status: 503,
+        code: 'STORAGE_UNAVAILABLE',
+        error: err.message,
+      };
+    }
+    throw new LicenseStorageError(
+      'Persistent license storage (Cloud Firestore) failed while verifying license logout.',
+      err
+    );
+  }
+}
+
+export const CANONICAL_OWNER_EMAIL = 'riyajulansari113b@gmail.com';
+export const CANONICAL_OWNER_DEVICE_MODEL = 'Realme P1 5G';
+
+export interface RestoreOwnerDeviceBindingInput {
+  deviceId?: unknown;
+  expectedDeviceModel?: unknown;
+  androidVersion?: unknown;
+  appVersion?: unknown;
+  reason?: unknown;
+}
+
+export type RestoreOwnerDeviceBindingResult =
+  | { success: true; license: LicenseRecord }
+  | {
+      success: false;
+      status: number;
+      error: string;
+      code?:
+        | 'UNAUTHORIZED'
+        | 'LICENSE_NOT_FOUND'
+        | 'LICENSE_REVOKED'
+        | 'FORBIDDEN_NON_OWNER'
+        | 'ALREADY_BOUND_TO_DEVICE'
+        | 'BOUND_TO_DIFFERENT_DEVICE'
+        | 'UNVERIFIABLE_DEVICE_IDENTITY'
+        | 'DEVICE_IDENTITY_MISMATCH'
+        | 'STORAGE_UNAVAILABLE';
+    };
+
+/**
+ * Extracts a previously bound/released device identity (`deviceModel` and `deviceId`) from the
+ * license's immutable `auditLog` entries matching `expectedDeviceId`.
+ */
+function extractVerifiedUnboundDeviceFromAudit(
+  record: LicenseRecord,
+  expectedDeviceId: string
+): { deviceId: string; deviceModel: string } | null {
+  const entries = Array.isArray(record.auditLog) ? [...record.auditLog].reverse() : [];
+  const patterns = [
+    /Released from (.+?) \(([^()]+)\)\./i,
+    /permanently bound to (.+?) \(([^()]+)\)\./i,
+  ];
+
+  for (const entry of entries) {
+    const details = typeof entry?.details === 'string' ? entry.details : '';
+    for (const regex of patterns) {
+      const match = details.match(regex);
+      if (match) {
+        const model = match[1]?.trim() || '';
+        const id = match[2]?.trim() || '';
+        if (id === expectedDeviceId && model.length >= 2) {
+          return {
+            deviceId: id,
+            deviceModel: model,
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Restores an accidentally unbound owner license binding back to its verified previous device.
+ * - Strictly restricted to authenticated administrators AND the canonical owner account (`riyajulansari113b@gmail.com`).
+ * - Arbitrary non-owner users can NEVER reclaim or restore previously unbound devices.
+ * - Never guesses or fabricates a device ID: requires an explicit, valid `deviceId` that strictly matches
+ *   `current.lastUnboundDeviceId` AND is corroborated by the license's immutable `auditLog`.
+ * - Requires `expectedDeviceModel` to equal exactly `"Realme P1 5G"` and verifies that the historical audit log model matches.
+ * - Does not generate a new license, delete the existing license, or reset lifetime entitlement / original `activatedAt`.
+ * - Preserves full append-only audit history inside an atomic Firestore transaction.
+ */
+export async function restoreOwnerDeviceBindingByAdmin(
+  licenseId: string,
+  input: RestoreOwnerDeviceBindingInput,
+  admin: AdminUser
+): Promise<RestoreOwnerDeviceBindingResult> {
+  if (!admin || admin.role !== 'admin') {
+    return {
+      success: false,
+      status: 401,
+      code: 'UNAUTHORIZED',
+      error: 'Unauthorized administrator session.',
+    };
+  }
+
+  const cleanId = sanitizeText(licenseId, 100);
+  if (!cleanId) {
+    return {
+      success: false,
+      status: 400,
+      error: 'License ID is required.',
+    };
+  }
+
+  if (!isValidDeviceId(input?.deviceId)) {
+    return {
+      success: false,
+      status: 400,
+      code: 'UNVERIFIABLE_DEVICE_IDENTITY',
+      error:
+        'A valid, verified Android deviceId is required to restore an owner device binding. Device IDs are never guessed or fabricated.',
+    };
+  }
+  const requestedDeviceId = String(input.deviceId).trim();
+  const expectedModel =
+    typeof input?.expectedDeviceModel === 'string' ? input.expectedDeviceModel.trim() : '';
+  const reason =
+    sanitizeText(input?.reason, 300) ||
+    'Restored verified owner device binding after accidental test unbind';
+
+  return withLicenseLock(async () => {
+    try {
+      assertStorageAvailable();
+
+      const txResult = await serverRunTransaction(async (tx) => {
+        const snap = await tx.get('licenses', cleanId);
+        if (!snap.exists || !snap.data) {
+          return { type: 'not_found' as const };
+        }
+
+        const current = normalizeRecordOnRead(snap.data);
+        if (current.status === 'revoked') {
+          return { type: 'revoked' as const };
+        }
+
+        const normalizedOwnerEmail = (current.customerEmail || '').trim().toLowerCase();
+        if (normalizedOwnerEmail !== CANONICAL_OWNER_EMAIL) {
+          return { type: 'non_owner' as const };
+        }
+
+        if (current.status === 'active' && current.linkedDevice && current.linkedDevice.deviceId) {
+          if (current.linkedDevice.deviceId === requestedDeviceId) {
+            return { type: 'already_bound_same' as const };
+          }
+          return { type: 'bound_different' as const };
+        }
+
+        if (!expectedModel || expectedModel !== CANONICAL_OWNER_DEVICE_MODEL) {
+          return {
+            type: 'mismatch' as const,
+            reason: `Owner device restoration requires expectedDeviceModel to equal exactly "${CANONICAL_OWNER_DEVICE_MODEL}".`,
+          };
+        }
+
+        if (!current.lastUnboundDeviceId) {
+          return {
+            type: 'unverifiable' as const,
+            reason: 'License record does not have a recorded lastUnboundDeviceId to verify against.',
+          };
+        }
+
+        if (current.lastUnboundDeviceId !== requestedDeviceId) {
+          return {
+            type: 'mismatch' as const,
+            reason:
+              'Supplied deviceId does not match the license record lastUnboundDeviceId.',
+          };
+        }
+
+        const auditDevice = extractVerifiedUnboundDeviceFromAudit(current, requestedDeviceId);
+        if (!auditDevice) {
+          return {
+            type: 'unverifiable' as const,
+            reason:
+              'Could not corroborate the unbound device identity and model in the license audit history.',
+          };
+        }
+
+        if (
+          auditDevice.deviceModel !== CANONICAL_OWNER_DEVICE_MODEL ||
+          auditDevice.deviceModel !== expectedModel
+        ) {
+          return {
+            type: 'mismatch' as const,
+            reason: `Verified audit history device model ("${auditDevice.deviceModel}") does not match the required model ("${CANONICAL_OWNER_DEVICE_MODEL}").`,
+          };
+        }
+
+        const nowIso = new Date().toISOString();
+        const actorLabel = `${admin.name} <${admin.email}>`;
+        const safeBindingVersion = current.bindingVersion >= 1 ? current.bindingVersion : 1;
+
+        const restoredLinkedDevice: LinkedDeviceInfo = {
+          deviceId: auditDevice.deviceId,
+          deviceModel: auditDevice.deviceModel,
+          androidVersion:
+            typeof input?.androidVersion === 'string' && input.androidVersion.trim()
+              ? input.androidVersion.trim().slice(0, 60)
+              : null,
+          appVersion:
+            typeof input?.appVersion === 'string' && input.appVersion.trim()
+              ? input.appVersion.trim().slice(0, 60)
+              : null,
+          linkedAt: nowIso,
+        };
+
+        const auditEntry: LicenseAuditEntry = {
+          id: `aud_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+          action: 'activated',
+          timestamp: nowIso,
+          actor: actorLabel,
+          details: `Verified owner device binding restored to ${auditDevice.deviceModel} (${auditDevice.deviceId}) (binding v${safeBindingVersion}). Reason: ${reason}`,
+        };
+
+        const updated: LicenseRecord = sanitizeRecordForStorage({
+          ...current,
+          status: 'active',
+          linkedDevice: restoredLinkedDevice,
+          lastUnboundDeviceId: null,
+          activatedAt: current.activatedAt || nowIso,
+          lastSeenAt: nowIso,
+          bindingVersion: safeBindingVersion,
+          updatedAt: nowIso,
+          auditLog: [...(current.auditLog || []), auditEntry],
+        });
+
+        tx.set('licenses', current.id, updated);
+        return {
+          type: 'success' as const,
+          record: updated,
+        };
+      });
+
+      if (txResult.type === 'not_found') {
+        return {
+          success: false,
+          status: 404,
+          code: 'LICENSE_NOT_FOUND',
+          error: 'License record not found.',
+        };
+      }
+
+      if (txResult.type === 'revoked') {
+        return {
+          success: false,
+          status: 400,
+          code: 'LICENSE_REVOKED',
+          error: 'Cannot restore device binding on a revoked license.',
+        };
+      }
+
+      if (txResult.type === 'non_owner') {
+        return {
+          success: false,
+          status: 403,
+          code: 'FORBIDDEN_NON_OWNER',
+          error:
+            'Owner-device restoration is strictly restricted to the verified owner account. Arbitrary users cannot reclaim previously unbound devices.',
+        };
+      }
+
+      if (txResult.type === 'already_bound_same') {
+        return {
+          success: false,
+          status: 400,
+          code: 'ALREADY_BOUND_TO_DEVICE',
+          error: 'This license is already actively bound to this verified device.',
+        };
+      }
+
+      if (txResult.type === 'bound_different') {
+        return {
+          success: false,
+          status: 409,
+          code: 'BOUND_TO_DIFFERENT_DEVICE',
+          error: 'This license is currently actively bound to another device.',
+        };
+      }
+
+      if (txResult.type === 'unverifiable') {
+        return {
+          success: false,
+          status: 400,
+          code: 'UNVERIFIABLE_DEVICE_IDENTITY',
+          error: txResult.reason,
+        };
+      }
+
+      if (txResult.type === 'mismatch') {
+        return {
+          success: false,
+          status: 403,
+          code: 'DEVICE_IDENTITY_MISMATCH',
+          error: txResult.reason,
+        };
+      }
+
+      const saved = txResult.record;
+      invalidateLicenseCaches(saved.id, saved.keyHash);
+      return {
+        success: true,
+        license: sanitizeLicenseForResponse(saved),
+      };
+    } catch (err) {
+      if (err instanceof LicenseStorageError) {
+        return {
+          success: false,
+          status: 503,
+          code: 'STORAGE_UNAVAILABLE',
+          error: err.message,
+        };
+      }
+      throw new LicenseStorageError(
+        'Persistent license storage (Cloud Firestore) failed while restoring owner device binding.',
         err
       );
     }

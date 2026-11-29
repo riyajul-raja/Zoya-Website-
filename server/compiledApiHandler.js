@@ -1,5 +1,5 @@
 // server/apiHandler.ts
-import crypto6 from "crypto";
+import crypto7 from "crypto";
 import path2 from "path";
 
 // server/storage.ts
@@ -984,57 +984,36 @@ function parseApkBuffer(apkBuffer) {
 
 // server/auth.ts
 import crypto2 from "crypto";
-
-// firebase-applet-config.json
-var firebase_applet_config_default = {
-  projectId: "distinguished-arena-4wr9b",
-  appId: "1:637371888461:web:07815ddf5396a2648cfd04",
-  apiKey: "AIzaSyC12px3Oua-fE5zvKlNkC8GBlqQpwqAxmE",
-  authDomain: "distinguished-arena-4wr9b.firebaseapp.com",
-  firestoreDatabaseId: "ai-studio-zoyaaiassistant-e56902ff-e9da-4d13-ba83-43ec01e84e99",
-  storageBucket: "distinguished-arena-4wr9b.firebasestorage.app",
-  messagingSenderId: "637371888461",
-  measurementId: "",
-  oAuthClientId: "637371888461-of1t68o1p0g16og0amo50fid6lf6kl1g.apps.googleusercontent.com",
-  recaptchaSiteKey: ""
+var AdminAuthConfigurationError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.status = 500;
+    this.code = "ADMIN_AUTH_NOT_CONFIGURED";
+    this.name = "AdminAuthConfigurationError";
+  }
 };
-
-// server/auth.ts
-var DEFAULT_ADMIN_PIN = "8825316434";
-var cachedDerivedJwtSecret = null;
-var loggedJwtSecretNotice = false;
 function getAdminPin() {
   const envPin = process.env.ZOYA_ADMIN_PIN;
-  if (envPin !== void 0 && envPin !== null && String(envPin).trim().length > 0) {
-    return String(envPin).trim();
+  const cleanPin = envPin !== void 0 && envPin !== null ? String(envPin).trim() : "";
+  if (!cleanPin) {
+    throw new AdminAuthConfigurationError(
+      "Admin authentication is not configured on the server: ZOYA_ADMIN_PIN environment variable is required."
+    );
   }
-  return DEFAULT_ADMIN_PIN;
-}
-function readServerIdentitySalt() {
-  if (firebase_applet_config_default && typeof firebase_applet_config_default.firestoreDatabaseId === "string" && typeof firebase_applet_config_default.appId === "string") {
-    return `${firebase_applet_config_default.projectId || "zoya"}:${firebase_applet_config_default.firestoreDatabaseId}:${firebase_applet_config_default.appId}`;
-  }
-  return "zoya-server-jwt-derivation-v2";
+  return cleanPin;
 }
 function getJwtSecret() {
-  const envSecret = process.env.ADMIN_JWT_SECRET || process.env.JWT_SECRET;
-  if (envSecret !== void 0 && envSecret !== null && String(envSecret).trim().length >= 16) {
-    return String(envSecret).trim();
+  const envSecret = process.env.ADMIN_JWT_SECRET;
+  const cleanSecret = envSecret !== void 0 && envSecret !== null ? String(envSecret).trim() : "";
+  if (!cleanSecret || Buffer.byteLength(cleanSecret, "utf-8") < 16 || cleanSecret.startsWith("CHANGE_ME")) {
+    throw new AdminAuthConfigurationError(
+      "Admin JWT signing is not configured on the server: ADMIN_JWT_SECRET environment variable (minimum 16 bytes, 32+ recommended) is required."
+    );
   }
-  if (!cachedDerivedJwtSecret) {
-    if (!loggedJwtSecretNotice) {
-      loggedJwtSecretNotice = true;
-      console.warn(
-        "[Security Notice] ADMIN_JWT_SECRET is not configured in environment variables. Deriving a server-only cryptographic JWT key so existing Admin Portal PIN login continues working without interruption. Set ADMIN_JWT_SECRET (32+ random bytes) in Vercel environment variables for dedicated secret rotation."
-      );
-    }
-    const pinSeed = getAdminPin();
-    const salt = `zoya-admin-jwt-v2:${readServerIdentitySalt()}`;
-    cachedDerivedJwtSecret = crypto2.pbkdf2Sync(pinSeed, salt, 1e5, 32, "sha256").toString("hex");
-  }
-  return cachedDerivedJwtSecret;
+  return cleanSecret;
 }
 function createToken(user) {
+  const jwtSecret = getJwtSecret();
   const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
   const payload = Buffer.from(
     JSON.stringify({
@@ -1046,16 +1025,17 @@ function createToken(user) {
       // 2-hour session expiration
     })
   ).toString("base64url");
-  const signature = crypto2.createHmac("sha256", getJwtSecret()).update(`${header}.${payload}`).digest("base64url");
+  const signature = crypto2.createHmac("sha256", jwtSecret).update(`${header}.${payload}`).digest("base64url");
   return `${header}.${payload}.${signature}`;
 }
 function verifyToken(token) {
   if (!token) return null;
+  const jwtSecret = getJwtSecret();
   try {
     const parts = token.split(".");
     if (parts.length !== 3) return null;
     const [header, payload, signature] = parts;
-    const expectedSignature = crypto2.createHmac("sha256", getJwtSecret()).update(`${header}.${payload}`).digest("base64url");
+    const expectedSignature = crypto2.createHmac("sha256", jwtSecret).update(`${header}.${payload}`).digest("base64url");
     const sigBuf = Buffer.from(signature, "utf-8");
     const expectedBuf = Buffer.from(expectedSignature, "utf-8");
     if (sigBuf.length !== expectedBuf.length || !crypto2.timingSafeEqual(sigBuf, expectedBuf)) {
@@ -1073,15 +1053,18 @@ function verifyToken(token) {
       role: "admin",
       name: decoded.name || "Administrator"
     };
-  } catch {
+  } catch (err) {
+    if (err instanceof AdminAuthConfigurationError) {
+      throw err;
+    }
     return null;
   }
 }
 function authenticateAdminPin(pin) {
   if (pin === void 0 || pin === null) return null;
-  const cleanPin = String(pin).trim();
   const targetPin = getAdminPin();
-  if (!cleanPin || !targetPin) return null;
+  const cleanPin = String(pin).trim();
+  if (!cleanPin) return null;
   const cleanBuf = Buffer.from(cleanPin, "utf-8");
   const targetBuf = Buffer.from(targetPin, "utf-8");
   if (cleanBuf.length === targetBuf.length && crypto2.timingSafeEqual(cleanBuf, targetBuf)) {
@@ -1113,8 +1096,8 @@ function authenticateAdmin(email, password) {
   }
   return null;
 }
-function extractAuthToken(reqHeaders) {
-  if (!reqHeaders) return null;
+function extractAuthTokenDetails(reqHeaders) {
+  if (!reqHeaders) return { token: null, source: null };
   let bearerCandidate = null;
   const authHeader = reqHeaders["authorization"] || reqHeaders["Authorization"];
   if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
@@ -1122,7 +1105,7 @@ function extractAuthToken(reqHeaders) {
     if (bearer && bearer !== "cookie-session") {
       bearerCandidate = bearer;
       if (verifyToken(bearerCandidate)) {
-        return bearerCandidate;
+        return { token: bearerCandidate, source: "bearer" };
       }
     }
   }
@@ -1137,13 +1120,22 @@ function extractAuthToken(reqHeaders) {
         if (val && val !== "cookie-session") {
           cookieCandidate = val;
           if (verifyToken(cookieCandidate)) {
-            return cookieCandidate;
+            return { token: cookieCandidate, source: "cookie" };
           }
         }
       }
     }
   }
-  return bearerCandidate || cookieCandidate || null;
+  if (bearerCandidate) {
+    return { token: bearerCandidate, source: "bearer" };
+  }
+  if (cookieCandidate) {
+    return { token: cookieCandidate, source: "cookie" };
+  }
+  return { token: null, source: null };
+}
+function extractAuthToken(reqHeaders) {
+  return extractAuthTokenDetails(reqHeaders).token;
 }
 
 // server/fcm.ts
@@ -1813,9 +1805,605 @@ ${message}`).digest("hex").substring(0, 32);
     inFlightManualKeys.delete(contentDedupKey);
   }
 }
+var licenseFcmTestSender = null;
+async function sendFcmV1DeviceDataMessage(projectId, accessToken, token, data, collapseKey) {
+  const endpoint = `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`;
+  const fcmPayload = {
+    message: {
+      token,
+      data,
+      android: {
+        priority: "HIGH",
+        collapse_key: collapseKey,
+        ttl: "604800s"
+      }
+    }
+  };
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(fcmPayload)
+  });
+  const rawText = await res.text();
+  let parsed = {};
+  try {
+    parsed = rawText ? JSON.parse(rawText) : {};
+  } catch {
+  }
+  if (res.ok && parsed.name) {
+    return { ok: true, messageId: String(parsed.name) };
+  }
+  const errorCode = parsed?.error?.details?.[0]?.errorCode || parsed?.error?.status || String(res.status);
+  const errorMessage = parsed?.error?.message || `FCM HTTP v1 error (${res.status})`;
+  return { ok: false, errorCode, errorMessage };
+}
+function isStaleFcmTokenError(errorCode, errorMessage) {
+  const code = String(errorCode || "").toUpperCase();
+  if (code === "UNREGISTERED" || code === "NOT_FOUND") {
+    return true;
+  }
+  if (code === "INVALID_ARGUMENT") {
+    const msg = String(errorMessage || "").toLowerCase();
+    return msg.includes("registration token") || msg.includes("not a valid fcm");
+  }
+  return false;
+}
+async function removeStaleTokenFromFcmDevices(fcmToken) {
+  try {
+    const tokenDocId = crypto3.createHash("sha256").update(fcmToken).digest("hex").substring(0, 40);
+    await serverDeleteDocumentById("fcm_devices", tokenDocId);
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function sendLicenseDeviceFcmNotification(params) {
+  const cleanToken = typeof params.fcmToken === "string" ? params.fcmToken.trim() : "";
+  const cleanDeviceId = typeof params.deviceId === "string" ? params.deviceId.trim() : "";
+  const eventType = params.eventType;
+  const eventId = typeof params.eventId === "string" && params.eventId.trim().length > 0 ? params.eventId.trim() : `evt_${crypto3.randomUUID()}`;
+  const creds = getServiceAccountCredentials();
+  const configured = Boolean(creds || licenseFcmTestSender);
+  if (!cleanToken) {
+    return {
+      attempted: false,
+      acceptedByFcm: false,
+      skipped: true,
+      configured,
+      eventType,
+      eventId,
+      reason: "No FCM registration token was registered for the bound device."
+    };
+  }
+  if (!cleanDeviceId) {
+    return {
+      attempted: false,
+      acceptedByFcm: false,
+      skipped: true,
+      configured,
+      eventType,
+      eventId,
+      reason: "No bound deviceId was captured for this license event."
+    };
+  }
+  const safeBindingVersion = typeof params.bindingVersion === "number" && Number.isInteger(params.bindingVersion) && params.bindingVersion >= 1 ? params.bindingVersion : 1;
+  const isRevoked = eventType === "license_revoked";
+  const title = isRevoked ? "Zoya License Revoked" : "Zoya License Unbound";
+  const body = isRevoked ? "Your Zoya license has been revoked. Licensed features are now disabled on this device." : "Your Zoya license was unbound from this device. Activate a license key to continue using licensed features.";
+  const action = isRevoked ? "SHOW_LICENSE_REVOKED" : "OPEN_LICENSE_ACTIVATION";
+  const collapseKey = isRevoked ? "zoya_license_revoked" : "zoya_license_unbound";
+  const data = {
+    event: eventType,
+    type: eventType,
+    eventId,
+    action,
+    deviceId: cleanDeviceId,
+    licenseId: String(params.licenseId || ""),
+    maskedKey: String(params.maskedKey || ""),
+    bindingVersion: String(safeBindingVersion),
+    initiatedBy: params.initiatedBy === "user" ? "user" : "admin",
+    timestamp: String(params.timestamp || (/* @__PURE__ */ new Date()).toISOString()),
+    title,
+    body
+  };
+  if (!configured) {
+    return {
+      attempted: false,
+      acceptedByFcm: false,
+      skipped: true,
+      configured: false,
+      eventType,
+      eventId,
+      reason: "FCM service account credentials are not configured on the server."
+    };
+  }
+  try {
+    let result;
+    if (licenseFcmTestSender) {
+      result = await licenseFcmTestSender({
+        token: cleanToken,
+        data,
+        collapseKey,
+        eventType
+      });
+    } else if (creds) {
+      const accessToken = await getFcmAccessToken(creds);
+      result = await sendFcmV1DeviceDataMessage(
+        creds.projectId,
+        accessToken,
+        cleanToken,
+        data,
+        collapseKey
+      );
+    } else {
+      return {
+        attempted: false,
+        acceptedByFcm: false,
+        skipped: true,
+        configured: false,
+        eventType,
+        eventId,
+        reason: "FCM service account credentials are not configured on the server."
+      };
+    }
+    if (result.ok) {
+      return {
+        attempted: true,
+        acceptedByFcm: true,
+        configured: true,
+        eventType,
+        eventId,
+        messageId: result.messageId,
+        reason: "FCM accepted the device-specific notification request."
+      };
+    }
+    let staleTokenRemoved = false;
+    if (isStaleFcmTokenError(result.errorCode, result.errorMessage)) {
+      staleTokenRemoved = await removeStaleTokenFromFcmDevices(cleanToken);
+    }
+    console.warn("License device FCM dispatch not accepted:", {
+      eventType,
+      eventId,
+      licenseId: params.licenseId,
+      errorCode: result.errorCode || "UNKNOWN",
+      staleTokenRemoved
+    });
+    return {
+      attempted: true,
+      acceptedByFcm: false,
+      configured: true,
+      eventType,
+      eventId,
+      staleTokenRemoved,
+      errorCode: result.errorCode || "FCM_SEND_FAILED",
+      reason: result.errorMessage || "FCM did not accept the notification request."
+    };
+  } catch (err) {
+    const safeMsg = err instanceof Error ? err.message : "FCM dispatch failed.";
+    console.warn("License device FCM dispatch error:", {
+      eventType,
+      eventId,
+      licenseId: params.licenseId,
+      error: safeMsg
+    });
+    return {
+      attempted: true,
+      acceptedByFcm: false,
+      configured: true,
+      eventType,
+      eventId,
+      errorCode: "FCM_TRANSPORT_ERROR",
+      reason: safeMsg
+    };
+  }
+}
 
 // server/licenses.ts
+import crypto5 from "crypto";
+
+// server/entitlementSigning.ts
 import crypto4 from "crypto";
+var ENTITLEMENT_ISSUER = "https://zoyalive.vercel.app";
+var ENTITLEMENT_AUDIENCE = "com.riyajul.zoya";
+var ENTITLEMENT_ALGORITHM = "ES256";
+var ENTITLEMENT_GRACE_TTL_SECONDS = 30 * 24 * 60 * 60;
+var MAX_CLOCK_SKEW_SECONDS = 60;
+var EntitlementSigningConfigurationError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.status = 503;
+    this.code = "ENTITLEMENT_SIGNING_NOT_CONFIGURED";
+    this.name = "EntitlementSigningConfigurationError";
+  }
+};
+var cachedMaterial = null;
+var BASE64URL_SEGMENT_REGEX = /^[A-Za-z0-9_-]+$/;
+var KID_FORMAT_REGEX = /^[A-Za-z0-9._-]{1,64}$/;
+function normalizePemFromEnv(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("CHANGE_ME")) {
+    return "";
+  }
+  const unquoted = trimmed.startsWith('"') && trimmed.endsWith('"') || trimmed.startsWith("'") && trimmed.endsWith("'") ? trimmed.slice(1, -1).trim() : trimmed;
+  if (unquoted.includes("-----BEGIN ")) {
+    return unquoted.replace(/\\n/g, "\n").replace(/\r\n/g, "\n").trim();
+  }
+  try {
+    const decoded = Buffer.from(unquoted, "base64").toString("utf-8").trim();
+    if (decoded.includes("-----BEGIN ")) {
+      return decoded.replace(/\\n/g, "\n").replace(/\r\n/g, "\n").trim();
+    }
+  } catch {
+  }
+  return "";
+}
+function computePublicJwkKid(jwk) {
+  const canonical = JSON.stringify({
+    crv: jwk.crv,
+    kty: jwk.kty,
+    x: jwk.x,
+    y: jwk.y
+  });
+  const thumbprint = crypto4.createHash("sha256").update(canonical, "utf-8").digest("hex").slice(0, 16);
+  return `zoya-es256-${thumbprint}`;
+}
+function toPublicEcJwk(publicKey, explicitKid) {
+  const exported = publicKey.export({ format: "jwk" });
+  if (!exported || exported.kty !== "EC" || exported.crv !== "P-256" || typeof exported.x !== "string" || typeof exported.y !== "string" || !exported.x || !exported.y) {
+    throw new EntitlementSigningConfigurationError(
+      "ENTITLEMENT_ES256_PRIVATE_KEY must be a valid EC P-256 (prime256v1) key."
+    );
+  }
+  const cleanExplicitKid = typeof explicitKid === "string" ? explicitKid.trim() : "";
+  if (cleanExplicitKid && !KID_FORMAT_REGEX.test(cleanExplicitKid)) {
+    throw new EntitlementSigningConfigurationError(
+      "ENTITLEMENT_ES256_KEY_ID must match ^[A-Za-z0-9._-]{1,64}$."
+    );
+  }
+  const kid = cleanExplicitKid || computePublicJwkKid({
+    kty: "EC",
+    crv: "P-256",
+    x: exported.x,
+    y: exported.y
+  });
+  return {
+    kid,
+    kty: "EC",
+    crv: "P-256",
+    x: exported.x,
+    y: exported.y
+  };
+}
+function parseAdditionalPublicJwks(rawJson) {
+  const trimmed = rawJson.trim();
+  if (!trimmed) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw new EntitlementSigningConfigurationError(
+      "ENTITLEMENT_ES256_ADDITIONAL_PUBLIC_JWKS must be a valid JSON array of public EC P-256 JWKs."
+    );
+  }
+  const list = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" && Array.isArray(parsed.keys) ? parsed.keys : null;
+  if (!list) {
+    throw new EntitlementSigningConfigurationError(
+      'ENTITLEMENT_ES256_ADDITIONAL_PUBLIC_JWKS must be a JSON array or {"keys":[...]} object.'
+    );
+  }
+  const results = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") {
+      throw new EntitlementSigningConfigurationError(
+        "Each entry in ENTITLEMENT_ES256_ADDITIONAL_PUBLIC_JWKS must be a JWK object."
+      );
+    }
+    const raw = item;
+    if (typeof raw.kid !== "string" || !KID_FORMAT_REGEX.test(raw.kid.trim()) || raw.kty !== "EC" || raw.crv !== "P-256" || typeof raw.x !== "string" || typeof raw.y !== "string" || !BASE64URL_SEGMENT_REGEX.test(raw.x) || !BASE64URL_SEGMENT_REGEX.test(raw.y)) {
+      throw new EntitlementSigningConfigurationError(
+        'Each entry in ENTITLEMENT_ES256_ADDITIONAL_PUBLIC_JWKS must include valid public fields: kid, kty="EC", crv="P-256", x, y.'
+      );
+    }
+    const sanitizedJwk = {
+      kid: raw.kid.trim(),
+      kty: "EC",
+      crv: "P-256",
+      x: raw.x,
+      y: raw.y
+    };
+    try {
+      const publicKey = crypto4.createPublicKey({
+        key: {
+          kty: sanitizedJwk.kty,
+          crv: sanitizedJwk.crv,
+          x: sanitizedJwk.x,
+          y: sanitizedJwk.y
+        },
+        format: "jwk"
+      });
+      results.push({ publicKey, jwk: sanitizedJwk });
+    } catch {
+      throw new EntitlementSigningConfigurationError(
+        `Invalid EC P-256 public JWK for kid "${sanitizedJwk.kid}" in ENTITLEMENT_ES256_ADDITIONAL_PUBLIC_JWKS.`
+      );
+    }
+  }
+  return results;
+}
+function loadSigningMaterial() {
+  const rawPrivateKey = String(process.env.ENTITLEMENT_ES256_PRIVATE_KEY || "");
+  const rawKeyId = String(process.env.ENTITLEMENT_ES256_KEY_ID || "");
+  const rawAdditional = String(process.env.ENTITLEMENT_ES256_ADDITIONAL_PUBLIC_JWKS || "");
+  const cacheKey = `${rawPrivateKey}\0${rawKeyId}\0${rawAdditional}`;
+  if (cachedMaterial && cachedMaterial.cacheKey === cacheKey) {
+    return cachedMaterial;
+  }
+  const pem = normalizePemFromEnv(rawPrivateKey);
+  if (!pem) {
+    throw new EntitlementSigningConfigurationError(
+      "Offline entitlement signing is not configured on the server: ENTITLEMENT_ES256_PRIVATE_KEY (EC P-256 PEM private key) is required."
+    );
+  }
+  let privateKey;
+  let activePublicKey;
+  try {
+    privateKey = crypto4.createPrivateKey({ key: pem, format: "pem" });
+    if (privateKey.type !== "private" || privateKey.asymmetricKeyType !== "ec") {
+      throw new Error("Not an EC private key");
+    }
+    activePublicKey = crypto4.createPublicKey(privateKey);
+  } catch {
+    throw new EntitlementSigningConfigurationError(
+      "ENTITLEMENT_ES256_PRIVATE_KEY is invalid. Expected a PEM-encoded EC P-256 (prime256v1) private key."
+    );
+  }
+  const activePublicJwk = toPublicEcJwk(activePublicKey, rawKeyId);
+  const publicKeysByKid = /* @__PURE__ */ new Map();
+  const publicJwks = [];
+  publicKeysByKid.set(activePublicJwk.kid, {
+    publicKey: activePublicKey,
+    jwk: activePublicJwk
+  });
+  publicJwks.push(activePublicJwk);
+  const additional = parseAdditionalPublicJwks(rawAdditional);
+  for (const entry of additional) {
+    if (!publicKeysByKid.has(entry.jwk.kid)) {
+      publicKeysByKid.set(entry.jwk.kid, entry);
+      publicJwks.push(entry.jwk);
+    }
+  }
+  cachedMaterial = {
+    cacheKey,
+    activeKid: activePublicJwk.kid,
+    privateKey,
+    activePublicKey,
+    activePublicJwk,
+    publicKeysByKid,
+    publicJwks
+  };
+  return cachedMaterial;
+}
+function assertEntitlementSigningConfigured() {
+  loadSigningMaterial();
+}
+function getEntitlementPublicJwks() {
+  const material = loadSigningMaterial();
+  return {
+    keys: material.publicJwks.map((k) => ({
+      kid: k.kid,
+      kty: "EC",
+      crv: "P-256",
+      x: k.x,
+      y: k.y
+    }))
+  };
+}
+function signEs256EntitlementToken(input, nowSecOverride) {
+  const material = loadSigningMaterial();
+  const licenseId = typeof input.licenseId === "string" ? input.licenseId.trim() : "";
+  const deviceId = typeof input.deviceId === "string" ? input.deviceId.trim() : "";
+  const maskedKey = typeof input.maskedKey === "string" ? input.maskedKey.trim() : "";
+  const keyHash = typeof input.keyHash === "string" ? input.keyHash.trim() : "";
+  const activatedAt = typeof input.activatedAt === "string" && input.activatedAt.trim() ? input.activatedAt.trim() : (/* @__PURE__ */ new Date()).toISOString();
+  if (input.status && input.status !== "active") {
+    throw new Error("Entitlement tokens may only be signed for active licenses.");
+  }
+  if (!licenseId || !deviceId || !maskedKey || !keyHash) {
+    throw new Error("Cannot sign entitlement token without licenseId, deviceId, maskedKey, and keyHash.");
+  }
+  if (typeof input.bindingVersion !== "number" || !Number.isInteger(input.bindingVersion) || input.bindingVersion < 1) {
+    throw new Error("Cannot sign entitlement token without a valid positive integer bindingVersion.");
+  }
+  const nowSec = typeof nowSecOverride === "number" && Number.isInteger(nowSecOverride) && nowSecOverride > 0 ? nowSecOverride : Math.floor(Date.now() / 1e3);
+  const expSec = nowSec + ENTITLEMENT_GRACE_TTL_SECONDS;
+  const protectedHeader = {
+    alg: ENTITLEMENT_ALGORITHM,
+    typ: "JWT",
+    kid: material.activeKid
+  };
+  const claims = {
+    iss: ENTITLEMENT_ISSUER,
+    aud: ENTITLEMENT_AUDIENCE,
+    licenseId,
+    bindingVersion: input.bindingVersion,
+    status: "active",
+    deviceId,
+    maskedKey,
+    kh: keyHash,
+    act: activatedAt,
+    iat: nowSec,
+    exp: expSec
+  };
+  const headerB64 = Buffer.from(JSON.stringify(protectedHeader), "utf-8").toString("base64url");
+  const payloadB64 = Buffer.from(JSON.stringify(claims), "utf-8").toString("base64url");
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const signatureBuf = crypto4.sign("sha256", Buffer.from(signingInput, "utf-8"), {
+    key: material.privateKey,
+    dsaEncoding: "ieee-p1363"
+  });
+  if (signatureBuf.length !== 64) {
+    throw new Error("Unexpected ES256 signature length.");
+  }
+  return `${signingInput}.${signatureBuf.toString("base64url")}`;
+}
+function verifyEs256EntitlementToken(token, options = {}) {
+  if (!token || typeof token !== "string") {
+    return { valid: false, reason: "Entitlement token missing or invalid." };
+  }
+  const trimmed = token.trim();
+  const parts = trimmed.split(".");
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2] || !BASE64URL_SEGMENT_REGEX.test(parts[0]) || !BASE64URL_SEGMENT_REGEX.test(parts[1]) || !BASE64URL_SEGMENT_REGEX.test(parts[2])) {
+    return { valid: false, reason: "Entitlement token malformed." };
+  }
+  const [headerB64, payloadB64, signatureB64] = parts;
+  let headerObj;
+  try {
+    const parsedHeader = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf-8"));
+    if (!parsedHeader || typeof parsedHeader !== "object" || Array.isArray(parsedHeader)) {
+      return { valid: false, reason: "Entitlement token header invalid." };
+    }
+    headerObj = parsedHeader;
+  } catch {
+    return { valid: false, reason: "Entitlement token header parse error." };
+  }
+  if (headerObj.alg !== ENTITLEMENT_ALGORITHM) {
+    return {
+      valid: false,
+      reason: `Unsupported entitlement token algorithm "${String(headerObj.alg || "")}". Only ES256 is accepted.`
+    };
+  }
+  if (headerObj.typ !== "JWT") {
+    return { valid: false, reason: "Entitlement token typ header must be JWT." };
+  }
+  const kid = typeof headerObj.kid === "string" ? headerObj.kid.trim() : "";
+  if (!kid || !KID_FORMAT_REGEX.test(kid)) {
+    return { valid: false, reason: "Entitlement token header missing valid kid." };
+  }
+  let material;
+  try {
+    material = loadSigningMaterial();
+  } catch (err) {
+    return {
+      valid: false,
+      reason: err instanceof Error ? err.message : "Entitlement verification keys are not configured."
+    };
+  }
+  const keyEntry = material.publicKeysByKid.get(kid);
+  if (!keyEntry) {
+    return { valid: false, reason: `Entitlement token key ID (kid="${kid}") is unknown.` };
+  }
+  const signatureBuf = Buffer.from(signatureB64, "base64url");
+  if (signatureBuf.length !== 64) {
+    return { valid: false, reason: "Entitlement token ES256 signature length invalid." };
+  }
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const signatureValid = crypto4.verify(
+    "sha256",
+    Buffer.from(signingInput, "utf-8"),
+    {
+      key: keyEntry.publicKey,
+      dsaEncoding: "ieee-p1363"
+    },
+    signatureBuf
+  );
+  if (!signatureValid) {
+    return { valid: false, reason: "Entitlement token ES256 signature mismatch or untrusted." };
+  }
+  let rawPayload;
+  try {
+    const parsedPayload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf-8"));
+    if (!parsedPayload || typeof parsedPayload !== "object" || Array.isArray(parsedPayload)) {
+      return { valid: false, reason: "Entitlement token payload invalid." };
+    }
+    rawPayload = parsedPayload;
+  } catch {
+    return { valid: false, reason: "Entitlement token payload parse error." };
+  }
+  if (rawPayload.iss !== ENTITLEMENT_ISSUER) {
+    return { valid: false, reason: "Entitlement token issuer (iss) mismatch." };
+  }
+  if (rawPayload.aud !== ENTITLEMENT_AUDIENCE) {
+    return { valid: false, reason: "Entitlement token audience (aud) mismatch." };
+  }
+  if (rawPayload.status !== "active") {
+    return { valid: false, reason: "Entitlement token status is not active." };
+  }
+  const licenseId = typeof rawPayload.licenseId === "string" ? rawPayload.licenseId.trim() : "";
+  if (!licenseId) {
+    return { valid: false, reason: "Entitlement token missing licenseId." };
+  }
+  const deviceId = typeof rawPayload.deviceId === "string" ? rawPayload.deviceId.trim() : "";
+  if (!deviceId) {
+    return { valid: false, reason: "Entitlement token missing deviceId." };
+  }
+  const maskedKey = typeof rawPayload.maskedKey === "string" ? rawPayload.maskedKey.trim() : "";
+  if (!maskedKey) {
+    return { valid: false, reason: "Entitlement token missing maskedKey." };
+  }
+  const bindingVersion = rawPayload.bindingVersion;
+  if (typeof bindingVersion !== "number" || !Number.isInteger(bindingVersion) || bindingVersion < 1) {
+    return { valid: false, reason: "Entitlement token has invalid bindingVersion." };
+  }
+  const iat = rawPayload.iat;
+  const exp = rawPayload.exp;
+  if (typeof iat !== "number" || !Number.isInteger(iat) || iat <= 0 || typeof exp !== "number" || !Number.isInteger(exp) || exp <= iat) {
+    return { valid: false, reason: "Entitlement token has invalid iat/exp timestamps." };
+  }
+  const nowSec = typeof options.nowSec === "number" && Number.isFinite(options.nowSec) ? Math.floor(options.nowSec) : Math.floor(Date.now() / 1e3);
+  if (iat > nowSec + MAX_CLOCK_SKEW_SECONDS) {
+    return { valid: false, reason: "Entitlement token issued-at (iat) is in the future." };
+  }
+  if (exp <= nowSec) {
+    return { valid: false, reason: "Entitlement token grace period expired." };
+  }
+  const kh = typeof rawPayload.kh === "string" ? rawPayload.kh.trim() : "";
+  if (options.expectedKeyHash) {
+    if (!kh || kh !== options.expectedKeyHash) {
+      return { valid: false, reason: "Entitlement token key mismatch." };
+    }
+  }
+  if (options.expectedDeviceId && deviceId !== options.expectedDeviceId) {
+    return { valid: false, reason: "Entitlement token was issued to a different Android device." };
+  }
+  if (options.expectedLicenseId && licenseId !== options.expectedLicenseId) {
+    return { valid: false, reason: "Entitlement token licenseId mismatch." };
+  }
+  if (options.expectedBindingVersion !== void 0 && options.expectedBindingVersion !== null) {
+    if (typeof options.expectedBindingVersion !== "number" || !Number.isInteger(options.expectedBindingVersion) || options.expectedBindingVersion < 1 || bindingVersion !== options.expectedBindingVersion) {
+      return {
+        valid: false,
+        reason: "Entitlement token belongs to a superseded license binding version."
+      };
+    }
+  }
+  const act = typeof rawPayload.act === "string" && rawPayload.act.trim() ? rawPayload.act.trim() : new Date(iat * 1e3).toISOString();
+  return {
+    valid: true,
+    header: {
+      alg: "ES256",
+      typ: "JWT",
+      kid
+    },
+    payload: {
+      iss: ENTITLEMENT_ISSUER,
+      aud: ENTITLEMENT_AUDIENCE,
+      licenseId,
+      bindingVersion,
+      status: "active",
+      deviceId,
+      maskedKey,
+      kh,
+      act,
+      iat,
+      exp
+    }
+  };
+}
+
+// server/licenses.ts
 var LicenseStorageError = class extends Error {
   constructor(message, cause) {
     super(message);
@@ -1837,6 +2425,7 @@ function assertStorageAvailable() {
 }
 var LICENSE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 var LICENSE_KEY_REGEX = /^ZOYA-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
+var USER_UNBIND_COOLDOWN_MS = 24 * 60 * 60 * 1e3;
 var licenseOperationChain = Promise.resolve();
 function withLicenseLock(fn) {
   const next = licenseOperationChain.then(fn, fn);
@@ -1856,6 +2445,23 @@ function isValidDeviceId(id) {
     return false;
   }
   return /^[a-zA-Z0-9_\-.:]+$/.test(trimmed);
+}
+function isValidFcmRegistrationToken(token) {
+  if (typeof token !== "string") return false;
+  const trimmed = token.trim();
+  if (trimmed !== token) return false;
+  if (trimmed.length < 20 || trimmed.length > 4096) return false;
+  if (/[\s\x00-\x1F\x7F]/.test(trimmed)) return false;
+  return true;
+}
+function sanitizeLicenseForResponse(record) {
+  const copy = { ...record };
+  delete copy.deviceFcmToken;
+  delete copy.deviceFcmTokenUpdatedAt;
+  delete copy.licenseKey;
+  delete copy.plaintextKey;
+  delete copy.rawKey;
+  return copy;
 }
 function validateClientDeviceInfo(deviceInfo) {
   if (!deviceInfo || typeof deviceInfo !== "object") {
@@ -1890,7 +2496,7 @@ function generateCryptographicLicenseKey() {
   const group = () => {
     let chars = "";
     for (let i = 0; i < 4; i++) {
-      const idx = crypto4.randomInt(0, LICENSE_ALPHABET.length);
+      const idx = crypto5.randomInt(0, LICENSE_ALPHABET.length);
       chars += LICENSE_ALPHABET[idx];
     }
     return chars;
@@ -1907,7 +2513,7 @@ function isValidLicenseKeyFormat(rawKey) {
 }
 function hashLicenseKey(rawKey) {
   const normalized = normalizeLicenseKey(rawKey);
-  return crypto4.createHash("sha256").update(`zoya_license_v1:${normalized}`).digest("hex");
+  return crypto5.createHash("sha256").update(`zoya_license_v1:${normalized}`).digest("hex");
 }
 function maskLicenseKey(rawKey) {
   const normalized = normalizeLicenseKey(rawKey);
@@ -1943,15 +2549,15 @@ function getLicenseEncryptionSecret() {
 }
 function getLicenseKeyEncryptionBuffer() {
   const secret = getLicenseEncryptionSecret();
-  return crypto4.createHash("sha256").update(`zoya_aes_256_gcm:${secret}`).digest();
+  return crypto5.createHash("sha256").update(`zoya_aes_256_gcm:${secret}`).digest();
 }
 function encryptLicenseKey(plaintextKey, licenseId) {
   if (!plaintextKey || typeof plaintextKey !== "string") {
     throw new Error("Cannot encrypt empty license key.");
   }
   const key = getLicenseKeyEncryptionBuffer();
-  const iv = crypto4.randomBytes(12);
-  const cipher = crypto4.createCipheriv("aes-256-gcm", key, iv);
+  const iv = crypto5.randomBytes(12);
+  const cipher = crypto5.createCipheriv("aes-256-gcm", key, iv);
   cipher.setAAD(Buffer.from(`zoya_lic_aad:${licenseId}`, "utf-8"));
   let ciphertext = cipher.update(plaintextKey.trim(), "utf-8", "hex");
   ciphertext += cipher.final("hex");
@@ -1983,7 +2589,7 @@ function decryptLicenseKey(encryptedPayload, licenseId) {
   const iv = Buffer.from(ivHex, "hex");
   const authTag = Buffer.from(authTagHex, "hex");
   const key = getLicenseKeyEncryptionBuffer();
-  const decipher = crypto4.createDecipheriv("aes-256-gcm", key, iv);
+  const decipher = crypto5.createDecipheriv("aes-256-gcm", key, iv);
   decipher.setAAD(Buffer.from(`zoya_lic_aad:${licenseId}`, "utf-8"));
   decipher.setAuthTag(authTag);
   let decrypted = decipher.update(ciphertextHex, "hex", "utf-8");
@@ -2069,9 +2675,46 @@ function normalizeRecordOnRead(raw) {
     linkedDevice,
     lastSeenAt: raw.lastSeenAt ? String(raw.lastSeenAt) : null,
     validationCount: Number(raw.validationCount) || (status === "active" ? 1 : 0),
+    bindingVersion: typeof raw.bindingVersion === "number" && Number.isInteger(raw.bindingVersion) && raw.bindingVersion >= 1 ? raw.bindingVersion : Math.max(
+      1,
+      (typeof raw.unbindCount === "number" && Number.isInteger(raw.unbindCount) && raw.unbindCount >= 0 ? raw.unbindCount : 0) + 1
+    ),
+    lastUnboundAt: raw.lastUnboundAt ? String(raw.lastUnboundAt) : null,
+    lastUserUnboundAt: raw.lastUserUnboundAt ? String(raw.lastUserUnboundAt) : null,
+    unbindCount: typeof raw.unbindCount === "number" && Number.isInteger(raw.unbindCount) && raw.unbindCount >= 0 ? raw.unbindCount : 0,
+    lastUnboundDeviceId: raw.lastUnboundDeviceId && typeof raw.lastUnboundDeviceId === "string" ? raw.lastUnboundDeviceId.trim() : null,
+    deviceFcmToken: raw.deviceFcmToken && typeof raw.deviceFcmToken === "string" ? raw.deviceFcmToken.trim() : null,
+    deviceFcmTokenUpdatedAt: raw.deviceFcmTokenUpdatedAt && typeof raw.deviceFcmTokenUpdatedAt === "string" ? raw.deviceFcmTokenUpdatedAt.trim() : null,
     auditLog: Array.isArray(raw.auditLog) ? raw.auditLog : []
   };
   return sanitizeRecordForStorage(record);
+}
+function invalidateLicenseCaches(licenseId, keyHash) {
+  if (licenseId) {
+    idToLicenseCache.delete(licenseId);
+  }
+  if (keyHash) {
+    keyHashToLicenseCache.delete(keyHash);
+  }
+  allLicensesCache = null;
+}
+function getUserUnbindCooldownStatus(record, nowMs = Date.now()) {
+  if (!record.lastUserUnboundAt) {
+    return { active: false, nextUnbindAvailableAt: null, remainingMs: 0 };
+  }
+  const parsedMs = Date.parse(record.lastUserUnboundAt);
+  if (!Number.isFinite(parsedMs)) {
+    return { active: false, nextUnbindAvailableAt: null, remainingMs: 0 };
+  }
+  const nextAvailableMs = parsedMs + USER_UNBIND_COOLDOWN_MS;
+  if (nowMs < nextAvailableMs) {
+    return {
+      active: true,
+      nextUnbindAvailableAt: new Date(nextAvailableMs).toISOString(),
+      remainingMs: nextAvailableMs - nowMs
+    };
+  }
+  return { active: false, nextUnbindAvailableAt: null, remainingMs: 0 };
 }
 async function getAllLicenses() {
   if (useInMemoryStoreForTesting) {
@@ -2139,7 +2782,7 @@ async function getLicenseById(id) {
     );
   }
 }
-async function getLicenseByKeyHash(keyHash) {
+async function getLicenseByKeyHash(keyHash, options) {
   if (!keyHash) return null;
   if (useInMemoryStoreForTesting) {
     assertStorageAvailable();
@@ -2148,9 +2791,11 @@ async function getLicenseByKeyHash(keyHash) {
     }
     return null;
   }
-  const cached = keyHashToLicenseCache.get(keyHash);
-  if (cached && Date.now() - cached.cachedAt < CACHE_TTL_MS) {
-    return cached.data;
+  if (!options?.bypassCache) {
+    const cached = keyHashToLicenseCache.get(keyHash);
+    if (cached && Date.now() - cached.cachedAt < CACHE_TTL_MS) {
+      return cached.data;
+    }
   }
   assertStorageAvailable();
   try {
@@ -2278,11 +2923,11 @@ async function createLifetimeLicense(input, admin, customKeyGenerator) {
       }
       const { maskedKey, keyLastFour } = maskLicenseKey(rawKey);
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-      const licenseId = `lic_${Date.now()}_${crypto4.randomBytes(4).toString("hex")}`;
+      const licenseId = `lic_${Date.now()}_${crypto5.randomBytes(4).toString("hex")}`;
       const actorLabel = `${admin.name} <${admin.email}>`;
       const auditLog = [
         {
-          id: `aud_${Date.now()}_${crypto4.randomBytes(3).toString("hex")}`,
+          id: `aud_${Date.now()}_${crypto5.randomBytes(3).toString("hex")}`,
           action: "created",
           timestamp: nowIso,
           actor: actorLabel,
@@ -2325,6 +2970,13 @@ async function createLifetimeLicense(input, admin, customKeyGenerator) {
         linkedDevice: null,
         lastSeenAt: null,
         validationCount: 0,
+        bindingVersion: 1,
+        lastUnboundAt: null,
+        lastUserUnboundAt: null,
+        unbindCount: 0,
+        lastUnboundDeviceId: null,
+        deviceFcmToken: null,
+        deviceFcmTokenUpdatedAt: null,
         auditLog
       };
       const saved = await saveLicenseRecord(record);
@@ -2426,53 +3078,119 @@ async function revealLicenseKeyByAdmin(licenseId, admin) {
 }
 async function rebindLicenseDeviceByAdmin(licenseId, input, admin) {
   if (!admin || admin.role !== "admin") {
-    return { success: false, status: 401, error: "Unauthorized administrator session." };
+    return { success: false, status: 401, code: "UNAUTHORIZED", error: "Unauthorized administrator session." };
   }
   const cleanId = sanitizeText(licenseId, 100);
   if (!cleanId) {
     return { success: false, status: 400, error: "License ID is required." };
   }
-  const reason = sanitizeText(input.reason, 300);
+  const reason = sanitizeText(input?.reason, 300);
   if (!reason || reason.length < 3) {
     return {
       success: false,
       status: 400,
-      error: "Administrator authorization reason is required to rebind a device (minimum 3 characters)."
+      error: "Administrator authorization reason is required to unbind/rebind a device (minimum 3 characters)."
     };
   }
   return withLicenseLock(async () => {
     try {
-      const existing = await getLicenseById(cleanId);
-      if (!existing) {
-        return { success: false, status: 404, error: "License record not found." };
+      assertStorageAvailable();
+      const txResult = await serverRunTransaction(async (tx) => {
+        const snap = await tx.get("licenses", cleanId);
+        if (!snap.exists || !snap.data) {
+          return { type: "not_found" };
+        }
+        const current = normalizeRecordOnRead(snap.data);
+        if (current.status === "revoked") {
+          return { type: "revoked" };
+        }
+        if (current.status !== "active" || !current.linkedDevice || !current.linkedDevice.deviceId) {
+          return { type: "not_bound" };
+        }
+        const prevDevice = current.linkedDevice;
+        const capturedDeviceId = prevDevice.deviceId;
+        const capturedFcmToken = current.deviceFcmToken || null;
+        const capturedBindingVersion = current.bindingVersion >= 1 ? current.bindingVersion : 1;
+        const eventId = `evt_${crypto5.randomUUID()}`;
+        const prevDeviceLabel = `${prevDevice.deviceModel} (${prevDevice.deviceId})`;
+        const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+        const actorLabel = `${admin.name} <${admin.email}>`;
+        const nextBindingVersion = capturedBindingVersion + 1;
+        const nextUnbindCount = (current.unbindCount || 0) + 1;
+        const auditEntry = {
+          id: `aud_${Date.now()}_${crypto5.randomBytes(3).toString("hex")}`,
+          action: "device_rebound",
+          timestamp: nowIso,
+          actor: actorLabel,
+          details: `Device unbound/rebound by ${admin.name} (binding v${nextBindingVersion}). Released from ${prevDeviceLabel}. Reason: ${reason}`
+        };
+        const updated = sanitizeRecordForStorage({
+          ...current,
+          status: "unactivated",
+          linkedDevice: null,
+          bindingVersion: nextBindingVersion,
+          lastUnboundAt: nowIso,
+          unbindCount: nextUnbindCount,
+          lastUnboundDeviceId: prevDevice.deviceId,
+          deviceFcmToken: null,
+          deviceFcmTokenUpdatedAt: null,
+          updatedAt: nowIso,
+          auditLog: [...current.auditLog || [], auditEntry]
+        });
+        tx.set("licenses", current.id, updated);
+        return {
+          type: "success",
+          record: updated,
+          capturedDeviceId,
+          capturedFcmToken,
+          capturedBindingVersion,
+          eventId
+        };
+      });
+      if (txResult.type === "not_found") {
+        return { success: false, status: 404, code: "LICENSE_NOT_FOUND", error: "License record not found." };
       }
-      if (existing.status === "revoked") {
-        return { success: false, status: 400, error: "Cannot rebind a revoked license." };
+      if (txResult.type === "revoked") {
+        return { success: false, status: 400, code: "LICENSE_REVOKED", error: "Cannot unbind or rebind a revoked license." };
       }
-      const prevDeviceLabel = existing.linkedDevice?.deviceModel ? `${existing.linkedDevice.deviceModel} (${existing.linkedDevice.deviceId})` : "previous device";
-      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-      const actorLabel = `${admin.name} <${admin.email}>`;
-      const auditEntry = {
-        id: `aud_${Date.now()}_${crypto4.randomBytes(3).toString("hex")}`,
-        action: "device_rebound",
-        timestamp: nowIso,
-        actor: actorLabel,
-        details: `Device binding reset by ${admin.name}. Released from ${prevDeviceLabel}. Reason: ${reason}`
+      if (txResult.type === "not_bound") {
+        return {
+          success: false,
+          status: 400,
+          code: "LICENSE_NOT_BOUND",
+          error: "This license does not currently have an active bound device to unbind."
+        };
+      }
+      const saved = txResult.record;
+      invalidateLicenseCaches(saved.id, saved.keyHash);
+      let fcmNotification;
+      try {
+        fcmNotification = await sendLicenseDeviceFcmNotification({
+          fcmToken: txResult.capturedFcmToken,
+          deviceId: txResult.capturedDeviceId,
+          eventId: txResult.eventId,
+          eventType: "license_unbound",
+          licenseId: saved.id,
+          maskedKey: saved.maskedKey,
+          bindingVersion: txResult.capturedBindingVersion,
+          initiatedBy: "admin",
+          timestamp: saved.lastUnboundAt || saved.updatedAt
+        });
+      } catch {
+      }
+      return {
+        success: true,
+        license: sanitizeLicenseForResponse(saved),
+        fcmNotification
       };
-      const updated = {
-        ...existing,
-        status: "unactivated",
-        linkedDevice: null,
-        updatedAt: nowIso,
-        auditLog: [...existing.auditLog || [], auditEntry]
-      };
-      const saved = await saveLicenseRecord(updated);
-      return { success: true, license: saved };
     } catch (err) {
       if (err instanceof LicenseStorageError) {
-        return { success: false, status: 503, error: err.message };
+        return { success: false, status: 503, code: "STORAGE_UNAVAILABLE", error: err.message };
       }
-      throw err;
+      throw new LicenseStorageError(
+        "Persistent license storage (Cloud Firestore) failed while unbinding license device.",
+        err
+      );
     }
   });
 }
@@ -2480,43 +3198,97 @@ async function revokeLicense(licenseId, input, admin) {
   if (!admin || admin.role !== "admin") {
     return { success: false, status: 401, error: "Unauthorized administrator session." };
   }
+  const cleanId = sanitizeText(licenseId, 100);
+  if (!cleanId) {
+    return { success: false, status: 400, error: "License ID is required." };
+  }
   return withLicenseLock(async () => {
     try {
-      const existing = await getLicenseById(licenseId);
-      if (!existing) {
+      assertStorageAvailable();
+      const txResult = await serverRunTransaction(async (tx) => {
+        const snap = await tx.get("licenses", cleanId);
+        if (!snap.exists || !snap.data) {
+          return { type: "not_found" };
+        }
+        const current = normalizeRecordOnRead(snap.data);
+        if (current.status === "revoked") {
+          return { type: "already_revoked" };
+        }
+        const reason = sanitizeText(input?.reason, 300) || "Revoked by administrator";
+        const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+        const actorLabel = `${admin.name} <${admin.email}>`;
+        const hasActiveBoundDevice = Boolean(
+          current.status === "active" && current.linkedDevice && current.linkedDevice.deviceId
+        );
+        const capturedDeviceId = hasActiveBoundDevice ? current.linkedDevice.deviceId : null;
+        const capturedFcmToken = hasActiveBoundDevice ? current.deviceFcmToken || null : null;
+        const capturedBindingVersion = current.bindingVersion >= 1 ? current.bindingVersion : 1;
+        const nextBindingVersion = capturedBindingVersion + 1;
+        const eventId = `evt_${crypto5.randomUUID()}`;
+        const auditEntry = {
+          id: `aud_${Date.now()}_${crypto5.randomBytes(3).toString("hex")}`,
+          action: "revoked",
+          timestamp: nowIso,
+          actor: actorLabel,
+          details: `License revoked by ${admin.name}. Reason: ${reason}`
+        };
+        const updated = sanitizeRecordForStorage({
+          ...current,
+          status: "revoked",
+          bindingVersion: nextBindingVersion,
+          revokedAt: nowIso,
+          revokedBy: {
+            email: admin.email,
+            name: admin.name
+          },
+          revokeReason: reason,
+          deviceFcmToken: null,
+          deviceFcmTokenUpdatedAt: null,
+          updatedAt: nowIso,
+          auditLog: [...current.auditLog || [], auditEntry]
+        });
+        tx.set("licenses", current.id, updated);
+        return {
+          type: "success",
+          record: updated,
+          capturedDeviceId,
+          capturedFcmToken,
+          capturedBindingVersion,
+          eventId
+        };
+      });
+      if (txResult.type === "not_found") {
         return { success: false, status: 404, error: "License record not found." };
       }
-      if (existing.status === "revoked") {
+      if (txResult.type === "already_revoked") {
         return {
           success: false,
           status: 400,
           error: "This license is already revoked."
         };
       }
-      const reason = sanitizeText(input?.reason, 300) || "Revoked by administrator";
-      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-      const actorLabel = `${admin.name} <${admin.email}>`;
-      const auditEntry = {
-        id: `aud_${Date.now()}_${crypto4.randomBytes(3).toString("hex")}`,
-        action: "revoked",
-        timestamp: nowIso,
-        actor: actorLabel,
-        details: `License revoked by ${admin.name}. Reason: ${reason}`
+      const saved = txResult.record;
+      invalidateLicenseCaches(saved.id, saved.keyHash);
+      let fcmNotification;
+      try {
+        fcmNotification = await sendLicenseDeviceFcmNotification({
+          fcmToken: txResult.capturedFcmToken,
+          deviceId: txResult.capturedDeviceId,
+          eventId: txResult.eventId,
+          eventType: "license_revoked",
+          licenseId: saved.id,
+          maskedKey: saved.maskedKey,
+          bindingVersion: txResult.capturedBindingVersion,
+          initiatedBy: "admin",
+          timestamp: saved.revokedAt || saved.updatedAt
+        });
+      } catch {
+      }
+      return {
+        success: true,
+        license: sanitizeLicenseForResponse(saved),
+        fcmNotification
       };
-      const updated = {
-        ...existing,
-        status: "revoked",
-        revokedAt: nowIso,
-        revokedBy: {
-          email: admin.email,
-          name: admin.name
-        },
-        revokeReason: reason,
-        updatedAt: nowIso,
-        auditLog: [...existing.auditLog || [], auditEntry]
-      };
-      const saved = await saveLicenseRecord(updated);
-      return { success: true, license: saved };
     } catch (err) {
       if (err instanceof LicenseStorageError) {
         return {
@@ -2525,62 +3297,36 @@ async function revokeLicense(licenseId, input, admin) {
           error: err.message
         };
       }
-      throw err;
+      throw new LicenseStorageError(
+        "Persistent license storage (Cloud Firestore) failed while revoking license.",
+        err
+      );
     }
   });
 }
 function generateSignedEntitlementToken(payload) {
-  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
-  const nowSec = Math.floor(Date.now() / 1e3);
-  const expSec = nowSec + 30 * 24 * 60 * 60;
-  const body = Buffer.from(
-    JSON.stringify({
-      id: payload.licenseId,
-      kh: payload.keyHash,
-      mk: payload.maskedKey,
-      act: payload.activatedAt,
-      did: payload.deviceId || null,
-      iat: nowSec,
-      exp: expSec
-    })
-  ).toString("base64url");
-  const signature = crypto4.createHmac("sha256", getJwtSecret()).update(`${header}.${body}`).digest("base64url");
-  return `${header}.${body}.${signature}`;
+  const safeBindingVersion = typeof payload.bindingVersion === "number" && Number.isInteger(payload.bindingVersion) && payload.bindingVersion >= 1 ? payload.bindingVersion : 1;
+  const deviceId = typeof payload.deviceId === "string" ? payload.deviceId.trim() : "";
+  if (!deviceId) {
+    throw new Error("Cannot sign entitlement token without a bound deviceId.");
+  }
+  return signEs256EntitlementToken({
+    licenseId: payload.licenseId,
+    keyHash: payload.keyHash,
+    maskedKey: payload.maskedKey,
+    activatedAt: payload.activatedAt,
+    deviceId,
+    bindingVersion: safeBindingVersion,
+    status: "active"
+  });
 }
-function verifySignedEntitlementToken(token, expectedKeyHash, expectedDeviceId) {
-  if (!token || typeof token !== "string") {
-    return { valid: false, reason: "Entitlement token missing or invalid." };
-  }
-  const parts = token.trim().split(".");
-  if (parts.length !== 3) {
-    return { valid: false, reason: "Entitlement token malformed." };
-  }
-  const [header, body, signature] = parts;
-  const expectedSig = crypto4.createHmac("sha256", getJwtSecret()).update(`${header}.${body}`).digest("base64url");
-  const sigBuf = Buffer.from(signature, "utf-8");
-  const expBuf = Buffer.from(expectedSig, "utf-8");
-  if (sigBuf.length !== expBuf.length || !crypto4.timingSafeEqual(sigBuf, expBuf)) {
-    return { valid: false, reason: "Entitlement token signature mismatch or untrusted." };
-  }
-  try {
-    const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf-8"));
-    if (!payload || typeof payload !== "object") {
-      return { valid: false, reason: "Entitlement token payload invalid." };
-    }
-    if (payload.kh !== expectedKeyHash) {
-      return { valid: false, reason: "Entitlement token key mismatch." };
-    }
-    const nowSec = Math.floor(Date.now() / 1e3);
-    if (!payload.exp || payload.exp < nowSec) {
-      return { valid: false, reason: "Entitlement token grace period expired." };
-    }
-    if (expectedDeviceId && payload.did && payload.did !== expectedDeviceId) {
-      return { valid: false, reason: "Entitlement token was issued to a different Android device." };
-    }
-    return { valid: true, payload };
-  } catch {
-    return { valid: false, reason: "Entitlement token parse error." };
-  }
+function verifySignedEntitlementToken(token, expectedKeyHash, expectedDeviceId, expectedBindingVersion, expectedLicenseId) {
+  return verifyEs256EntitlementToken(token, {
+    expectedKeyHash,
+    expectedDeviceId,
+    expectedBindingVersion,
+    expectedLicenseId
+  });
 }
 async function validateLicenseForAndroid(payload) {
   if (!payload || typeof payload !== "object") {
@@ -2617,7 +3363,7 @@ async function validateLicenseForAndroid(payload) {
   const clientDevice = deviceValidation.data;
   return withLicenseLock(async () => {
     try {
-      const existing = await getLicenseByKeyHash(keyHash);
+      const existing = await getLicenseByKeyHash(keyHash, { bypassCache: true });
       if (!existing) {
         return {
           valid: false,
@@ -2637,6 +3383,7 @@ async function validateLicenseForAndroid(payload) {
           error: "This lifetime license has been revoked and is no longer valid."
         };
       }
+      assertEntitlementSigningConfigured();
       const txResult = await serverRunTransaction(async (tx) => {
         const snap = await tx.get("licenses", existing.id);
         if (!snap.exists || !snap.data) {
@@ -2660,7 +3407,7 @@ async function validateLicenseForAndroid(payload) {
           const updatedAudit2 = [...current.auditLog || []];
           if (updatedAudit2.length < 50) {
             updatedAudit2.push({
-              id: `aud_${Date.now()}_${crypto4.randomBytes(3).toString("hex")}`,
+              id: `aud_${Date.now()}_${crypto5.randomBytes(3).toString("hex")}`,
               action: "validated",
               timestamp: nowIso,
               actor: "Zoya Android Phone",
@@ -2684,6 +3431,11 @@ async function validateLicenseForAndroid(payload) {
           tx.set("licenses", current.id, updated2);
           return { type: "success", record: updated2, isFirstActivation: false };
         }
+        if (current.lastUnboundDeviceId && current.lastUnboundDeviceId === clientDevice.deviceId) {
+          return {
+            type: "previous_device_unbound"
+          };
+        }
         const newLinkedDevice = {
           deviceId: clientDevice.deviceId,
           deviceModel: clientDevice.deviceModel,
@@ -2693,7 +3445,7 @@ async function validateLicenseForAndroid(payload) {
         };
         const updatedAudit = [...current.auditLog || []];
         updatedAudit.push({
-          id: `aud_${Date.now()}_${crypto4.randomBytes(3).toString("hex")}`,
+          id: `aud_${Date.now()}_${crypto5.randomBytes(3).toString("hex")}`,
           action: "activated",
           timestamp: nowIso,
           actor: "Zoya Android Phone",
@@ -2702,10 +3454,14 @@ async function validateLicenseForAndroid(payload) {
         const updated = {
           ...current,
           status: "active",
+          bindingVersion: current.bindingVersion >= 1 ? current.bindingVersion : 1,
           activatedAt: current.activatedAt || nowIso,
           lastSeenAt: nowIso,
           validationCount: 1,
           linkedDevice: newLinkedDevice,
+          lastUnboundDeviceId: null,
+          deviceFcmToken: null,
+          deviceFcmTokenUpdatedAt: null,
           updatedAt: nowIso,
           auditLog: updatedAudit
         };
@@ -2720,6 +3476,15 @@ async function validateLicenseForAndroid(payload) {
           httpStatus: 403,
           revokedAt: txResult.revokedAt,
           error: "This lifetime license has been revoked."
+        };
+      }
+      if (txResult.type === "previous_device_unbound") {
+        return {
+          valid: false,
+          status: "device_mismatch",
+          code: "DEVICE_MISMATCH",
+          httpStatus: 403,
+          error: "This device was unbound from the license and cannot automatically reclaim it. Activate the license on your new Android device first."
         };
       }
       if (txResult.type === "mismatch") {
@@ -2739,7 +3504,8 @@ async function validateLicenseForAndroid(payload) {
         keyHash: saved.keyHash,
         maskedKey: saved.maskedKey,
         activatedAt: saved.activatedAt || (/* @__PURE__ */ new Date()).toISOString(),
-        deviceId: saved.linkedDevice?.deviceId || clientDevice.deviceId
+        deviceId: saved.linkedDevice?.deviceId || clientDevice.deviceId,
+        bindingVersion: saved.bindingVersion
       });
       return {
         valid: true,
@@ -2747,21 +3513,13 @@ async function validateLicenseForAndroid(payload) {
         code: "LICENSE_VALID",
         httpStatus: 200,
         entitlementToken,
-        license: {
-          id: saved.id,
-          maskedKey: saved.maskedKey,
-          licenseType: "Lifetime",
-          status: "active",
-          customerName: saved.customerName,
-          activatedAt: saved.activatedAt || (/* @__PURE__ */ new Date()).toISOString(),
-          lastSeenAt: saved.lastSeenAt || (/* @__PURE__ */ new Date()).toISOString(),
-          linkedDevice: saved.linkedDevice
-        }
+        license: buildSafeAndroidLicenseView(saved)
       };
     } catch (err) {
       if (err instanceof LicenseStorageError) {
         const tokenVerification = verifySignedEntitlementToken(rawToken, keyHash, clientDevice.deviceId);
         if (tokenVerification.valid && tokenVerification.payload) {
+          const graceBindingVersion = tokenVerification.payload.bindingVersion;
           return {
             valid: true,
             status: "active",
@@ -2771,13 +3529,14 @@ async function validateLicenseForAndroid(payload) {
             entitlementToken: rawToken,
             error: "Server storage is temporarily unavailable. License validated via cryptographic offline grace token on bound device.",
             license: {
-              id: tokenVerification.payload.id || "grace_id",
-              maskedKey: tokenVerification.payload.mk || maskLicenseKey(normalizedKey).maskedKey,
+              id: tokenVerification.payload.licenseId,
+              maskedKey: tokenVerification.payload.maskedKey || maskLicenseKey(normalizedKey).maskedKey,
               licenseType: "Lifetime",
               status: "active",
               customerName: "Lifetime Subscriber",
               activatedAt: tokenVerification.payload.act || (/* @__PURE__ */ new Date()).toISOString(),
               lastSeenAt: (/* @__PURE__ */ new Date()).toISOString(),
+              bindingVersion: graceBindingVersion,
               linkedDevice: {
                 deviceId: clientDevice.deviceId,
                 deviceModel: clientDevice.deviceModel,
@@ -2806,6 +3565,361 @@ async function validateLicenseForAndroid(payload) {
       throw err;
     }
   });
+}
+function buildSafeAndroidLicenseView(record) {
+  return {
+    id: record.id,
+    maskedKey: record.maskedKey,
+    licenseType: "Lifetime",
+    status: "active",
+    customerName: record.customerName,
+    activatedAt: record.activatedAt || record.updatedAt || (/* @__PURE__ */ new Date()).toISOString(),
+    lastSeenAt: record.lastSeenAt || record.activatedAt || (/* @__PURE__ */ new Date()).toISOString(),
+    bindingVersion: typeof record.bindingVersion === "number" && Number.isInteger(record.bindingVersion) && record.bindingVersion >= 1 ? record.bindingVersion : 1,
+    linkedDevice: record.linkedDevice
+  };
+}
+async function activateLicenseForAndroid(payload) {
+  if (!payload || typeof payload !== "object") {
+    return {
+      valid: false,
+      status: "malformed",
+      code: "MALFORMED_KEY",
+      httpStatus: 400,
+      error: "Request payload is required."
+    };
+  }
+  const normalizedKey = normalizeLicenseKey(payload.licenseKey);
+  if (!normalizedKey || !isValidLicenseKeyFormat(normalizedKey)) {
+    return {
+      valid: false,
+      status: "malformed",
+      code: "MALFORMED_KEY",
+      httpStatus: 400,
+      error: "License key format is invalid. Expected ZOYA-XXXX-XXXX-XXXX."
+    };
+  }
+  const keyHash = hashLicenseKey(normalizedKey);
+  const rawToken = typeof payload.entitlementToken === "string" ? payload.entitlementToken.trim() : "";
+  const deviceValidation = validateClientDeviceInfo(payload.deviceInfo);
+  if (!deviceValidation.valid || !deviceValidation.data) {
+    return {
+      valid: false,
+      status: "malformed",
+      code: "INVALID_DEVICE_INFO",
+      httpStatus: 400,
+      error: deviceValidation.error || "A valid Android device identifier is required."
+    };
+  }
+  const clientDevice = deviceValidation.data;
+  return withLicenseLock(async () => {
+    try {
+      const existing = await getLicenseByKeyHash(keyHash, { bypassCache: true });
+      if (!existing) {
+        return {
+          valid: false,
+          status: "not_found",
+          code: "UNKNOWN_KEY",
+          httpStatus: 404,
+          error: "License key not found."
+        };
+      }
+      if (existing.status === "revoked") {
+        return {
+          valid: false,
+          status: "revoked",
+          code: "LICENSE_REVOKED",
+          httpStatus: 403,
+          revokedAt: existing.revokedAt,
+          error: "This lifetime license has been revoked and is no longer valid."
+        };
+      }
+      if (existing.status === "active" && existing.linkedDevice && existing.linkedDevice.deviceId) {
+        if (existing.linkedDevice.deviceId !== clientDevice.deviceId) {
+          return {
+            valid: false,
+            status: "device_mismatch",
+            code: "DEVICE_MISMATCH",
+            httpStatus: 403,
+            error: `This lifetime license is already bound to another phone (${existing.linkedDevice.deviceModel}). One-phone lifetime license policy is strictly enforced.`
+          };
+        }
+        const entitlementToken2 = generateSignedEntitlementToken({
+          licenseId: existing.id,
+          keyHash: existing.keyHash,
+          maskedKey: existing.maskedKey,
+          activatedAt: existing.activatedAt || existing.updatedAt || (/* @__PURE__ */ new Date()).toISOString(),
+          deviceId: existing.linkedDevice.deviceId,
+          bindingVersion: existing.bindingVersion
+        });
+        return {
+          valid: true,
+          status: "active",
+          code: "LICENSE_VALID",
+          httpStatus: 200,
+          entitlementToken: entitlementToken2,
+          license: buildSafeAndroidLicenseView(existing)
+        };
+      }
+      if (!existing.linkedDevice && existing.lastUnboundDeviceId && existing.lastUnboundDeviceId === clientDevice.deviceId) {
+        return {
+          valid: false,
+          status: "device_mismatch",
+          code: "DEVICE_MISMATCH",
+          httpStatus: 403,
+          error: "This device was unbound from the license and cannot automatically reclaim it. Activate the license on your new Android device first."
+        };
+      }
+      assertEntitlementSigningConfigured();
+      const txResult = await serverRunTransaction(async (tx) => {
+        const snap = await tx.get("licenses", existing.id);
+        if (!snap.exists || !snap.data) {
+          throw new Error("License document missing during transaction.");
+        }
+        const current = normalizeRecordOnRead(snap.data);
+        if (current.status === "revoked") {
+          return {
+            type: "revoked",
+            revokedAt: current.revokedAt
+          };
+        }
+        if (current.linkedDevice && current.linkedDevice.deviceId) {
+          if (current.linkedDevice.deviceId !== clientDevice.deviceId) {
+            return {
+              type: "mismatch",
+              boundModel: current.linkedDevice.deviceModel
+            };
+          }
+          if (current.status === "active") {
+            return { type: "already_active", record: current };
+          }
+        }
+        if (current.lastUnboundDeviceId && current.lastUnboundDeviceId === clientDevice.deviceId) {
+          return {
+            type: "previous_device_unbound"
+          };
+        }
+        const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+        const newLinkedDevice = {
+          deviceId: clientDevice.deviceId,
+          deviceModel: clientDevice.deviceModel,
+          androidVersion: clientDevice.androidVersion,
+          appVersion: clientDevice.appVersion,
+          linkedAt: nowIso
+        };
+        const updatedAudit = [...current.auditLog || []];
+        updatedAudit.push({
+          id: `aud_${Date.now()}_${crypto5.randomBytes(3).toString("hex")}`,
+          action: "activated",
+          timestamp: nowIso,
+          actor: "Zoya Android Phone",
+          details: `Lifetime license activated and permanently bound to ${clientDevice.deviceModel} (${clientDevice.deviceId}).`
+        });
+        const updated = {
+          ...current,
+          status: "active",
+          bindingVersion: current.bindingVersion >= 1 ? current.bindingVersion : 1,
+          activatedAt: current.activatedAt || nowIso,
+          lastSeenAt: nowIso,
+          validationCount: 1,
+          linkedDevice: newLinkedDevice,
+          lastUnboundDeviceId: null,
+          deviceFcmToken: null,
+          deviceFcmTokenUpdatedAt: null,
+          updatedAt: nowIso,
+          auditLog: updatedAudit
+        };
+        tx.set("licenses", current.id, updated);
+        return { type: "activated", record: updated };
+      });
+      if (txResult.type === "revoked") {
+        return {
+          valid: false,
+          status: "revoked",
+          code: "LICENSE_REVOKED",
+          httpStatus: 403,
+          revokedAt: txResult.revokedAt,
+          error: "This lifetime license has been revoked."
+        };
+      }
+      if (txResult.type === "previous_device_unbound") {
+        return {
+          valid: false,
+          status: "device_mismatch",
+          code: "DEVICE_MISMATCH",
+          httpStatus: 403,
+          error: "This device was unbound from the license and cannot automatically reclaim it. Activate the license on your new Android device first."
+        };
+      }
+      if (txResult.type === "mismatch") {
+        return {
+          valid: false,
+          status: "device_mismatch",
+          code: "DEVICE_MISMATCH",
+          httpStatus: 403,
+          error: `This lifetime license is already bound to another phone (${txResult.boundModel}). One-phone lifetime license policy is strictly enforced.`
+        };
+      }
+      const saved = txResult.record;
+      cacheLicenseRecord(saved);
+      allLicensesCache = null;
+      const entitlementToken = generateSignedEntitlementToken({
+        licenseId: saved.id,
+        keyHash: saved.keyHash,
+        maskedKey: saved.maskedKey,
+        activatedAt: saved.activatedAt || (/* @__PURE__ */ new Date()).toISOString(),
+        deviceId: saved.linkedDevice?.deviceId || clientDevice.deviceId,
+        bindingVersion: saved.bindingVersion
+      });
+      return {
+        valid: true,
+        status: "active",
+        code: "LICENSE_VALID",
+        httpStatus: 200,
+        entitlementToken,
+        license: buildSafeAndroidLicenseView(saved)
+      };
+    } catch (err) {
+      if (err instanceof LicenseStorageError) {
+        const tokenVerification = verifySignedEntitlementToken(rawToken, keyHash, clientDevice.deviceId);
+        if (tokenVerification.valid && tokenVerification.payload) {
+          const graceBindingVersion = tokenVerification.payload.bindingVersion;
+          return {
+            valid: true,
+            status: "active",
+            code: "LICENSE_VALID",
+            httpStatus: 200,
+            isOfflineGrace: true,
+            entitlementToken: rawToken,
+            error: "Server storage is temporarily unavailable. License validated via cryptographic offline grace token on bound device.",
+            license: {
+              id: tokenVerification.payload.licenseId,
+              maskedKey: tokenVerification.payload.maskedKey || maskLicenseKey(normalizedKey).maskedKey,
+              licenseType: "Lifetime",
+              status: "active",
+              customerName: "Lifetime Subscriber",
+              activatedAt: tokenVerification.payload.act || (/* @__PURE__ */ new Date()).toISOString(),
+              lastSeenAt: (/* @__PURE__ */ new Date()).toISOString(),
+              bindingVersion: graceBindingVersion,
+              linkedDevice: {
+                deviceId: clientDevice.deviceId,
+                deviceModel: clientDevice.deviceModel,
+                linkedAt: tokenVerification.payload.act || (/* @__PURE__ */ new Date()).toISOString()
+              }
+            }
+          };
+        }
+        if (tokenVerification.reason?.includes("different Android device")) {
+          return {
+            valid: false,
+            status: "device_mismatch",
+            code: "DEVICE_MISMATCH",
+            httpStatus: 403,
+            error: "Offline grace token was issued to a different Android device."
+          };
+        }
+        return {
+          valid: false,
+          status: "storage_error",
+          code: "STORAGE_UNAVAILABLE",
+          httpStatus: 503,
+          error: err.message
+        };
+      }
+      throw err;
+    }
+  });
+}
+async function verifyLicenseForAndroid(payload) {
+  if (!payload || typeof payload !== "object") {
+    return {
+      valid: false,
+      status: "malformed",
+      code: "MALFORMED_KEY",
+      httpStatus: 400,
+      error: "Request payload is required."
+    };
+  }
+  const normalizedKey = normalizeLicenseKey(payload.licenseKey);
+  if (!normalizedKey || !isValidLicenseKeyFormat(normalizedKey)) {
+    return {
+      valid: false,
+      status: "malformed",
+      code: "MALFORMED_KEY",
+      httpStatus: 400,
+      error: "License key format is invalid. Expected ZOYA-XXXX-XXXX-XXXX."
+    };
+  }
+  const deviceValidation = validateClientDeviceInfo(payload.deviceInfo);
+  if (!deviceValidation.valid || !deviceValidation.data) {
+    return {
+      valid: false,
+      status: "malformed",
+      code: "INVALID_DEVICE_INFO",
+      httpStatus: 400,
+      error: deviceValidation.error || "A valid Android device identifier is required."
+    };
+  }
+  const keyHash = hashLicenseKey(normalizedKey);
+  const clientDevice = deviceValidation.data;
+  try {
+    const existing = await getLicenseByKeyHash(keyHash, { bypassCache: true });
+    if (!existing) {
+      return {
+        valid: false,
+        status: "not_found",
+        code: "UNKNOWN_KEY",
+        httpStatus: 404,
+        error: "License key not found."
+      };
+    }
+    if (existing.status === "revoked") {
+      return {
+        valid: false,
+        status: "revoked",
+        code: "LICENSE_REVOKED",
+        httpStatus: 403,
+        revokedAt: existing.revokedAt,
+        error: "This lifetime license has been revoked and is no longer valid."
+      };
+    }
+    if (existing.status !== "active" || !existing.linkedDevice || !existing.linkedDevice.deviceId) {
+      return {
+        valid: false,
+        status: "unactivated",
+        code: "LICENSE_NOT_ACTIVATED",
+        httpStatus: 403,
+        error: "This lifetime license has not been activated yet. Activate it first via /api/licenses/activate."
+      };
+    }
+    if (existing.linkedDevice.deviceId !== clientDevice.deviceId) {
+      return {
+        valid: false,
+        status: "device_mismatch",
+        code: "DEVICE_MISMATCH",
+        httpStatus: 403,
+        error: `This lifetime license is bound to another phone (${existing.linkedDevice.deviceModel}). One-phone lifetime license policy is strictly enforced.`
+      };
+    }
+    return {
+      valid: true,
+      status: "active",
+      code: "LICENSE_VALID",
+      httpStatus: 200,
+      license: buildSafeAndroidLicenseView(existing)
+    };
+  } catch (err) {
+    if (err instanceof LicenseStorageError) {
+      return {
+        valid: false,
+        status: "storage_error",
+        code: "STORAGE_UNAVAILABLE",
+        httpStatus: 503,
+        error: err.message
+      };
+    }
+    throw err;
+  }
 }
 function isLicenseOwnedByAuthenticatedUser(record, user) {
   if (record.userSub && user.googleSub && record.userSub === user.googleSub) {
@@ -2902,6 +4016,7 @@ async function getUserOwnedLicenseSummary(user) {
   } catch {
     encryptionConfigured = false;
   }
+  const cooldown = getUserUnbindCooldownStatus(rec);
   return {
     status: rec.status,
     hasLicense: rec.status === "active" || rec.status === "unactivated",
@@ -2917,6 +4032,9 @@ async function getUserOwnedLicenseSummary(user) {
       lastSeenAt: rec.lastSeenAt,
       revokedAt: rec.revokedAt,
       canRevealKey: Boolean(rec.encryptedKey && encryptionConfigured && rec.status !== "revoked"),
+      canUnbindDevice: false,
+      lastUnboundAt: rec.lastUnboundAt ?? null,
+      nextUnbindAvailableAt: cooldown.active ? cooldown.nextUnbindAvailableAt : null,
       matchMethod: primary.matchMethod,
       linkedDevice: rec.linkedDevice ? {
         deviceModel: rec.linkedDevice.deviceModel,
@@ -3013,6 +4131,433 @@ async function revealLicenseKeyForUser(licenseId, user) {
     throw err;
   }
 }
+async function logoutLicenseForUser(licenseId, user) {
+  const cleanId = sanitizeText(licenseId, 100);
+  if (!cleanId) {
+    return {
+      success: false,
+      status: 400,
+      error: "License ID is required."
+    };
+  }
+  try {
+    assertStorageAvailable();
+    const snap = await serverGetDocumentById("licenses", cleanId);
+    if (!snap.exists || !snap.data) {
+      return {
+        success: false,
+        status: 404,
+        code: "LICENSE_NOT_FOUND",
+        error: "License record not found."
+      };
+    }
+    const current = normalizeRecordOnRead(snap.data);
+    const ownership = isLicenseOwnedByAuthenticatedUser(current, user);
+    if (!ownership) {
+      return {
+        success: false,
+        status: 403,
+        code: "UNAUTHORIZED",
+        error: "You are not authorized to access or log out this license."
+      };
+    }
+    return {
+      success: true,
+      status: 200,
+      loggedOut: true,
+      deviceBindingPreserved: true,
+      message: "License logged out of your website session. Your Android device binding remains active and unchanged."
+    };
+  } catch (err) {
+    if (err instanceof LicenseStorageError) {
+      return {
+        success: false,
+        status: 503,
+        code: "STORAGE_UNAVAILABLE",
+        error: err.message
+      };
+    }
+    throw new LicenseStorageError(
+      "Persistent license storage (Cloud Firestore) failed while verifying license logout.",
+      err
+    );
+  }
+}
+var CANONICAL_OWNER_EMAIL = "riyajulansari113b@gmail.com";
+var CANONICAL_OWNER_DEVICE_MODEL = "Realme P1 5G";
+function extractVerifiedUnboundDeviceFromAudit(record, expectedDeviceId) {
+  const entries = Array.isArray(record.auditLog) ? [...record.auditLog].reverse() : [];
+  const patterns = [
+    /Released from (.+?) \(([^()]+)\)\./i,
+    /permanently bound to (.+?) \(([^()]+)\)\./i
+  ];
+  for (const entry of entries) {
+    const details = typeof entry?.details === "string" ? entry.details : "";
+    for (const regex of patterns) {
+      const match = details.match(regex);
+      if (match) {
+        const model = match[1]?.trim() || "";
+        const id = match[2]?.trim() || "";
+        if (id === expectedDeviceId && model.length >= 2) {
+          return {
+            deviceId: id,
+            deviceModel: model
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+async function restoreOwnerDeviceBindingByAdmin(licenseId, input, admin) {
+  if (!admin || admin.role !== "admin") {
+    return {
+      success: false,
+      status: 401,
+      code: "UNAUTHORIZED",
+      error: "Unauthorized administrator session."
+    };
+  }
+  const cleanId = sanitizeText(licenseId, 100);
+  if (!cleanId) {
+    return {
+      success: false,
+      status: 400,
+      error: "License ID is required."
+    };
+  }
+  if (!isValidDeviceId(input?.deviceId)) {
+    return {
+      success: false,
+      status: 400,
+      code: "UNVERIFIABLE_DEVICE_IDENTITY",
+      error: "A valid, verified Android deviceId is required to restore an owner device binding. Device IDs are never guessed or fabricated."
+    };
+  }
+  const requestedDeviceId = String(input.deviceId).trim();
+  const expectedModel = typeof input?.expectedDeviceModel === "string" ? input.expectedDeviceModel.trim() : "";
+  const reason = sanitizeText(input?.reason, 300) || "Restored verified owner device binding after accidental test unbind";
+  return withLicenseLock(async () => {
+    try {
+      assertStorageAvailable();
+      const txResult = await serverRunTransaction(async (tx) => {
+        const snap = await tx.get("licenses", cleanId);
+        if (!snap.exists || !snap.data) {
+          return { type: "not_found" };
+        }
+        const current = normalizeRecordOnRead(snap.data);
+        if (current.status === "revoked") {
+          return { type: "revoked" };
+        }
+        const normalizedOwnerEmail = (current.customerEmail || "").trim().toLowerCase();
+        if (normalizedOwnerEmail !== CANONICAL_OWNER_EMAIL) {
+          return { type: "non_owner" };
+        }
+        if (current.status === "active" && current.linkedDevice && current.linkedDevice.deviceId) {
+          if (current.linkedDevice.deviceId === requestedDeviceId) {
+            return { type: "already_bound_same" };
+          }
+          return { type: "bound_different" };
+        }
+        if (!expectedModel || expectedModel !== CANONICAL_OWNER_DEVICE_MODEL) {
+          return {
+            type: "mismatch",
+            reason: `Owner device restoration requires expectedDeviceModel to equal exactly "${CANONICAL_OWNER_DEVICE_MODEL}".`
+          };
+        }
+        if (!current.lastUnboundDeviceId) {
+          return {
+            type: "unverifiable",
+            reason: "License record does not have a recorded lastUnboundDeviceId to verify against."
+          };
+        }
+        if (current.lastUnboundDeviceId !== requestedDeviceId) {
+          return {
+            type: "mismatch",
+            reason: "Supplied deviceId does not match the license record lastUnboundDeviceId."
+          };
+        }
+        const auditDevice = extractVerifiedUnboundDeviceFromAudit(current, requestedDeviceId);
+        if (!auditDevice) {
+          return {
+            type: "unverifiable",
+            reason: "Could not corroborate the unbound device identity and model in the license audit history."
+          };
+        }
+        if (auditDevice.deviceModel !== CANONICAL_OWNER_DEVICE_MODEL || auditDevice.deviceModel !== expectedModel) {
+          return {
+            type: "mismatch",
+            reason: `Verified audit history device model ("${auditDevice.deviceModel}") does not match the required model ("${CANONICAL_OWNER_DEVICE_MODEL}").`
+          };
+        }
+        const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+        const actorLabel = `${admin.name} <${admin.email}>`;
+        const safeBindingVersion = current.bindingVersion >= 1 ? current.bindingVersion : 1;
+        const restoredLinkedDevice = {
+          deviceId: auditDevice.deviceId,
+          deviceModel: auditDevice.deviceModel,
+          androidVersion: typeof input?.androidVersion === "string" && input.androidVersion.trim() ? input.androidVersion.trim().slice(0, 60) : null,
+          appVersion: typeof input?.appVersion === "string" && input.appVersion.trim() ? input.appVersion.trim().slice(0, 60) : null,
+          linkedAt: nowIso
+        };
+        const auditEntry = {
+          id: `aud_${Date.now()}_${crypto5.randomBytes(3).toString("hex")}`,
+          action: "activated",
+          timestamp: nowIso,
+          actor: actorLabel,
+          details: `Verified owner device binding restored to ${auditDevice.deviceModel} (${auditDevice.deviceId}) (binding v${safeBindingVersion}). Reason: ${reason}`
+        };
+        const updated = sanitizeRecordForStorage({
+          ...current,
+          status: "active",
+          linkedDevice: restoredLinkedDevice,
+          lastUnboundDeviceId: null,
+          activatedAt: current.activatedAt || nowIso,
+          lastSeenAt: nowIso,
+          bindingVersion: safeBindingVersion,
+          updatedAt: nowIso,
+          auditLog: [...current.auditLog || [], auditEntry]
+        });
+        tx.set("licenses", current.id, updated);
+        return {
+          type: "success",
+          record: updated
+        };
+      });
+      if (txResult.type === "not_found") {
+        return {
+          success: false,
+          status: 404,
+          code: "LICENSE_NOT_FOUND",
+          error: "License record not found."
+        };
+      }
+      if (txResult.type === "revoked") {
+        return {
+          success: false,
+          status: 400,
+          code: "LICENSE_REVOKED",
+          error: "Cannot restore device binding on a revoked license."
+        };
+      }
+      if (txResult.type === "non_owner") {
+        return {
+          success: false,
+          status: 403,
+          code: "FORBIDDEN_NON_OWNER",
+          error: "Owner-device restoration is strictly restricted to the verified owner account. Arbitrary users cannot reclaim previously unbound devices."
+        };
+      }
+      if (txResult.type === "already_bound_same") {
+        return {
+          success: false,
+          status: 400,
+          code: "ALREADY_BOUND_TO_DEVICE",
+          error: "This license is already actively bound to this verified device."
+        };
+      }
+      if (txResult.type === "bound_different") {
+        return {
+          success: false,
+          status: 409,
+          code: "BOUND_TO_DIFFERENT_DEVICE",
+          error: "This license is currently actively bound to another device."
+        };
+      }
+      if (txResult.type === "unverifiable") {
+        return {
+          success: false,
+          status: 400,
+          code: "UNVERIFIABLE_DEVICE_IDENTITY",
+          error: txResult.reason
+        };
+      }
+      if (txResult.type === "mismatch") {
+        return {
+          success: false,
+          status: 403,
+          code: "DEVICE_IDENTITY_MISMATCH",
+          error: txResult.reason
+        };
+      }
+      const saved = txResult.record;
+      invalidateLicenseCaches(saved.id, saved.keyHash);
+      return {
+        success: true,
+        license: sanitizeLicenseForResponse(saved)
+      };
+    } catch (err) {
+      if (err instanceof LicenseStorageError) {
+        return {
+          success: false,
+          status: 503,
+          code: "STORAGE_UNAVAILABLE",
+          error: err.message
+        };
+      }
+      throw new LicenseStorageError(
+        "Persistent license storage (Cloud Firestore) failed while restoring owner device binding.",
+        err
+      );
+    }
+  });
+}
+async function registerLicenseDeviceFcmToken(payload) {
+  if (!payload || typeof payload !== "object") {
+    return {
+      success: false,
+      httpStatus: 400,
+      code: "MALFORMED_KEY",
+      error: "Request payload is required."
+    };
+  }
+  const normalizedKey = normalizeLicenseKey(payload.licenseKey);
+  if (!normalizedKey || !isValidLicenseKeyFormat(normalizedKey)) {
+    return {
+      success: false,
+      httpStatus: 400,
+      code: "MALFORMED_KEY",
+      error: "License key format is invalid. Expected ZOYA-XXXX-XXXX-XXXX."
+    };
+  }
+  const rawDeviceId = payload.deviceId !== void 0 ? payload.deviceId : payload.deviceInfo && typeof payload.deviceInfo === "object" ? payload.deviceInfo.deviceId : void 0;
+  if (!isValidDeviceId(rawDeviceId)) {
+    return {
+      success: false,
+      httpStatus: 400,
+      code: "INVALID_DEVICE_INFO",
+      error: "A valid Android deviceId is required."
+    };
+  }
+  const cleanDeviceId = String(rawDeviceId).trim();
+  const rawFcmToken = payload.fcmToken !== void 0 ? payload.fcmToken : payload.token;
+  if (!isValidFcmRegistrationToken(rawFcmToken)) {
+    return {
+      success: false,
+      httpStatus: 400,
+      code: "INVALID_FCM_TOKEN",
+      error: "A valid FCM registration token is required."
+    };
+  }
+  const cleanFcmToken = String(rawFcmToken).trim();
+  const keyHash = hashLicenseKey(normalizedKey);
+  return withLicenseLock(async () => {
+    try {
+      assertStorageAvailable();
+      const existing = await getLicenseByKeyHash(keyHash, { bypassCache: true });
+      if (!existing) {
+        return {
+          success: false,
+          httpStatus: 404,
+          code: "UNKNOWN_KEY",
+          error: "License key not found."
+        };
+      }
+      const txResult = await serverRunTransaction(async (tx) => {
+        const snap = await tx.get("licenses", existing.id);
+        if (!snap.exists || !snap.data) {
+          return { type: "not_found" };
+        }
+        const current = normalizeRecordOnRead(snap.data);
+        if (current.status === "revoked") {
+          return { type: "revoked" };
+        }
+        if (current.status !== "active" || !current.linkedDevice || !current.linkedDevice.deviceId) {
+          return { type: "unactivated" };
+        }
+        if (current.linkedDevice.deviceId !== cleanDeviceId) {
+          return { type: "mismatch" };
+        }
+        if (current.deviceFcmToken === cleanFcmToken) {
+          return {
+            type: "unchanged",
+            record: current,
+            updatedAt: current.deviceFcmTokenUpdatedAt || current.updatedAt
+          };
+        }
+        const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+        const hadExistingToken = Boolean(current.deviceFcmToken);
+        const updated = sanitizeRecordForStorage({
+          ...current,
+          deviceFcmToken: cleanFcmToken,
+          deviceFcmTokenUpdatedAt: nowIso,
+          updatedAt: nowIso
+        });
+        tx.set("licenses", current.id, updated);
+        return {
+          type: "saved",
+          record: updated,
+          replaced: hadExistingToken,
+          updatedAt: nowIso
+        };
+      });
+      if (txResult.type === "not_found") {
+        return {
+          success: false,
+          httpStatus: 404,
+          code: "UNKNOWN_KEY",
+          error: "License key not found."
+        };
+      }
+      if (txResult.type === "revoked") {
+        return {
+          success: false,
+          httpStatus: 403,
+          code: "LICENSE_REVOKED",
+          error: "This lifetime license has been revoked and cannot register an FCM token."
+        };
+      }
+      if (txResult.type === "unactivated") {
+        return {
+          success: false,
+          httpStatus: 403,
+          code: "LICENSE_UNACTIVATED",
+          error: "License must be actively bound to this device before registering an FCM token."
+        };
+      }
+      if (txResult.type === "mismatch") {
+        return {
+          success: false,
+          httpStatus: 403,
+          code: "DEVICE_MISMATCH",
+          error: "This license is bound to a different Android device."
+        };
+      }
+      if (txResult.type === "unchanged") {
+        return {
+          success: true,
+          httpStatus: 200,
+          registered: true,
+          replaced: false,
+          updatedAt: txResult.updatedAt,
+          code: "FCM_TOKEN_REGISTERED"
+        };
+      }
+      invalidateLicenseCaches(txResult.record.id, txResult.record.keyHash);
+      return {
+        success: true,
+        httpStatus: 200,
+        registered: true,
+        replaced: txResult.replaced,
+        updatedAt: txResult.updatedAt,
+        code: "FCM_TOKEN_REGISTERED"
+      };
+    } catch (err) {
+      if (err instanceof LicenseStorageError) {
+        return {
+          success: false,
+          httpStatus: 503,
+          code: "STORAGE_UNAVAILABLE",
+          error: err.message
+        };
+      }
+      throw new LicenseStorageError(
+        "Persistent license storage (Cloud Firestore) failed while registering device FCM token.",
+        err
+      );
+    }
+  });
+}
 
 // server/rateLimit.ts
 var buckets = /* @__PURE__ */ new Map();
@@ -3085,7 +4630,7 @@ function applyRateLimitHeaders(res, result) {
 }
 
 // server/userAuth.ts
-import crypto5 from "crypto";
+import crypto6 from "crypto";
 var GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
 var GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
 var GOOGLE_JWKS_ENDPOINT = "https://www.googleapis.com/oauth2/v3/certs";
@@ -3152,28 +4697,28 @@ function getSessionSecretOrNull() {
   return raw;
 }
 function deriveAesKey(secret, purpose) {
-  return crypto5.createHash("sha256").update(`zoya_auth_v1:${purpose}:${secret}`).digest();
+  return crypto6.createHash("sha256").update(`zoya_auth_v1:${purpose}:${secret}`).digest();
 }
 function deriveHmacKey(secret, purpose) {
-  return crypto5.createHash("sha256").update(`zoya_hmac_v1:${purpose}:${secret}`).digest();
+  return crypto6.createHash("sha256").update(`zoya_hmac_v1:${purpose}:${secret}`).digest();
 }
 function timingSafeStringEqual(a, b) {
   const bufA = Buffer.from(a, "utf-8");
   const bufB = Buffer.from(b, "utf-8");
   if (bufA.length !== bufB.length) return false;
-  return crypto5.timingSafeEqual(bufA, bufB);
+  return crypto6.timingSafeEqual(bufA, bufB);
 }
 function generateOAuthSecurityParams() {
-  const state = crypto5.randomBytes(32).toString("base64url");
-  const nonce = crypto5.randomBytes(32).toString("base64url");
-  const codeVerifier = crypto5.randomBytes(32).toString("base64url");
-  const codeChallenge = crypto5.createHash("sha256").update(codeVerifier).digest("base64url");
+  const state = crypto6.randomBytes(32).toString("base64url");
+  const nonce = crypto6.randomBytes(32).toString("base64url");
+  const codeVerifier = crypto6.randomBytes(32).toString("base64url");
+  const codeChallenge = crypto6.createHash("sha256").update(codeVerifier).digest("base64url");
   return { state, nonce, codeVerifier, codeChallenge };
 }
 function sealOAuthTransaction(payload, sessionSecret) {
   const key = deriveAesKey(sessionSecret, "oauth_tx");
-  const iv = crypto5.randomBytes(12);
-  const cipher = crypto5.createCipheriv("aes-256-gcm", key, iv);
+  const iv = crypto6.randomBytes(12);
+  const cipher = crypto6.createCipheriv("aes-256-gcm", key, iv);
   cipher.setAAD(Buffer.from("zoya_oauth_tx_v1", "utf-8"));
   const plaintext = JSON.stringify(payload);
   const encrypted = Buffer.concat([cipher.update(plaintext, "utf-8"), cipher.final()]);
@@ -3192,7 +4737,7 @@ function unsealOAuthTransaction(sealed, sessionSecret) {
       return null;
     }
     const key = deriveAesKey(sessionSecret, "oauth_tx");
-    const decipher = crypto5.createDecipheriv("aes-256-gcm", key, iv);
+    const decipher = crypto6.createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAAD(Buffer.from("zoya_oauth_tx_v1", "utf-8"));
     decipher.setAuthTag(authTag);
     const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf-8");
@@ -3300,7 +4845,7 @@ function clearOAuthTxCookie(req, res) {
   );
 }
 function signSessionCookieValue(sessionId, sessionSecret) {
-  const sig = crypto5.createHmac("sha256", deriveHmacKey(sessionSecret, "session_cookie")).update(sessionId).digest("base64url");
+  const sig = crypto6.createHmac("sha256", deriveHmacKey(sessionSecret, "session_cookie")).update(sessionId).digest("base64url");
   return `${sessionId}.${sig}`;
 }
 function verifySignedSessionCookieValue(rawCookie, sessionSecret) {
@@ -3311,14 +4856,14 @@ function verifySignedSessionCookieValue(rawCookie, sessionSecret) {
   if (!sessionId || !sig || sessionId.length < 32 || sessionId.length > 128) {
     return null;
   }
-  const expectedSig = crypto5.createHmac("sha256", deriveHmacKey(sessionSecret, "session_cookie")).update(sessionId).digest("base64url");
+  const expectedSig = crypto6.createHmac("sha256", deriveHmacKey(sessionSecret, "session_cookie")).update(sessionId).digest("base64url");
   if (!timingSafeStringEqual(sig, expectedSig)) {
     return null;
   }
   return sessionId;
 }
 function hashSessionId(sessionId) {
-  return crypto5.createHash("sha256").update(`zoya_session_v1:${sessionId}`).digest("hex");
+  return crypto6.createHash("sha256").update(`zoya_session_v1:${sessionId}`).digest("hex");
 }
 function setUserSessionCookie(req, res, signedValue) {
   const secure = isHttpsRequest(req);
@@ -3476,13 +5021,13 @@ async function verifyGoogleIdToken(idToken, expectedClientId, expectedNonce) {
   if (!matchingKey) {
     throw new Error("No matching Google signing key found for ID token.");
   }
-  const publicKey = crypto5.createPublicKey({
+  const publicKey = crypto6.createPublicKey({
     key: matchingKey,
     format: "jwk"
   });
   const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, "utf-8");
   const signature = Buffer.from(signatureB64, "base64url");
-  const isSignatureValid = crypto5.verify("RSA-SHA256", signingInput, publicKey, signature);
+  const isSignatureValid = crypto6.verify("RSA-SHA256", signingInput, publicKey, signature);
   if (!isSignatureValid) {
     throw new Error("Google ID token signature verification failed.");
   }
@@ -3586,13 +5131,13 @@ async function upsertGoogleUser(identity) {
   }
 }
 async function createUserSession(user, req, sessionSecret) {
-  const sessionId = crypto5.randomBytes(32).toString("base64url");
+  const sessionId = crypto6.randomBytes(32).toString("base64url");
   const sessionIdHash = hashSessionId(sessionId);
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
   const expiresAtIso = new Date(now + SESSION_TTL_SECONDS * 1e3).toISOString();
   const rawUa = typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : "";
-  const userAgentHash = rawUa ? crypto5.createHash("sha256").update(rawUa).digest("hex").slice(0, 32) : null;
+  const userAgentHash = rawUa ? crypto6.createHash("sha256").update(rawUa).digest("hex").slice(0, 32) : null;
   const sessionRecord = {
     sessionIdHash,
     userSub: user.googleSub,
@@ -3735,6 +5280,40 @@ function buildPopupCallbackHtml(options) {
 }
 
 // server/apiHandler.ts
+function applyAdminSecurityHeaders(req, res) {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Vary", "Origin, Cookie");
+  const expectedOrigin = resolveRequestOrigin(req).replace(/\/+$/, "");
+  const reqOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  if (reqOrigin && reqOrigin.replace(/\/+$/, "") === expectedOrigin) {
+    res.setHeader("Access-Control-Allow-Origin", reqOrigin);
+    res.setHeader("Access-Control-Allow-Credentials", "true");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "Content-Type, Authorization, x-filename, Accept, X-Requested-With"
+    );
+  }
+}
+function buildAdminSessionCookie(req, tokenValue, maxAgeSeconds) {
+  const isSecure = isHttpsRequest(req) || Boolean(process.env.VERCEL) || process.env.NODE_ENV === "production";
+  const parts = [
+    `zoya_admin_token=${tokenValue}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Strict",
+    `Max-Age=${maxAgeSeconds}`
+  ];
+  if (isSecure) {
+    parts.push("Secure");
+  }
+  return parts.join("; ");
+}
 function sendJson(res, status, data) {
   if (res.writableEnded || res.headersSent) {
     return;
@@ -3888,6 +5467,12 @@ async function handleApiRequest(req, res, explicitRoute) {
     pathname = rawReqPath;
   } else if (rawReqPath === "/api/licenses/validate" || rawReqPath === "/licenses/validate") {
     pathname = "/api/licenses/validate";
+  } else if (rawReqPath === "/api/licenses/activate" || rawReqPath === "/licenses/activate") {
+    pathname = "/api/licenses/activate";
+  } else if (rawReqPath === "/api/licenses/verify" || rawReqPath === "/licenses/verify") {
+    pathname = "/api/licenses/verify";
+  } else if (rawReqPath === "/api/licenses/jwks" || rawReqPath === "/licenses/jwks") {
+    pathname = "/api/licenses/jwks";
   } else {
     pathname = explicitRoute || parsedUrl.pathname;
   }
@@ -3897,8 +5482,16 @@ async function handleApiRequest(req, res, explicitRoute) {
   pathname = pathname.replace(/\/+$/, "") || "/";
   const method = req.method?.toUpperCase() || "GET";
   const isUserAuthOrAccountRoute = pathname.startsWith("/api/auth/") || pathname.startsWith("/api/account/");
+  const isAdminRoute = pathname.startsWith("/api/admin/");
   if (isUserAuthOrAccountRoute) {
     applyAuthSecurityHeaders(req, res);
+    if (method === "OPTIONS") {
+      res.statusCode = 204;
+      res.end();
+      return true;
+    }
+  } else if (isAdminRoute) {
+    applyAdminSecurityHeaders(req, res);
     if (method === "OPTIONS") {
       res.statusCode = 204;
       res.end();
@@ -4001,7 +5594,8 @@ async function handleApiRequest(req, res, explicitRoute) {
           return true;
         }
         const cookies = parseCookies(req.headers);
-        const tx = unsealOAuthTransaction(cookies[OAUTH_TX_COOKIE_NAME], config.sessionSecret);
+        const rawTxCookie = (cookies[OAUTH_TX_COOKIE_NAME] || "").trim();
+        const tx = rawTxCookie ? unsealOAuthTransaction(rawTxCookie, config.sessionSecret) : null;
         const mode = tx?.mode === "popup" ? "popup" : "redirect";
         const oauthError = (parsedUrl.searchParams.get("error") || "").trim();
         if (oauthError) {
@@ -4011,6 +5605,15 @@ async function handleApiRequest(req, res, explicitRoute) {
         }
         const code = (parsedUrl.searchParams.get("code") || "").trim();
         const returnedState = (parsedUrl.searchParams.get("state") || "").trim();
+        if (!rawTxCookie) {
+          const existingAuth = await getAuthenticatedUserFromRequest(req);
+          if (existingAuth.authenticated && existingAuth.user) {
+            respondCallbackResult(mode, true);
+            return true;
+          }
+          respondCallbackResult(mode, false, "invalid_state");
+          return true;
+        }
         if (!tx || !code || !returnedState || !timingSafeStringEqual(tx.state, returnedState)) {
           respondCallbackResult(mode, false, "invalid_state");
           return true;
@@ -4178,6 +5781,98 @@ async function handleApiRequest(req, res, explicitRoute) {
         });
         return true;
       }
+      if (pathname === "/api/account/license/unbind") {
+        if (method !== "POST") {
+          sendError(res, 405, `Method ${method} Not Allowed. Expected POST.`);
+          return true;
+        }
+        if (!verifySameOriginRequest(req)) {
+          sendError(res, 403, "Cross-origin requests are not permitted.", "CSRF_ORIGIN_MISMATCH");
+          return true;
+        }
+        const unbindLimit = checkRateLimit(req, {
+          namespace: "account_license_unbind",
+          maxRequests: 10,
+          windowMs: 6e4
+        });
+        applyRateLimitHeaders(res, unbindLimit);
+        if (!unbindLimit.allowed) {
+          sendError(res, 429, `Too many requests. Please wait ${unbindLimit.retryAfterSeconds}s.`, "RATE_LIMITED");
+          return true;
+        }
+        const authResult = await getAuthenticatedUserFromRequest(req);
+        if (!authResult.authenticated || !authResult.user) {
+          if (authResult.hadCookie && !authResult.storageUnavailable) {
+            clearUserSessionCookie(req, res);
+          }
+          sendError(res, 401, "Authentication required.", "UNAUTHENTICATED");
+          return true;
+        }
+        sendError(
+          res,
+          403,
+          "User-initiated device unbinding is permanently disabled. Use Logout License to sign out of your website session without unbinding your Android device.",
+          "USER_UNBIND_DISABLED"
+        );
+        return true;
+      }
+      if (pathname === "/api/account/license/logout") {
+        if (method !== "POST") {
+          sendError(res, 405, `Method ${method} Not Allowed. Expected POST.`);
+          return true;
+        }
+        if (!verifySameOriginRequest(req)) {
+          sendError(res, 403, "Cross-origin requests are not permitted.", "CSRF_ORIGIN_MISMATCH");
+          return true;
+        }
+        const logoutLimit = checkRateLimit(req, {
+          namespace: "account_license_logout",
+          maxRequests: 15,
+          windowMs: 6e4
+        });
+        applyRateLimitHeaders(res, logoutLimit);
+        if (!logoutLimit.allowed) {
+          sendError(res, 429, `Too many requests. Please wait ${logoutLimit.retryAfterSeconds}s.`, "RATE_LIMITED");
+          return true;
+        }
+        const authResult = await getAuthenticatedUserFromRequest(req);
+        if (!authResult.authenticated || !authResult.user) {
+          if (authResult.hadCookie && !authResult.storageUnavailable) {
+            clearUserSessionCookie(req, res);
+          }
+          sendError(res, 401, "Authentication required.", "UNAUTHENTICATED");
+          return true;
+        }
+        let body = {};
+        try {
+          body = await parseJsonBody(req);
+        } catch (err) {
+          sendError(res, 400, err instanceof Error ? err.message : "Invalid JSON body.");
+          return true;
+        }
+        const licenseId = typeof body.licenseId === "string" ? body.licenseId.trim() : "";
+        if (!licenseId) {
+          sendError(res, 400, "License ID is required.");
+          return true;
+        }
+        const loggedOut = await logoutLicenseForUser(licenseId, {
+          googleSub: authResult.user.googleSub,
+          email: authResult.user.email,
+          emailVerified: authResult.user.emailVerified
+        });
+        if (!loggedOut.success) {
+          sendError(res, loggedOut.status, loggedOut.error || "Unable to log out license.", loggedOut.code);
+          return true;
+        }
+        await invalidateUserSessionFromRequest(req, res);
+        sendJson(res, 200, {
+          success: true,
+          loggedOut: true,
+          deviceBindingPreserved: true,
+          message: loggedOut.message || "License logged out of your website session. Your Android device binding remains active."
+        });
+        return true;
+      }
       sendError(res, 404, `Endpoint ${method} ${pathname} not found.`);
       return true;
     }
@@ -4298,7 +5993,91 @@ async function handleApiRequest(req, res, explicitRoute) {
       });
       return true;
     }
-    if (pathname === "/api/licenses/validate" || pathname === "/api/licenses/activate") {
+    if (pathname === "/api/licenses/activate") {
+      if (method !== "POST") {
+        sendError(res, 405, `Method ${method} Not Allowed. Expected POST.`);
+        return true;
+      }
+      const rateLimit = checkRateLimit(req, {
+        namespace: "license_activate",
+        maxRequests: 20,
+        windowMs: 6e4
+      });
+      applyRateLimitHeaders(res, rateLimit);
+      if (!rateLimit.allowed) {
+        sendJson(res, 429, {
+          success: false,
+          valid: false,
+          status: "rate_limited",
+          code: "RATE_LIMITED",
+          error: `Too many license activation requests. Please wait ${rateLimit.retryAfterSeconds}s and try again.`
+        });
+        return true;
+      }
+      let body = {};
+      try {
+        body = await parseJsonBody(req);
+      } catch (err) {
+        sendJson(res, 400, {
+          success: false,
+          valid: false,
+          status: "malformed",
+          code: "MALFORMED_KEY",
+          error: err instanceof Error ? err.message : "Invalid JSON body."
+        });
+        return true;
+      }
+      const result = await activateLicenseForAndroid(body);
+      const { httpStatus, ...payload } = result;
+      sendJson(res, httpStatus, {
+        success: result.valid,
+        ...payload
+      });
+      return true;
+    }
+    if (pathname === "/api/licenses/verify") {
+      if (method !== "POST") {
+        sendError(res, 405, `Method ${method} Not Allowed. Expected POST.`);
+        return true;
+      }
+      const rateLimit = checkRateLimit(req, {
+        namespace: "license_verify",
+        maxRequests: 30,
+        windowMs: 6e4
+      });
+      applyRateLimitHeaders(res, rateLimit);
+      if (!rateLimit.allowed) {
+        sendJson(res, 429, {
+          success: false,
+          valid: false,
+          status: "rate_limited",
+          code: "RATE_LIMITED",
+          error: `Too many license verification requests. Please wait ${rateLimit.retryAfterSeconds}s and try again.`
+        });
+        return true;
+      }
+      let body = {};
+      try {
+        body = await parseJsonBody(req);
+      } catch (err) {
+        sendJson(res, 400, {
+          success: false,
+          valid: false,
+          status: "malformed",
+          code: "MALFORMED_KEY",
+          error: err instanceof Error ? err.message : "Invalid JSON body."
+        });
+        return true;
+      }
+      const result = await verifyLicenseForAndroid(body);
+      const { httpStatus, ...payload } = result;
+      sendJson(res, httpStatus, {
+        success: result.valid,
+        ...payload
+      });
+      return true;
+    }
+    if (pathname === "/api/licenses/validate") {
       if (method !== "POST") {
         sendError(res, 405, `Method ${method} Not Allowed. Expected POST.`);
         return true;
@@ -4340,6 +6119,70 @@ async function handleApiRequest(req, res, explicitRoute) {
       });
       return true;
     }
+    if (pathname === "/api/licenses/fcm/register") {
+      if (method !== "POST") {
+        sendError(res, 405, `Method ${method} Not Allowed. Expected POST.`);
+        return true;
+      }
+      const rateLimit = checkRateLimit(req, {
+        namespace: "license_fcm_register",
+        maxRequests: 20,
+        windowMs: 6e4
+      });
+      applyRateLimitHeaders(res, rateLimit);
+      if (!rateLimit.allowed) {
+        sendJson(res, 429, {
+          success: false,
+          code: "RATE_LIMITED",
+          error: `Too many FCM registration requests. Please wait ${rateLimit.retryAfterSeconds}s and try again.`
+        });
+        return true;
+      }
+      let body = {};
+      try {
+        body = await parseJsonBody(req);
+      } catch (err) {
+        sendJson(res, 400, {
+          success: false,
+          code: "MALFORMED_KEY",
+          error: err instanceof Error ? err.message : "Invalid JSON body."
+        });
+        return true;
+      }
+      const result = await registerLicenseDeviceFcmToken(body);
+      const { httpStatus, ...payload } = result;
+      sendJson(res, httpStatus, payload);
+      return true;
+    }
+    if (pathname === "/api/licenses/jwks") {
+      if (method !== "GET") {
+        sendError(res, 405, `Method ${method} Not Allowed. Expected GET.`);
+        return true;
+      }
+      const rateLimit = checkRateLimit(req, {
+        namespace: "license_jwks",
+        maxRequests: 60,
+        windowMs: 6e4
+      });
+      applyRateLimitHeaders(res, rateLimit);
+      if (!rateLimit.allowed) {
+        sendJson(res, 429, {
+          success: false,
+          code: "RATE_LIMITED",
+          error: `Too many JWKS requests. Please wait ${rateLimit.retryAfterSeconds}s and try again.`
+        });
+        return true;
+      }
+      const jwks = getEntitlementPublicJwks();
+      if (!res.writableEnded && !res.headersSent) {
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.setHeader("Cache-Control", "public, max-age=300, stale-while-revalidate=60");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.end(JSON.stringify(jwks));
+      }
+      return true;
+    }
     if (pathname === "/api/admin/login") {
       if (method !== "POST") {
         sendError(res, 405, `Method ${method} Not Allowed. Expected POST.`);
@@ -4359,6 +6202,8 @@ async function handleApiRequest(req, res, explicitRoute) {
         });
         return true;
       }
+      getAdminPin();
+      getJwtSecret();
       let body = {};
       try {
         body = await parseJsonBody(req);
@@ -4383,10 +6228,7 @@ async function handleApiRequest(req, res, explicitRoute) {
         return true;
       }
       const token = createToken(user);
-      res.setHeader(
-        "Set-Cookie",
-        `zoya_admin_token=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=7200`
-      );
+      res.setHeader("Set-Cookie", buildAdminSessionCookie(req, token, 7200));
       sendJson(res, 200, {
         success: true,
         token,
@@ -4413,15 +6255,29 @@ async function handleApiRequest(req, res, explicitRoute) {
       return true;
     }
     if (pathname === "/api/admin/logout" && method === "POST") {
-      res.setHeader("Set-Cookie", "zoya_admin_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+      if (!verifySameOriginRequest(req)) {
+        sendError(res, 403, "Cross-origin logout requests are not permitted.", "CSRF_ORIGIN_MISMATCH");
+        return true;
+      }
+      res.setHeader("Set-Cookie", buildAdminSessionCookie(req, "", 0));
       sendJson(res, 200, { success: true, message: "Logged out successfully." });
       return true;
     }
     if (pathname.startsWith("/api/admin/")) {
-      const token = extractAuthToken(req.headers);
+      const { token, source: tokenSource } = extractAuthTokenDetails(req.headers);
       const user = verifyToken(token);
       if (!user) {
         sendError(res, 401, "Unauthorized: Admin authentication token is required or expired.");
+        return true;
+      }
+      const isMutatingMethod = method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE";
+      if (isMutatingMethod && tokenSource === "cookie" && !verifySameOriginRequest(req)) {
+        sendError(
+          res,
+          403,
+          "Cross-origin cookie-authenticated admin requests are not permitted.",
+          "CSRF_ORIGIN_MISMATCH"
+        );
         return true;
       }
       if (pathname === "/api/admin/releases" && method === "GET") {
@@ -4505,7 +6361,7 @@ async function handleApiRequest(req, res, explicitRoute) {
             );
             return true;
           }
-          const serverSha256 = crypto6.createHash("sha256").update(apkBuffer).digest("hex");
+          const serverSha256 = crypto7.createHash("sha256").update(apkBuffer).digest("hex");
           const draftId2 = `rel_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
           const downloadUrl2 = `/api/releases/download?id=${draftId2}`;
           const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
@@ -4805,7 +6661,7 @@ async function handleApiRequest(req, res, explicitRoute) {
         sendJson(res, 200, {
           success: true,
           stats,
-          licenses
+          licenses: licenses.map(sanitizeLicenseForResponse)
         });
         return true;
       }
@@ -4826,7 +6682,7 @@ async function handleApiRequest(req, res, explicitRoute) {
           success: true,
           message: `Lifetime license generated for ${created.license.customerName} (Unactivated).`,
           generatedKey: created.generatedKey,
-          license: created.license
+          license: sanitizeLicenseForResponse(created.license)
         });
         return true;
       }
@@ -4861,7 +6717,7 @@ async function handleApiRequest(req, res, explicitRoute) {
           }
           sendJson(res, 200, {
             success: true,
-            license
+            license: sanitizeLicenseForResponse(license)
           });
           return true;
         }
@@ -4886,16 +6742,29 @@ async function handleApiRequest(req, res, explicitRoute) {
             });
             return true;
           }
-          if (action === "rebind") {
+          if (action === "rebind" || action === "unbind") {
             const rebound = await rebindLicenseDeviceByAdmin(licenseId, body, user);
             if (!rebound.success) {
-              sendError(res, rebound.status, rebound.error);
+              sendError(res, rebound.status, rebound.error, rebound.code);
               return true;
             }
             sendJson(res, 200, {
               success: true,
-              message: `License device binding cleared by administrator (${user.name}). Key is now ready for activation on a new phone.`,
-              license: rebound.license
+              message: `License device unbound by administrator (${user.name}). Key is now ready for activation on a new phone.`,
+              license: sanitizeLicenseForResponse(rebound.license)
+            });
+            return true;
+          }
+          if (action === "restore_device") {
+            const restored = await restoreOwnerDeviceBindingByAdmin(licenseId, body, user);
+            if (!restored.success) {
+              sendError(res, restored.status, restored.error, restored.code);
+              return true;
+            }
+            sendJson(res, 200, {
+              success: true,
+              message: `Verified owner device binding restored to ${restored.license.linkedDevice?.deviceModel} (${restored.license.linkedDevice?.deviceId}).`,
+              license: sanitizeLicenseForResponse(restored.license)
             });
             return true;
           }
@@ -4908,14 +6777,14 @@ async function handleApiRequest(req, res, explicitRoute) {
             sendJson(res, 200, {
               success: true,
               message: `License ${revoked.license.maskedKey} has been revoked.`,
-              license: revoked.license
+              license: sanitizeLicenseForResponse(revoked.license)
             });
             return true;
           }
           sendError(
             res,
             400,
-            'Invalid license action. Supported actions: "reveal", "rebind", "revoke".'
+            'Invalid license action. Supported actions: "reveal", "rebind", "unbind", "restore_device", "revoke".'
           );
           return true;
         }
@@ -4926,6 +6795,14 @@ async function handleApiRequest(req, res, explicitRoute) {
     sendError(res, 404, `Endpoint ${method} ${pathname} not found.`);
     return true;
   } catch (err) {
+    if (err instanceof AdminAuthConfigurationError) {
+      sendError(res, err.status, err.message, err.code);
+      return true;
+    }
+    if (err instanceof EntitlementSigningConfigurationError) {
+      sendError(res, err.status, err.message, err.code);
+      return true;
+    }
     if (err instanceof LicenseStorageError) {
       sendError(res, 503, err.message, err.code);
       return true;
