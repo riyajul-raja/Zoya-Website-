@@ -727,7 +727,7 @@ export async function handleApiRequest(
         return true;
       }
 
-      // 7. POST /api/account/license/unbind (Permanently disabled user self-unbind; preserves CSRF, rate-limit & auth checks)
+      // 7. POST /api/account/license/unbind (Protected owner-only self-service Android device unlink)
       if (pathname === '/api/account/license/unbind') {
         if (method !== 'POST') {
           sendError(res, 405, `Method ${method} Not Allowed. Expected POST.`);
@@ -759,12 +759,62 @@ export async function handleApiRequest(
           return true;
         }
 
-        sendError(
-          res,
-          403,
-          'User-initiated device unbinding is permanently disabled. Use Logout License to sign out of your website session without unbinding your Android device.',
-          'USER_UNBIND_DISABLED'
-        );
+        let body: Record<string, unknown> = {};
+        try {
+          body = await parseJsonBody<Record<string, unknown>>(req);
+        } catch (err) {
+          sendError(res, 400, err instanceof Error ? err.message : 'Invalid JSON body.');
+          return true;
+        }
+
+        if (
+          body &&
+          (body.deviceId !== undefined ||
+            body.deviceInfo !== undefined ||
+            body.linkedDevice !== undefined ||
+            body.deviceModel !== undefined)
+        ) {
+          sendError(
+            res,
+            400,
+            'Client-supplied device identifiers are not accepted. The bound device identity is derived strictly from the trusted server license record.',
+            'INVALID_REQUEST'
+          );
+          return true;
+        }
+
+        let requestedLicenseId: string | undefined;
+        if (body && body.licenseId !== undefined && body.licenseId !== null) {
+          if (typeof body.licenseId !== 'string' || !body.licenseId.trim()) {
+            sendError(res, 400, 'Invalid licenseId.', 'INVALID_REQUEST');
+            return true;
+          }
+          requestedLicenseId = body.licenseId.trim();
+        }
+
+        const unbindResult = await unbindLicenseDeviceForUser(requestedLicenseId, {
+          googleSub: authResult.user.googleSub,
+          email: authResult.user.email,
+          emailVerified: authResult.user.emailVerified,
+        });
+
+        if (!unbindResult.success) {
+          sendJson(res, unbindResult.status, {
+            success: false,
+            error: unbindResult.error || 'Unable to unlink Android device.',
+            code: unbindResult.code,
+            ...(unbindResult.nextUnbindAvailableAt
+              ? { nextUnbindAvailableAt: unbindResult.nextUnbindAvailableAt }
+              : {}),
+          });
+          return true;
+        }
+
+        sendJson(res, 200, {
+          success: true,
+          message: unbindResult.message,
+          licenseSummary: unbindResult.licenseSummary,
+        });
         return true;
       }
 

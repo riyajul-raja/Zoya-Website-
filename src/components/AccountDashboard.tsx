@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import {
   ArrowLeft,
@@ -19,6 +19,8 @@ import {
   Fingerprint,
   Loader2,
   XCircle,
+  Unlink,
+  X,
 } from 'lucide-react';
 import { ZoyaLogo } from './ZoyaLogo';
 import type {
@@ -33,6 +35,101 @@ interface AccountDashboardProps {
   onSignOut: () => Promise<void>;
   onSessionExpired: () => void;
   onUserUpdated: (user: AuthenticatedUser) => void;
+}
+
+export const USER_UNLINK_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+export interface UnlinkCooldownUiState {
+  hasUserUnbindHistory: boolean;
+  active: boolean;
+  expired: boolean;
+  lastUserUnboundAt: string | null;
+  nextUnbindAvailableAt: string | null;
+  remainingMs: number;
+  remainingSeconds: number;
+  formattedCountdown: string;
+  statusText: string | null;
+}
+
+export function formatCooldownDurationHhMmSs(totalSeconds: number): string {
+  if (!Number.isFinite(totalSeconds)) return '00:00:00';
+  const clamped = Math.min(24 * 60 * 60, Math.max(0, Math.floor(totalSeconds)));
+  const hours = Math.floor(clamped / 3600);
+  const minutes = Math.floor((clamped % 3600) / 60);
+  const seconds = clamped % 60;
+  return [hours, minutes, seconds].map((unit) => String(unit).padStart(2, '0')).join(':');
+}
+
+export function computeUnlinkCooldownUiState(
+  lastUserUnboundAt: string | null | undefined,
+  nowMs: number = Date.now()
+): UnlinkCooldownUiState {
+  if (!lastUserUnboundAt || typeof lastUserUnboundAt !== 'string') {
+    return {
+      hasUserUnbindHistory: false,
+      active: false,
+      expired: false,
+      lastUserUnboundAt: null,
+      nextUnbindAvailableAt: null,
+      remainingMs: 0,
+      remainingSeconds: 0,
+      formattedCountdown: '00:00:00',
+      statusText: null,
+    };
+  }
+
+  const unboundAtMs = Date.parse(lastUserUnboundAt);
+  if (!Number.isFinite(unboundAtMs)) {
+    return {
+      hasUserUnbindHistory: false,
+      active: false,
+      expired: false,
+      lastUserUnboundAt: null,
+      nextUnbindAvailableAt: null,
+      remainingMs: 0,
+      remainingSeconds: 0,
+      formattedCountdown: '00:00:00',
+      statusText: null,
+    };
+  }
+
+  const expiresAtMs = unboundAtMs + USER_UNLINK_COOLDOWN_MS;
+  const nextUnbindAvailableAt = new Date(expiresAtMs).toISOString();
+  const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const rawRemainingMs = expiresAtMs - safeNowMs;
+
+  if (rawRemainingMs <= 0) {
+    return {
+      hasUserUnbindHistory: true,
+      active: false,
+      expired: true,
+      lastUserUnboundAt,
+      nextUnbindAvailableAt,
+      remainingMs: 0,
+      remainingSeconds: 0,
+      formattedCountdown: '00:00:00',
+      statusText: 'Device unlink available again',
+    };
+  }
+
+  const remainingMs = Math.min(USER_UNLINK_COOLDOWN_MS, Math.max(0, rawRemainingMs));
+  const remainingSeconds = Math.min(
+    24 * 60 * 60 - 1,
+    Math.max(1, Math.floor(remainingMs / 1000))
+  );
+  const formattedCountdown = formatCooldownDurationHhMmSs(remainingSeconds);
+
+  return {
+    hasUserUnbindHistory: true,
+    active: true,
+    expired: false,
+    lastUserUnboundAt,
+    nextUnbindAvailableAt,
+    remainingMs,
+    remainingSeconds,
+    formattedCountdown,
+    statusText: `Next device unlink available in: ${formattedCountdown}`,
+  };
 }
 
 function formatDateDisplay(iso: string | null | undefined): string | null {
@@ -67,6 +164,13 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
   const [revealingKey, setRevealingKey] = useState(false);
   const [revealError, setRevealError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
+
+  const [showUnlinkModal, setShowUnlinkModal] = useState(false);
+  const [unlinkingDevice, setUnlinkingDevice] = useState(false);
+  const [unlinkError, setUnlinkError] = useState<string | null>(null);
+  const [unlinkSuccessMessage, setUnlinkSuccessMessage] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const unlinkInFlightRef = useRef(false);
 
   const shouldReduceMotion = useReducedMotion();
 
@@ -109,6 +213,7 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
         setDashboardUser(data.user);
         onUserUpdated(data.user);
         setLicenseSummary(data.licenseSummary);
+        setNowMs(Date.now());
         setRevealedKey(null);
         setRevealError(null);
       } catch {
@@ -124,6 +229,35 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
   useEffect(() => {
     fetchDashboard(false);
   }, [fetchDashboard]);
+
+  const authoritativeLastUserUnboundAt = licenseSummary?.license?.lastUserUnboundAt ?? null;
+
+  useEffect(() => {
+    if (!authoritativeLastUserUnboundAt) return;
+    const unboundAtMs = Date.parse(authoritativeLastUserUnboundAt);
+    if (!Number.isFinite(unboundAtMs)) return;
+
+    const expiresAtMs = unboundAtMs + USER_UNLINK_COOLDOWN_MS;
+    setNowMs(Date.now());
+
+    if (Date.now() >= expiresAtMs) {
+      return;
+    }
+
+    const timerId = window.setInterval(() => {
+      const currentNow = Date.now();
+      setNowMs(currentNow);
+      if (currentNow >= expiresAtMs) {
+        window.clearInterval(timerId);
+      }
+    }, 1000);
+
+    return () => {
+      window.clearInterval(timerId);
+    };
+  }, [authoritativeLastUserUnboundAt]);
+
+  const cooldownUiState = computeUnlinkCooldownUiState(authoritativeLastUserUnboundAt, nowMs);
 
   const handleToggleRevealKey = async () => {
     const license = licenseSummary?.license;
@@ -192,6 +326,83 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
       await onSignOut();
     } finally {
       setSigningOut(false);
+    }
+  };
+
+  const canShowUnlinkDeviceAction = Boolean(
+    licenseSummary?.license &&
+      licenseSummary.license.licenseType === 'Lifetime' &&
+      licenseSummary.license.status === 'active' &&
+      licenseSummary.license.linkedDevice &&
+      licenseSummary.license.linkedDevice.deviceModel
+  );
+
+  const canUnlinkDeviceNow = canShowUnlinkDeviceAction && !cooldownUiState.active;
+
+  const handleOpenUnlinkModal = () => {
+    if (!canUnlinkDeviceNow || unlinkingDevice || unlinkInFlightRef.current) return;
+    setUnlinkError(null);
+    setUnlinkSuccessMessage(null);
+    setShowUnlinkModal(true);
+  };
+
+  const handleCloseUnlinkModal = () => {
+    if (unlinkingDevice || unlinkInFlightRef.current) return;
+    setShowUnlinkModal(false);
+    setUnlinkError(null);
+  };
+
+  const handleConfirmUnlinkDevice = async () => {
+    if (!canUnlinkDeviceNow || unlinkingDevice || unlinkInFlightRef.current) return;
+    unlinkInFlightRef.current = true;
+    setUnlinkingDevice(true);
+    setUnlinkError(null);
+    setUnlinkSuccessMessage(null);
+
+    try {
+      const res = await fetch('/api/account/license/unbind', {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({}),
+      });
+
+      if (res.status === 401) {
+        setShowUnlinkModal(false);
+        onSessionExpired();
+        return;
+      }
+
+      const data = (await res.json().catch(() => ({}))) as {
+        success?: boolean;
+        message?: string;
+        licenseSummary?: UserLicenseSummary;
+        error?: string;
+      };
+
+      if (!res.ok || !data.success || !data.licenseSummary) {
+        setUnlinkError(
+          data.error || 'Unable to unlink your Android device right now. Please try again.'
+        );
+        return;
+      }
+
+      setLicenseSummary(data.licenseSummary);
+      setNowMs(Date.now());
+      setShowUnlinkModal(false);
+      setUnlinkSuccessMessage(
+        data.message ||
+          'Your Android device has been unlinked. Your Lifetime license entitlement remains intact and is ready to activate on a replacement Android device.'
+      );
+    } catch {
+      setUnlinkError('Network error while unlinking your Android device. Please try again.');
+    } finally {
+      unlinkInFlightRef.current = false;
+      setUnlinkingDevice(false);
     }
   };
 
@@ -532,12 +743,72 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                         </div>
                       </div>
 
+                      {unlinkSuccessMessage && (
+                        <div
+                          role="status"
+                          data-testid="unlink-device-success-banner"
+                          className="rounded-xl bg-emerald-50/95 border border-emerald-200 p-3 flex items-start gap-2.5 text-xs text-emerald-800"
+                        >
+                          <CheckCircle2
+                            className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5"
+                            aria-hidden="true"
+                          />
+                          <p className="leading-relaxed">{unlinkSuccessMessage}</p>
+                        </div>
+                      )}
+
+                      {licenseSummary.license.status !== 'revoked' && cooldownUiState.active && (
+                        <div
+                          role="status"
+                          aria-live="polite"
+                          data-testid="unlink-cooldown-countdown"
+                          className="rounded-xl bg-amber-50/95 border border-amber-200 p-3 flex items-start gap-2.5 text-xs text-amber-900"
+                        >
+                          <Clock
+                            className="w-4 h-4 text-amber-600 shrink-0 mt-0.5"
+                            aria-hidden="true"
+                          />
+                          <div className="space-y-0.5">
+                            <p
+                              data-testid="unlink-cooldown-timer-text"
+                              className="font-semibold text-amber-950"
+                            >
+                              Next device unlink available in:{' '}
+                              <span className="font-mono font-bold tracking-wider">
+                                {cooldownUiState.formattedCountdown}
+                              </span>
+                            </p>
+                            <p className="text-amber-800/90 leading-relaxed">
+                              24-hour self-unlink cooldown is active. You can still activate this
+                              Lifetime license key on your replacement Android phone at any time.
+                            </p>
+                          </div>
+                        </div>
+                      )}
+
+                      {licenseSummary.license.status !== 'revoked' && cooldownUiState.expired && (
+                        <div
+                          role="status"
+                          data-testid="unlink-cooldown-expired"
+                          className="rounded-xl bg-emerald-50/90 border border-emerald-200/90 p-3 flex items-center gap-2.5 text-xs text-emerald-900"
+                        >
+                          <CheckCircle2
+                            className="w-4 h-4 text-emerald-600 shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span className="font-semibold">Device unlink available again</span>
+                        </div>
+                      )}
+
                       {licenseSummary.license.linkedDevice ? (
                         <div className="space-y-3">
                           <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs sm:text-sm">
                             <div className="p-3 rounded-xl bg-white/80 border border-pink-100">
                               <dt className="text-xs text-zinc-500">Bound Android Device</dt>
-                              <dd className="mt-0.5 font-semibold text-zinc-900">
+                              <dd
+                                data-testid="bound-android-device-model"
+                                className="mt-0.5 font-semibold text-zinc-900"
+                              >
                                 {licenseSummary.license.linkedDevice.deviceModel}
                               </dd>
                             </div>
@@ -570,6 +841,28 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                               </div>
                             )}
                           </dl>
+
+                          {canShowUnlinkDeviceAction && (
+                            <div className="pt-2 border-t border-pink-100/80 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                              <p className="text-xs text-zinc-600 leading-relaxed">
+                                Moving to a replacement phone? Unlink{' '}
+                                <strong className="font-semibold text-zinc-900">
+                                  {licenseSummary.license.linkedDevice.deviceModel}
+                                </strong>{' '}
+                                to activate this Lifetime key on another Android device.
+                              </p>
+                              <button
+                                type="button"
+                                data-testid="unlink-device-button"
+                                onClick={handleOpenUnlinkModal}
+                                disabled={unlinkingDevice || cooldownUiState.active}
+                                className="inline-flex items-center justify-center gap-2 px-3.5 py-2 min-h-[38px] rounded-xl text-xs font-semibold text-rose-700 bg-white hover:bg-rose-50 border border-rose-200/90 transition-colors cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+                              >
+                                <Unlink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                <span>Unlink This Device</span>
+                              </button>
+                            </div>
+                          )}
                         </div>
                       ) : (
                         <p className="text-xs sm:text-sm text-zinc-600 leading-relaxed">
@@ -619,6 +912,137 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
           </div>
         </motion.div>
       </main>
+
+      {/* Confirmation Popup: Unlink Android Device? */}
+      {showUnlinkModal && canUnlinkDeviceNow && licenseSummary?.license?.linkedDevice && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="unlink-android-device-modal-title"
+          data-testid="unlink-device-confirm-backdrop"
+          onClick={handleCloseUnlinkModal}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/60 backdrop-blur-xs"
+        >
+          <div
+            data-testid="unlink-device-confirm-modal"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-3xl bg-white border border-pink-200/90 p-5 sm:p-6 shadow-2xl space-y-4 text-zinc-900"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-rose-50 border border-rose-200 flex items-center justify-center text-rose-600 shrink-0">
+                  <Unlink className="w-5 h-5" aria-hidden="true" />
+                </div>
+                <div>
+                  <h3
+                    id="unlink-android-device-modal-title"
+                    className="text-base sm:text-lg font-bold text-zinc-900"
+                  >
+                    Unlink Android Device?
+                  </h3>
+                  <p className="text-xs text-zinc-500">
+                    Bound Device:{' '}
+                    <strong
+                      data-testid="unlink-modal-device-model"
+                      className="font-semibold text-zinc-800"
+                    >
+                      {licenseSummary.license.linkedDevice.deviceModel}
+                    </strong>
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                data-testid="close-unlink-device-modal-button"
+                onClick={handleCloseUnlinkModal}
+                disabled={unlinkingDevice}
+                aria-label="Close confirmation dialog"
+                className="p-1.5 rounded-xl text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-pink-50/60 border border-pink-100 text-xs text-zinc-700 space-y-2 leading-relaxed">
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-pink-100">
+                <span className="text-zinc-500">Currently Bound Model</span>
+                <strong className="font-semibold text-zinc-900">
+                  {licenseSummary.license.linkedDevice.deviceModel}
+                </strong>
+              </div>
+              <ul className="list-disc pl-4 space-y-1 text-zinc-700">
+                <li>This will release the currently bound Android device.</li>
+                <li>The Lifetime license entitlement will remain intact.</li>
+                <li>The same license key can be activated on a replacement Android device.</li>
+                <li>The previous device will no longer be authorized.</li>
+              </ul>
+            </div>
+
+            <div
+              data-testid="unlink-cooldown-warning-section"
+              className="p-3.5 rounded-2xl bg-amber-50/90 border border-amber-200/90 text-xs text-amber-950 space-y-1.5 leading-relaxed"
+            >
+              <div className="flex items-center gap-2 font-bold text-amber-900">
+                <Clock className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
+                <span>24-Hour Unlink Cooldown Policy</span>
+              </div>
+              <ul className="list-disc pl-4 space-y-1 text-amber-900/90">
+                <li>
+                  After unlinking this device, you can activate the same Lifetime license key on a
+                  replacement Android phone.
+                </li>
+                <li>
+                  After every successful user-initiated unlink, you must wait{' '}
+                  <strong>24 hours</strong> before the next device unlink.
+                </li>
+                <li>
+                  The 24-hour cooldown starts immediately from the exact moment the unlink is
+                  successfully completed.
+                </li>
+                <li>You cannot unlink a device again while the 24-hour cooldown is active.</li>
+              </ul>
+            </div>
+
+            {unlinkError && (
+              <div
+                role="alert"
+                data-testid="unlink-device-error-alert"
+                className="p-3 rounded-xl bg-rose-50 border border-rose-200 flex items-start gap-2 text-xs text-rose-700"
+              >
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{unlinkError}</span>
+              </div>
+            )}
+
+            <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                data-testid="cancel-unlink-device-button"
+                onClick={handleCloseUnlinkModal}
+                disabled={unlinkingDevice}
+                className="px-4 py-2.5 min-h-[40px] rounded-xl text-xs font-semibold text-zinc-700 bg-zinc-100 hover:bg-zinc-200/80 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-unlink-device-button"
+                onClick={handleConfirmUnlinkDevice}
+                disabled={unlinkingDevice}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[40px] rounded-xl text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 transition-colors cursor-pointer disabled:opacity-60"
+              >
+                {unlinkingDevice ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+                ) : (
+                  <Unlink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>{unlinkingDevice ? 'Unlinking...' : 'Confirm Unlink'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

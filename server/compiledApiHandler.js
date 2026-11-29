@@ -3069,6 +3069,57 @@ async function revealLicenseKeyByAdmin(licenseId, admin) {
     throw err;
   }
 }
+function buildUnboundLicenseMutation(params) {
+  const {
+    current,
+    nowIso,
+    initiatedBy,
+    actorLabel,
+    auditAction,
+    buildAuditDetails,
+    userSubToPersist
+  } = params;
+  const prevDevice = current.linkedDevice;
+  const capturedDeviceId = prevDevice.deviceId;
+  const capturedFcmToken = current.deviceFcmToken || null;
+  const capturedBindingVersion = current.bindingVersion >= 1 ? current.bindingVersion : 1;
+  const eventId = `evt_${crypto5.randomUUID()}`;
+  const prevDeviceLabel = `${prevDevice.deviceModel} (${prevDevice.deviceId})`;
+  const nextBindingVersion = capturedBindingVersion + 1;
+  const nextUnbindCount = (current.unbindCount || 0) + 1;
+  const auditEntry = {
+    id: `aud_${Date.now()}_${crypto5.randomBytes(3).toString("hex")}`,
+    action: auditAction,
+    timestamp: nowIso,
+    actor: actorLabel,
+    details: buildAuditDetails({ prevDeviceLabel, nextBindingVersion })
+  };
+  const updated = sanitizeRecordForStorage({
+    ...current,
+    ...userSubToPersist !== void 0 ? { userSub: userSubToPersist } : {},
+    licenseType: "Lifetime",
+    status: "unactivated",
+    activatedAt: current.activatedAt,
+    linkedDevice: null,
+    bindingVersion: nextBindingVersion,
+    lastUnboundAt: nowIso,
+    ...initiatedBy === "user" ? { lastUserUnboundAt: nowIso } : {},
+    unbindCount: nextUnbindCount,
+    lastUnboundDeviceId: prevDevice.deviceId,
+    deviceFcmToken: null,
+    deviceFcmTokenUpdatedAt: null,
+    updatedAt: nowIso,
+    auditLog: [...current.auditLog || [], auditEntry]
+  });
+  return {
+    updated,
+    prevDeviceModel: prevDevice.deviceModel,
+    capturedDeviceId,
+    capturedFcmToken,
+    capturedBindingVersion,
+    eventId
+  };
+}
 async function rebindLicenseDeviceByAdmin(licenseId, input, admin) {
   if (!admin || admin.role !== "admin") {
     return { success: false, status: 401, code: "UNAUTHORIZED", error: "Unauthorized administrator session." };
@@ -3100,44 +3151,24 @@ async function rebindLicenseDeviceByAdmin(licenseId, input, admin) {
         if (current.status !== "active" || !current.linkedDevice || !current.linkedDevice.deviceId) {
           return { type: "not_bound" };
         }
-        const prevDevice = current.linkedDevice;
-        const capturedDeviceId = prevDevice.deviceId;
-        const capturedFcmToken = current.deviceFcmToken || null;
-        const capturedBindingVersion = current.bindingVersion >= 1 ? current.bindingVersion : 1;
-        const eventId = `evt_${crypto5.randomUUID()}`;
-        const prevDeviceLabel = `${prevDevice.deviceModel} (${prevDevice.deviceId})`;
         const nowIso = (/* @__PURE__ */ new Date()).toISOString();
         const actorLabel = `${admin.name} <${admin.email}>`;
-        const nextBindingVersion = capturedBindingVersion + 1;
-        const nextUnbindCount = (current.unbindCount || 0) + 1;
-        const auditEntry = {
-          id: `aud_${Date.now()}_${crypto5.randomBytes(3).toString("hex")}`,
-          action: "device_rebound",
-          timestamp: nowIso,
-          actor: actorLabel,
-          details: `Device unbound/rebound by ${admin.name} (binding v${nextBindingVersion}). Released from ${prevDeviceLabel}. Reason: ${reason}`
-        };
-        const updated = sanitizeRecordForStorage({
-          ...current,
-          status: "unactivated",
-          linkedDevice: null,
-          bindingVersion: nextBindingVersion,
-          lastUnboundAt: nowIso,
-          unbindCount: nextUnbindCount,
-          lastUnboundDeviceId: prevDevice.deviceId,
-          deviceFcmToken: null,
-          deviceFcmTokenUpdatedAt: null,
-          updatedAt: nowIso,
-          auditLog: [...current.auditLog || [], auditEntry]
+        const mutation = buildUnboundLicenseMutation({
+          current,
+          nowIso,
+          initiatedBy: "admin",
+          actorLabel,
+          auditAction: "device_rebound",
+          buildAuditDetails: ({ prevDeviceLabel, nextBindingVersion }) => `Device unbound/rebound by ${admin.name} (binding v${nextBindingVersion}). Released from ${prevDeviceLabel}. Reason: ${reason}`
         });
-        tx.set("licenses", current.id, updated);
+        tx.set("licenses", current.id, mutation.updated);
         return {
           type: "success",
-          record: updated,
-          capturedDeviceId,
-          capturedFcmToken,
-          capturedBindingVersion,
-          eventId
+          record: mutation.updated,
+          capturedDeviceId: mutation.capturedDeviceId,
+          capturedFcmToken: mutation.capturedFcmToken,
+          capturedBindingVersion: mutation.capturedBindingVersion,
+          eventId: mutation.eventId
         };
       });
       if (txResult.type === "not_found") {
@@ -3915,12 +3946,19 @@ async function verifyLicenseForAndroid(payload) {
   }
 }
 function isLicenseOwnedByAuthenticatedUser(record, user) {
-  if (record.userSub && user.googleSub && record.userSub === user.googleSub) {
-    return "user_sub";
-  }
   const normalizedUserEmail = (user.email || "").trim().toLowerCase();
   const normalizedLicenseEmail = (record.customerEmail || "").trim().toLowerCase();
-  if (user.emailVerified && normalizedUserEmail && normalizedLicenseEmail && normalizedLicenseEmail === normalizedUserEmail) {
+  const hasVerifiedEmailMatch = Boolean(user.emailVerified) && Boolean(normalizedUserEmail) && Boolean(normalizedLicenseEmail) && normalizedLicenseEmail === normalizedUserEmail;
+  if (record.userSub && user.googleSub) {
+    if (record.userSub !== user.googleSub) {
+      return null;
+    }
+    if (normalizedLicenseEmail && (!user.emailVerified || normalizedLicenseEmail !== normalizedUserEmail)) {
+      return null;
+    }
+    return "user_sub";
+  }
+  if (hasVerifiedEmailMatch) {
     return "verified_email";
   }
   return null;
@@ -3939,7 +3977,7 @@ function selectPrimaryUserLicense(matches) {
   });
   return sorted[0];
 }
-async function getUserOwnedLicenseSummary(user) {
+async function findUserOwnedLicenses(user) {
   assertStorageAvailable();
   const normalizedEmail = (user.email || "").trim().toLowerCase();
   const matchedMap = /* @__PURE__ */ new Map();
@@ -3957,7 +3995,10 @@ async function getUserOwnedLicenseSummary(user) {
         for (const docSnap of subDocs) {
           if (docSnap.data && docSnap.data.id && docSnap.data.keyHash) {
             const normalized = normalizeRecordOnRead(docSnap.data);
-            matchedMap.set(normalized.id, { record: normalized, matchMethod: "user_sub" });
+            const matchMethod = isLicenseOwnedByAuthenticatedUser(normalized, user);
+            if (matchMethod) {
+              matchedMap.set(normalized.id, { record: normalized, matchMethod });
+            }
           }
         }
       }
@@ -3971,10 +4012,11 @@ async function getUserOwnedLicenseSummary(user) {
         for (const docSnap of emailDocs) {
           if (docSnap.data && docSnap.data.id && docSnap.data.keyHash) {
             const normalized = normalizeRecordOnRead(docSnap.data);
-            if (!matchedMap.has(normalized.id)) {
+            const matchMethod = isLicenseOwnedByAuthenticatedUser(normalized, user);
+            if (matchMethod && !matchedMap.has(normalized.id)) {
               matchedMap.set(normalized.id, {
                 record: normalized,
-                matchMethod: "verified_email"
+                matchMethod
               });
             }
           }
@@ -3990,7 +4032,10 @@ async function getUserOwnedLicenseSummary(user) {
       err
     );
   }
-  const allMatches = Array.from(matchedMap.values());
+  return Array.from(matchedMap.values());
+}
+async function getUserOwnedLicenseSummary(user) {
+  const allMatches = await findUserOwnedLicenses(user);
   const primary = selectPrimaryUserLicense(allMatches);
   if (!primary) {
     return {
@@ -4025,7 +4070,9 @@ async function getUserOwnedLicenseSummary(user) {
       lastSeenAt: rec.lastSeenAt,
       revokedAt: rec.revokedAt,
       canRevealKey: Boolean(rec.encryptedKey && encryptionConfigured && rec.status !== "revoked"),
-      canUnbindDevice: false,
+      canUnbindDevice: Boolean(
+        rec.licenseType === "Lifetime" && rec.status === "active" && rec.linkedDevice && rec.linkedDevice.deviceId && !cooldown.active
+      ),
       lastUnboundAt: rec.lastUnboundAt ?? null,
       nextUnbindAvailableAt: cooldown.active ? cooldown.nextUnbindAvailableAt : null,
       matchMethod: primary.matchMethod,
@@ -4123,6 +4170,183 @@ async function revealLicenseKeyForUser(licenseId, user) {
     }
     throw err;
   }
+}
+async function unbindLicenseDeviceForUser(licenseId, user) {
+  const normalizedUserEmail = (user?.email || "").trim().toLowerCase();
+  if (!user || !user.emailVerified || !normalizedUserEmail) {
+    return {
+      success: false,
+      status: 403,
+      code: "UNAUTHORIZED",
+      error: "You are not authorized to unbind this license."
+    };
+  }
+  let requestedCleanId = null;
+  if (licenseId !== void 0 && licenseId !== null) {
+    const cleanId = sanitizeText(licenseId, 100);
+    if (!cleanId) {
+      return {
+        success: false,
+        status: 400,
+        error: "License ID is required."
+      };
+    }
+    requestedCleanId = cleanId;
+  }
+  return withLicenseLock(async () => {
+    try {
+      assertStorageAvailable();
+      const ownedMatches = await findUserOwnedLicenses(user);
+      let targetLicenseId;
+      if (requestedCleanId !== null) {
+        const ownedTarget = ownedMatches.find((m) => m.record.id === requestedCleanId);
+        if (!ownedTarget) {
+          return {
+            success: false,
+            status: 403,
+            code: "UNAUTHORIZED",
+            error: "You are not authorized to unbind this license."
+          };
+        }
+        targetLicenseId = ownedTarget.record.id;
+      } else {
+        const primary = selectPrimaryUserLicense(ownedMatches);
+        if (!primary) {
+          return {
+            success: false,
+            status: 403,
+            code: "UNAUTHORIZED",
+            error: "You are not authorized to unbind this license."
+          };
+        }
+        targetLicenseId = primary.record.id;
+      }
+      const txResult = await serverRunTransaction(async (tx) => {
+        const snap = await tx.get("licenses", targetLicenseId);
+        if (!snap.exists || !snap.data) {
+          return { type: "not_found" };
+        }
+        const current = normalizeRecordOnRead(snap.data);
+        const ownership = isLicenseOwnedByAuthenticatedUser(current, user);
+        if (!ownership) {
+          return { type: "unauthorized" };
+        }
+        if (current.status === "revoked") {
+          return { type: "revoked" };
+        }
+        if (current.status !== "active" || !current.linkedDevice || !current.linkedDevice.deviceId) {
+          return { type: "not_bound" };
+        }
+        const nowMs = Date.now();
+        const cooldown = getUserUnbindCooldownStatus(current, nowMs);
+        if (cooldown.active) {
+          return {
+            type: "cooldown",
+            nextUnbindAvailableAt: cooldown.nextUnbindAvailableAt
+          };
+        }
+        const nowIso = new Date(nowMs).toISOString();
+        const mutation = buildUnboundLicenseMutation({
+          current,
+          nowIso,
+          initiatedBy: "user",
+          actorLabel: `Account Owner <${user.email}>`,
+          auditAction: "device_unbound",
+          userSubToPersist: current.userSub || user.googleSub,
+          buildAuditDetails: ({ prevDeviceLabel, nextBindingVersion }) => `Device unbound by license owner (${user.email}, match: ${ownership}, binding v${nextBindingVersion}). Released from ${prevDeviceLabel}.`
+        });
+        tx.set("licenses", current.id, mutation.updated);
+        return {
+          type: "success",
+          record: mutation.updated,
+          prevDeviceModel: mutation.prevDeviceModel,
+          capturedDeviceId: mutation.capturedDeviceId,
+          capturedFcmToken: mutation.capturedFcmToken,
+          capturedBindingVersion: mutation.capturedBindingVersion,
+          eventId: mutation.eventId
+        };
+      });
+      if (txResult.type === "not_found") {
+        return {
+          success: false,
+          status: 404,
+          code: "LICENSE_NOT_FOUND",
+          error: "License record not found."
+        };
+      }
+      if (txResult.type === "unauthorized") {
+        return {
+          success: false,
+          status: 403,
+          code: "UNAUTHORIZED",
+          error: "You are not authorized to unbind this license."
+        };
+      }
+      if (txResult.type === "revoked") {
+        return {
+          success: false,
+          status: 403,
+          code: "LICENSE_REVOKED",
+          error: "Revoked licenses cannot be unbound."
+        };
+      }
+      if (txResult.type === "not_bound") {
+        return {
+          success: false,
+          status: 400,
+          code: "LICENSE_NOT_BOUND",
+          error: "This license is not currently bound to an active device."
+        };
+      }
+      if (txResult.type === "cooldown") {
+        return {
+          success: false,
+          status: 429,
+          code: "UNBIND_COOLDOWN_ACTIVE",
+          nextUnbindAvailableAt: txResult.nextUnbindAvailableAt,
+          error: txResult.nextUnbindAvailableAt ? `You can unbind this license once every 24 hours. Next unbind available after ${txResult.nextUnbindAvailableAt}.` : "You can unbind this license once every 24 hours. Please try again later."
+        };
+      }
+      const saved = txResult.record;
+      invalidateLicenseCaches(saved.id, saved.keyHash);
+      let fcmNotification;
+      try {
+        fcmNotification = await sendLicenseDeviceFcmNotification({
+          fcmToken: txResult.capturedFcmToken,
+          deviceId: txResult.capturedDeviceId,
+          eventId: txResult.eventId,
+          eventType: "license_unbound",
+          licenseId: saved.id,
+          maskedKey: saved.maskedKey,
+          bindingVersion: txResult.capturedBindingVersion,
+          initiatedBy: "user",
+          timestamp: saved.lastUnboundAt || saved.updatedAt
+        });
+      } catch {
+      }
+      const licenseSummary = await getUserOwnedLicenseSummary(user);
+      return {
+        success: true,
+        status: 200,
+        message: `Device "${txResult.prevDeviceModel}" has been unbound. Your license remains linked to your Google account and is ready to activate on a new Android phone.`,
+        licenseSummary,
+        fcmNotification
+      };
+    } catch (err) {
+      if (err instanceof LicenseStorageError) {
+        return {
+          success: false,
+          status: 503,
+          code: "STORAGE_UNAVAILABLE",
+          error: err.message
+        };
+      }
+      throw new LicenseStorageError(
+        "Persistent license storage (Cloud Firestore) failed while unbinding license device.",
+        err
+      );
+    }
+  });
 }
 async function logoutLicenseForUser(licenseId, user) {
   const cleanId = sanitizeText(licenseId, 100);
@@ -5811,12 +6035,49 @@ async function handleApiRequest(req, res, explicitRoute) {
           sendError(res, 401, "Authentication required.", "UNAUTHENTICATED");
           return true;
         }
-        sendError(
-          res,
-          403,
-          "User-initiated device unbinding is permanently disabled. Use Logout License to sign out of your website session without unbinding your Android device.",
-          "USER_UNBIND_DISABLED"
-        );
+        let body = {};
+        try {
+          body = await parseJsonBody(req);
+        } catch (err) {
+          sendError(res, 400, err instanceof Error ? err.message : "Invalid JSON body.");
+          return true;
+        }
+        if (body && (body.deviceId !== void 0 || body.deviceInfo !== void 0 || body.linkedDevice !== void 0 || body.deviceModel !== void 0)) {
+          sendError(
+            res,
+            400,
+            "Client-supplied device identifiers are not accepted. The bound device identity is derived strictly from the trusted server license record.",
+            "INVALID_REQUEST"
+          );
+          return true;
+        }
+        let requestedLicenseId;
+        if (body && body.licenseId !== void 0 && body.licenseId !== null) {
+          if (typeof body.licenseId !== "string" || !body.licenseId.trim()) {
+            sendError(res, 400, "Invalid licenseId.", "INVALID_REQUEST");
+            return true;
+          }
+          requestedLicenseId = body.licenseId.trim();
+        }
+        const unbindResult = await unbindLicenseDeviceForUser(requestedLicenseId, {
+          googleSub: authResult.user.googleSub,
+          email: authResult.user.email,
+          emailVerified: authResult.user.emailVerified
+        });
+        if (!unbindResult.success) {
+          sendJson(res, unbindResult.status, {
+            success: false,
+            error: unbindResult.error || "Unable to unlink Android device.",
+            code: unbindResult.code,
+            ...unbindResult.nextUnbindAvailableAt ? { nextUnbindAvailableAt: unbindResult.nextUnbindAvailableAt } : {}
+          });
+          return true;
+        }
+        sendJson(res, 200, {
+          success: true,
+          message: unbindResult.message,
+          licenseSummary: unbindResult.licenseSummary
+        });
         return true;
       }
       if (pathname === "/api/account/license/logout") {

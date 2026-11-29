@@ -1097,6 +1097,89 @@ export interface AdminRebindLicenseInput {
  * - Never revokes or deletes the license; preserves ownership, key, and append-only audit history.
  * - Records `lastUnboundDeviceId` so the previously bound phone cannot silently reclaim the license.
  */
+interface BuildUnboundLicenseMutationParams {
+  current: LicenseRecord;
+  nowIso: string;
+  initiatedBy: 'admin' | 'user';
+  actorLabel: string;
+  auditAction: 'device_rebound' | 'device_unbound';
+  buildAuditDetails: (params: {
+    prevDeviceLabel: string;
+    nextBindingVersion: number;
+  }) => string;
+  userSubToPersist?: string | null;
+}
+
+/**
+ * Shared atomic transaction mutation builder for unlinking an active bound Android device
+ * from a Lifetime license (used by both Admin Unbind/Rebind and Owner Self-Service Unlink).
+ * - Derives the bound device identity strictly from the trusted Firestore record (`current.linkedDevice`).
+ * - Clears `linkedDevice` and transitions `status` to `'unactivated'`.
+ * - Preserves `licenseType: 'Lifetime'`, `keyHash`, `encryptedKey`, `maskedKey`, and original `activatedAt`.
+ * - Increments `bindingVersion` and `unbindCount`, records `lastUnboundDeviceId`, and appends to `auditLog`.
+ */
+function buildUnboundLicenseMutation(params: BuildUnboundLicenseMutationParams): {
+  updated: LicenseRecord;
+  prevDeviceModel: string;
+  capturedDeviceId: string;
+  capturedFcmToken: string | null;
+  capturedBindingVersion: number;
+  eventId: string;
+} {
+  const {
+    current,
+    nowIso,
+    initiatedBy,
+    actorLabel,
+    auditAction,
+    buildAuditDetails,
+    userSubToPersist,
+  } = params;
+  const prevDevice = current.linkedDevice!;
+  const capturedDeviceId = prevDevice.deviceId;
+  const capturedFcmToken = current.deviceFcmToken || null;
+  const capturedBindingVersion = current.bindingVersion >= 1 ? current.bindingVersion : 1;
+  const eventId = `evt_${crypto.randomUUID()}`;
+  const prevDeviceLabel = `${prevDevice.deviceModel} (${prevDevice.deviceId})`;
+  const nextBindingVersion = capturedBindingVersion + 1;
+  const nextUnbindCount = (current.unbindCount || 0) + 1;
+
+  const auditEntry: LicenseAuditEntry = {
+    id: `aud_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    action: auditAction,
+    timestamp: nowIso,
+    actor: actorLabel,
+    details: buildAuditDetails({ prevDeviceLabel, nextBindingVersion }),
+  };
+
+  const updated: LicenseRecord = sanitizeRecordForStorage({
+    ...current,
+    ...(userSubToPersist !== undefined ? { userSub: userSubToPersist } : {}),
+    licenseType: 'Lifetime',
+    status: 'unactivated',
+    activatedAt: current.activatedAt,
+    linkedDevice: null,
+    bindingVersion: nextBindingVersion,
+    lastUnboundAt: nowIso,
+    ...(initiatedBy === 'user' ? { lastUserUnboundAt: nowIso } : {}),
+    unbindCount: nextUnbindCount,
+    lastUnboundDeviceId: prevDevice.deviceId,
+    deviceFcmToken: null,
+    deviceFcmTokenUpdatedAt: null,
+    updatedAt: nowIso,
+    auditLog: [...(current.auditLog || []), auditEntry],
+  });
+
+  return {
+    updated,
+    prevDeviceModel: prevDevice.deviceModel,
+    capturedDeviceId,
+    capturedFcmToken,
+    capturedBindingVersion,
+    eventId,
+  };
+}
+
 export async function rebindLicenseDeviceByAdmin(
   licenseId: string,
   input: AdminRebindLicenseInput,
@@ -1142,47 +1225,26 @@ export async function rebindLicenseDeviceByAdmin(
           return { type: 'not_bound' as const };
         }
 
-        const prevDevice = current.linkedDevice;
-        const capturedDeviceId = prevDevice.deviceId;
-        const capturedFcmToken = current.deviceFcmToken || null;
-        const capturedBindingVersion = current.bindingVersion >= 1 ? current.bindingVersion : 1;
-        const eventId = `evt_${crypto.randomUUID()}`;
-        const prevDeviceLabel = `${prevDevice.deviceModel} (${prevDevice.deviceId})`;
         const nowIso = new Date().toISOString();
         const actorLabel = `${admin.name} <${admin.email}>`;
-        const nextBindingVersion = capturedBindingVersion + 1;
-        const nextUnbindCount = (current.unbindCount || 0) + 1;
-
-        const auditEntry: LicenseAuditEntry = {
-          id: `aud_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
-          action: 'device_rebound',
-          timestamp: nowIso,
-          actor: actorLabel,
-          details: `Device unbound/rebound by ${admin.name} (binding v${nextBindingVersion}). Released from ${prevDeviceLabel}. Reason: ${reason}`,
-        };
-
-        const updated: LicenseRecord = sanitizeRecordForStorage({
-          ...current,
-          status: 'unactivated',
-          linkedDevice: null,
-          bindingVersion: nextBindingVersion,
-          lastUnboundAt: nowIso,
-          unbindCount: nextUnbindCount,
-          lastUnboundDeviceId: prevDevice.deviceId,
-          deviceFcmToken: null,
-          deviceFcmTokenUpdatedAt: null,
-          updatedAt: nowIso,
-          auditLog: [...(current.auditLog || []), auditEntry],
+        const mutation = buildUnboundLicenseMutation({
+          current,
+          nowIso,
+          initiatedBy: 'admin',
+          actorLabel,
+          auditAction: 'device_rebound',
+          buildAuditDetails: ({ prevDeviceLabel, nextBindingVersion }) =>
+            `Device unbound/rebound by ${admin.name} (binding v${nextBindingVersion}). Released from ${prevDeviceLabel}. Reason: ${reason}`,
         });
 
-        tx.set('licenses', current.id, updated);
+        tx.set('licenses', current.id, mutation.updated);
         return {
           type: 'success' as const,
-          record: updated,
-          capturedDeviceId,
-          capturedFcmToken,
-          capturedBindingVersion,
-          eventId,
+          record: mutation.updated,
+          capturedDeviceId: mutation.capturedDeviceId,
+          capturedFcmToken: mutation.capturedFcmToken,
+          capturedBindingVersion: mutation.capturedBindingVersion,
+          eventId: mutation.eventId,
         };
       });
 
@@ -2215,6 +2277,7 @@ export interface UserAccountLicenseView {
   canRevealKey: boolean;
   canUnbindDevice: boolean;
   lastUnboundAt: string | null;
+  lastUserUnboundAt: string | null;
   nextUnbindAvailableAt: string | null;
   matchMethod: 'user_sub' | 'verified_email';
   linkedDevice: {
@@ -2237,17 +2300,25 @@ function isLicenseOwnedByAuthenticatedUser(
   record: LicenseRecord,
   user: { googleSub: string; email: string; emailVerified: boolean }
 ): 'user_sub' | 'verified_email' | null {
-  if (record.userSub && user.googleSub && record.userSub === user.googleSub) {
-    return 'user_sub';
-  }
   const normalizedUserEmail = (user.email || '').trim().toLowerCase();
   const normalizedLicenseEmail = (record.customerEmail || '').trim().toLowerCase();
-  if (
-    user.emailVerified &&
-    normalizedUserEmail &&
-    normalizedLicenseEmail &&
-    normalizedLicenseEmail === normalizedUserEmail
-  ) {
+  const hasVerifiedEmailMatch =
+    Boolean(user.emailVerified) &&
+    Boolean(normalizedUserEmail) &&
+    Boolean(normalizedLicenseEmail) &&
+    normalizedLicenseEmail === normalizedUserEmail;
+
+  if (record.userSub && user.googleSub) {
+    if (record.userSub !== user.googleSub) {
+      return null;
+    }
+    if (normalizedLicenseEmail && (!user.emailVerified || normalizedLicenseEmail !== normalizedUserEmail)) {
+      return null;
+    }
+    return 'user_sub';
+  }
+
+  if (hasVerifiedEmailMatch) {
     return 'verified_email';
   }
   return null;
@@ -2270,16 +2341,11 @@ function selectPrimaryUserLicense(
   return sorted[0];
 }
 
-/**
- * Authoritative server-side license lookup strictly scoped to the authenticated user.
- * Matches by immutable `userSub` first, then by verified Google email (`emailVerified === true`).
- * Never exposes another user's license, raw hashes, ciphertext, or admin audit internals.
- */
-export async function getUserOwnedLicenseSummary(user: {
+async function findUserOwnedLicenses(user: {
   googleSub: string;
   email: string;
   emailVerified: boolean;
-}): Promise<UserAccountLicenseSummary> {
+}): Promise<Array<{ record: LicenseRecord; matchMethod: 'user_sub' | 'verified_email' }>> {
   assertStorageAvailable();
 
   const normalizedEmail = (user.email || '').trim().toLowerCase();
@@ -2302,7 +2368,10 @@ export async function getUserOwnedLicenseSummary(user: {
         for (const docSnap of subDocs) {
           if (docSnap.data && docSnap.data.id && docSnap.data.keyHash) {
             const normalized = normalizeRecordOnRead(docSnap.data);
-            matchedMap.set(normalized.id, { record: normalized, matchMethod: 'user_sub' });
+            const matchMethod = isLicenseOwnedByAuthenticatedUser(normalized, user);
+            if (matchMethod) {
+              matchedMap.set(normalized.id, { record: normalized, matchMethod });
+            }
           }
         }
       }
@@ -2317,10 +2386,11 @@ export async function getUserOwnedLicenseSummary(user: {
         for (const docSnap of emailDocs) {
           if (docSnap.data && docSnap.data.id && docSnap.data.keyHash) {
             const normalized = normalizeRecordOnRead(docSnap.data);
-            if (!matchedMap.has(normalized.id)) {
+            const matchMethod = isLicenseOwnedByAuthenticatedUser(normalized, user);
+            if (matchMethod && !matchedMap.has(normalized.id)) {
               matchedMap.set(normalized.id, {
                 record: normalized,
-                matchMethod: 'verified_email',
+                matchMethod,
               });
             }
           }
@@ -2337,7 +2407,20 @@ export async function getUserOwnedLicenseSummary(user: {
     );
   }
 
-  const allMatches = Array.from(matchedMap.values());
+  return Array.from(matchedMap.values());
+}
+
+/**
+ * Authoritative server-side license lookup strictly scoped to the authenticated user.
+ * Matches by immutable `userSub` first, then by verified Google email (`emailVerified === true`).
+ * Never exposes another user's license, raw hashes, ciphertext, or admin audit internals.
+ */
+export async function getUserOwnedLicenseSummary(user: {
+  googleSub: string;
+  email: string;
+  emailVerified: boolean;
+}): Promise<UserAccountLicenseSummary> {
+  const allMatches = await findUserOwnedLicenses(user);
   const primary = selectPrimaryUserLicense(allMatches);
 
   if (!primary) {
@@ -2376,8 +2459,15 @@ export async function getUserOwnedLicenseSummary(user: {
       lastSeenAt: rec.lastSeenAt,
       revokedAt: rec.revokedAt,
       canRevealKey: Boolean(rec.encryptedKey && encryptionConfigured && rec.status !== 'revoked'),
-      canUnbindDevice: false,
+      canUnbindDevice: Boolean(
+        rec.licenseType === 'Lifetime' &&
+          rec.status === 'active' &&
+          rec.linkedDevice &&
+          rec.linkedDevice.deviceId &&
+          !cooldown.active
+      ),
       lastUnboundAt: rec.lastUnboundAt ?? null,
+      lastUserUnboundAt: rec.lastUserUnboundAt ?? null,
       nextUnbindAvailableAt: cooldown.active ? cooldown.nextUnbindAvailableAt : null,
       matchMethod: primary.matchMethod,
       linkedDevice: rec.linkedDevice
@@ -2510,33 +2600,77 @@ export interface UserUnbindDeviceResult {
 
 /**
  * Allows an authenticated license owner to unbind/release their currently bound Android phone.
- * - Executes inside an atomic Firestore transaction (`serverRunTransaction`).
- * - Verifies license ownership strictly server-side (`userSub` or verified Google email).
- * - Enforces a server-side 24-hour user cooldown per license.
- * - Preserves customer ownership, key, and append-only audit history; never revokes or deletes the license.
+ * - Executes inside an atomic Firestore transaction (`serverRunTransaction`) serialized by `withLicenseLock`.
+ * - Verifies license ownership strictly server-side using the authenticated user's verified email (`user.email`) and `userSub`.
+ * - Resolves the user's owned license directly from Firestore when `licenseId` is omitted, and rejects any arbitrary or non-owned `licenseId` with 403 UNAUTHORIZED.
+ * - Derives the currently bound device identity strictly from the trusted Firestore license record (`current.linkedDevice`).
+ * - Reuses `buildUnboundLicenseMutation` (shared with Admin Unbind/Rebind) so `linkedDevice` is cleared, `status` becomes `'unactivated'`,
+ *   `licenseType: 'Lifetime'`, `keyHash`, `encryptedKey`, and original `activatedAt` are preserved, `bindingVersion` and `unbindCount`
+ *   are incremented, `lastUnboundDeviceId` is recorded, and an immutable `device_unbound` entry is appended to `auditLog`.
+ * - Enforces a server-side 24-hour user cooldown per license after re-activation.
  * - Captures and clears any linked device FCM token inside the transaction, then sends a device-specific
  *   `license_unbound` FCM notification strictly AFTER commit (non-fatal if FCM fails).
- * - Records `lastUnboundDeviceId` so the unbound phone cannot silently reclaim the license.
  */
 export async function unbindLicenseDeviceForUser(
-  licenseId: string,
+  licenseId: string | null | undefined,
   user: { googleSub: string; email: string; emailVerified: boolean }
 ): Promise<UserUnbindDeviceResult> {
-  const cleanId = sanitizeText(licenseId, 100);
-  if (!cleanId) {
+  const normalizedUserEmail = (user?.email || '').trim().toLowerCase();
+  if (!user || !user.emailVerified || !normalizedUserEmail) {
     return {
       success: false,
-      status: 400,
-      error: 'License ID is required.',
+      status: 403,
+      code: 'UNAUTHORIZED',
+      error: 'You are not authorized to unbind this license.',
     };
+  }
+
+  let requestedCleanId: string | null = null;
+  if (licenseId !== undefined && licenseId !== null) {
+    const cleanId = sanitizeText(licenseId, 100);
+    if (!cleanId) {
+      return {
+        success: false,
+        status: 400,
+        error: 'License ID is required.',
+      };
+    }
+    requestedCleanId = cleanId;
   }
 
   return withLicenseLock(async () => {
     try {
       assertStorageAvailable();
 
+      const ownedMatches = await findUserOwnedLicenses(user);
+      let targetLicenseId: string;
+
+      if (requestedCleanId !== null) {
+        const ownedTarget = ownedMatches.find((m) => m.record.id === requestedCleanId);
+        if (!ownedTarget) {
+          return {
+            success: false,
+            status: 403,
+            code: 'UNAUTHORIZED',
+            error: 'You are not authorized to unbind this license.',
+          };
+        }
+        targetLicenseId = ownedTarget.record.id;
+      } else {
+        const primary = selectPrimaryUserLicense(ownedMatches);
+        if (!primary) {
+          return {
+            success: false,
+            status: 403,
+            code: 'UNAUTHORIZED',
+            error: 'You are not authorized to unbind this license.',
+          };
+        }
+        targetLicenseId = primary.record.id;
+      }
+
       const txResult = await serverRunTransaction(async (tx) => {
-        const snap = await tx.get('licenses', cleanId);
+        const snap = await tx.get('licenses', targetLicenseId);
         if (!snap.exists || !snap.data) {
           return { type: 'not_found' as const };
         }
@@ -2565,48 +2699,26 @@ export async function unbindLicenseDeviceForUser(
         }
 
         const nowIso = new Date(nowMs).toISOString();
-        const prevDevice = current.linkedDevice;
-        const capturedDeviceId = prevDevice.deviceId;
-        const capturedFcmToken = current.deviceFcmToken || null;
-        const capturedBindingVersion = current.bindingVersion >= 1 ? current.bindingVersion : 1;
-        const eventId = `evt_${crypto.randomUUID()}`;
-        const prevDeviceLabel = `${prevDevice.deviceModel} (${prevDevice.deviceId})`;
-        const nextBindingVersion = capturedBindingVersion + 1;
-        const nextUnbindCount = (current.unbindCount || 0) + 1;
-
-        const auditEntry: LicenseAuditEntry = {
-          id: `aud_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
-          action: 'device_unbound',
-          timestamp: nowIso,
-          actor: `Account Owner <${user.email}>`,
-          details: `Device unbound by license owner (${user.email}, match: ${ownership}, binding v${nextBindingVersion}). Released from ${prevDeviceLabel}.`,
-        };
-
-        const updated: LicenseRecord = sanitizeRecordForStorage({
-          ...current,
-          userSub: current.userSub || user.googleSub,
-          status: 'unactivated',
-          linkedDevice: null,
-          bindingVersion: nextBindingVersion,
-          lastUnboundAt: nowIso,
-          lastUserUnboundAt: nowIso,
-          unbindCount: nextUnbindCount,
-          lastUnboundDeviceId: prevDevice.deviceId,
-          deviceFcmToken: null,
-          deviceFcmTokenUpdatedAt: null,
-          updatedAt: nowIso,
-          auditLog: [...(current.auditLog || []), auditEntry],
+        const mutation = buildUnboundLicenseMutation({
+          current,
+          nowIso,
+          initiatedBy: 'user',
+          actorLabel: `Account Owner <${user.email}>`,
+          auditAction: 'device_unbound',
+          userSubToPersist: current.userSub || user.googleSub,
+          buildAuditDetails: ({ prevDeviceLabel, nextBindingVersion }) =>
+            `Device unbound by license owner (${user.email}, match: ${ownership}, binding v${nextBindingVersion}). Released from ${prevDeviceLabel}.`,
         });
 
-        tx.set('licenses', current.id, updated);
+        tx.set('licenses', current.id, mutation.updated);
         return {
           type: 'success' as const,
-          record: updated,
-          prevDeviceModel: prevDevice.deviceModel,
-          capturedDeviceId,
-          capturedFcmToken,
-          capturedBindingVersion,
-          eventId,
+          record: mutation.updated,
+          prevDeviceModel: mutation.prevDeviceModel,
+          capturedDeviceId: mutation.capturedDeviceId,
+          capturedFcmToken: mutation.capturedFcmToken,
+          capturedBindingVersion: mutation.capturedBindingVersion,
+          eventId: mutation.eventId,
         };
       });
 

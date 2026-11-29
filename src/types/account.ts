@@ -28,6 +28,7 @@ export interface UserLicenseView {
   canRevealKey: boolean;
   canUnbindDevice: boolean;
   lastUnboundAt: string | null;
+  lastUserUnboundAt: string | null;
   nextUnbindAvailableAt: string | null;
   matchMethod: 'user_sub' | 'verified_email';
   linkedDevice: UserLinkedDeviceView | null;
