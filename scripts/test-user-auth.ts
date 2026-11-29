@@ -959,9 +959,31 @@ async function runTests() {
       'utf-8'
     );
     assert.equal(
-      adminManagerSource.includes('Unbind / Rebind Device'),
+      /<h3[^>]*>\s*License Management\s*<\/h3>/.test(adminManagerSource),
       true,
-      'Admin LicenseManager.tsx must preserve Admin Unbind / Rebind Device controls'
+      'Admin LicenseManager.tsx must display exact section heading "License Management"'
+    );
+    assert.equal(
+      adminManagerSource.includes('<span>Unbind / Rebind</span>'),
+      true,
+      'Admin LicenseManager.tsx must display exact action label "Unbind / Rebind"'
+    );
+    assert.equal(
+      adminManagerSource.includes('<span>Revoke License</span>'),
+      true,
+      'Admin LicenseManager.tsx must display exact action label "Revoke License"'
+    );
+    assert.equal(
+      adminManagerSource.includes('<span>Restore Owner Device (Realme P1 5G)</span>'),
+      true,
+      'Admin LicenseManager.tsx must display exact action label "Restore Owner Device (Realme P1 5G)"'
+    );
+    assert.equal(
+      adminManagerSource.includes("openActionConfirmDialog('rebind', selectedLicense)") &&
+        adminManagerSource.includes("openActionConfirmDialog('restore_device', selectedLicense)") &&
+        adminManagerSource.includes("openActionConfirmDialog('revoke', selectedLicense)"),
+      true,
+      'All three Admin License Management actions must open the confirmation dialog before executing'
     );
 
     // Create owner account & active Realme P1 5G license
@@ -1132,6 +1154,17 @@ async function runTests() {
     const { rebindLicenseDeviceByAdmin, restoreOwnerDeviceBindingByAdmin } = await import(
       '../server/licenses'
     );
+    const { isEligibleForOwnerDeviceRestoration } = await import(
+      '../src/components/admin/LicenseManager'
+    );
+
+    // While active and bound, owner license is NOT eligible for restoration button
+    assert.equal(
+      isEligibleForOwnerDeviceRestoration(collections.get('licenses')?.get(ownerLicId) as any),
+      false,
+      'Active bound owner license must not show Restore Owner Device action'
+    );
+
     const adminUnbindOwner = await rebindLicenseDeviceByAdmin(
       ownerLicId,
       { reason: 'Accidental unbind during testing' },
@@ -1143,15 +1176,27 @@ async function runTests() {
       assert.equal(adminUnbindOwner.license.linkedDevice, null);
       assert.equal(adminUnbindOwner.license.lastUnboundDeviceId, realmeP1Device.deviceId);
       assert.equal(adminUnbindOwner.license.bindingVersion, 2);
+      assert.equal(
+        isEligibleForOwnerDeviceRestoration(adminUnbindOwner.license as any),
+        true,
+        'Unbound canonical owner license with Realme P1 5G audit corroboration must be eligible for Restore Owner Device action'
+      );
     }
 
-    // 7a. Arbitrary non-owner user license CANNOT use restoreOwnerDeviceBindingByAdmin
+    // 7a. Arbitrary non-owner user license CANNOT use restoreOwnerDeviceBindingByAdmin or show the restoration UI button
     const nonOwnerUnbind = await rebindLicenseDeviceByAdmin(
       bobLicId,
       { reason: 'Admin unbind Bob phone' },
       adminUser
     );
     assert.equal(nonOwnerUnbind.success, true);
+    if (nonOwnerUnbind.success) {
+      assert.equal(
+        isEligibleForOwnerDeviceRestoration(nonOwnerUnbind.license as any),
+        false,
+        'Non-owner unbound license must NEVER show Restore Owner Device action in UI'
+      );
+    }
     const nonOwnerRestoreAttempt = await restoreOwnerDeviceBindingByAdmin(
       bobLicId,
       { deviceId: bobPhone.deviceId, expectedDeviceModel: 'Realme P1 5G' },
@@ -1269,7 +1314,67 @@ async function runTests() {
     assert.equal(realmeVerifyAfterRestore.statusCode, 200);
     assert.equal(realmeVerifyAfterRestore.json?.valid, true);
 
-    // 7d. Verify server/compiledApiHandler.js accurately reflects latest source implementations
+    // 7d. Verify Admin HTTP API payloads matching LicenseManager confirmation dialog actions (rebind, restore_device, revoke)
+    process.env.ADMIN_JWT_SECRET =
+      process.env.ADMIN_JWT_SECRET || 'test_admin_jwt_secret_minimum_32_bytes_secure_01';
+    const { createToken: createAdminToken } = await import('../server/auth');
+    const adminSessionToken = createAdminToken(adminUser);
+
+    // Action A: Confirm Unbind / Rebind via POST /api/admin/licenses/:id
+    const httpAdminRebind = await invokeApi({
+      method: 'POST',
+      url: `/api/admin/licenses/${ownerLicId}`,
+      headers: {
+        authorization: `Bearer ${adminSessionToken}`,
+        origin: 'https://zoyalive.vercel.app',
+      },
+      body: {
+        action: 'rebind',
+        reason: 'Administrative device unbind / rebind',
+      },
+    });
+    assert.equal(httpAdminRebind.statusCode, 200, 'HTTP Admin Unbind / Rebind action must succeed on Confirm');
+    assert.equal(httpAdminRebind.json?.license?.status, 'unactivated');
+    assert.equal(httpAdminRebind.json?.license?.linkedDevice, null);
+    assert.equal(httpAdminRebind.json?.license?.lastUnboundDeviceId, realmeP1Device.deviceId);
+
+    // Action C: Confirm Restore Owner Device (Realme P1 5G) via POST /api/admin/licenses/:id
+    const httpAdminRestore = await invokeApi({
+      method: 'POST',
+      url: `/api/admin/licenses/${ownerLicId}`,
+      headers: {
+        authorization: `Bearer ${adminSessionToken}`,
+        origin: 'https://zoyalive.vercel.app',
+      },
+      body: {
+        action: 'restore_device',
+        deviceId: httpAdminRebind.json?.license?.lastUnboundDeviceId,
+        expectedDeviceModel: 'Realme P1 5G',
+        reason: 'Restored verified owner Realme P1 5G device binding',
+      },
+    });
+    assert.equal(httpAdminRestore.statusCode, 200, 'HTTP Admin Restore Owner Device action must succeed on Confirm');
+    assert.equal(httpAdminRestore.json?.license?.status, 'active');
+    assert.equal(httpAdminRestore.json?.license?.linkedDevice?.deviceId, realmeP1Device.deviceId);
+    assert.equal(httpAdminRestore.json?.license?.linkedDevice?.deviceModel, 'Realme P1 5G');
+
+    // Action B: Confirm Revoke License via POST /api/admin/licenses/:id (tested on Bob's license)
+    const httpAdminRevoke = await invokeApi({
+      method: 'POST',
+      url: `/api/admin/licenses/${bobLicId}`,
+      headers: {
+        authorization: `Bearer ${adminSessionToken}`,
+        origin: 'https://zoyalive.vercel.app',
+      },
+      body: {
+        action: 'revoke',
+        reason: 'Revoked by administrator',
+      },
+    });
+    assert.equal(httpAdminRevoke.statusCode, 200, 'HTTP Admin Revoke License action must succeed on Confirm');
+    assert.equal(httpAdminRevoke.json?.license?.status, 'revoked');
+
+    // 7e. Verify server/compiledApiHandler.js accurately reflects latest source implementations
     const compiledBundleSource = fs.readFileSync(
       path.resolve(process.cwd(), 'server/compiledApiHandler.js'),
       'utf-8'
@@ -1305,7 +1410,7 @@ async function runTests() {
       'compiledApiHandler.js must include exact Realme P1 5G device model enforcement'
     );
 
-    console.log('PASS 13: User Dashboard unbind removed, Logout License preserves server device binding, same-device re-auth works, intruder blocked, Admin Unbind/Rebind preserved, owner restoration restricted to verified Realme P1 5G identity & compiled bundle synced.');
+    console.log('PASS 13: User Dashboard unbind removed, Logout License preserves server device binding, same-device re-auth works, intruder blocked, Admin Unbind/Rebind/Revoke/Restore popup flows verified & compiled bundle synced.');
 
     console.log('\nALL 13 STAGE 1, STAGE 2, LOGOUT LICENSE, ADMIN UNBIND, FCM & OWNER RESTORATION TESTS PASSED!');
   } finally {

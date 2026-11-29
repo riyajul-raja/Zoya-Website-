@@ -111,7 +111,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                 Zoya Admin Portal
               </h2>
               <p className="text-[11px] text-slate-400 truncate">
-                Release Management, Push Notifications &amp; Lifetime License Management
+                Release Management, Push Notifications &amp; License Management
               </p>
             </div>
           </div>

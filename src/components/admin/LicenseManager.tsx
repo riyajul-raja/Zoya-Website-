@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Key,
   Plus,
@@ -27,6 +27,51 @@ import type {
   LicenseSummaryStats,
   LicenseStatus,
 } from '../../../server/licenses';
+
+export const CANONICAL_OWNER_EMAIL = 'riyajulansari113b@gmail.com';
+export const CANONICAL_OWNER_DEVICE_MODEL = 'Realme P1 5G';
+
+export type AdminLicenseConfirmAction = 'rebind' | 'revoke' | 'restore_device';
+
+/**
+ * Determines whether a license record in the Admin Portal is eligible for the
+ * "Restore Owner Device (Realme P1 5G)" action:
+ * - Must belong to the canonical owner account (`riyajulansari113b@gmail.com`)
+ * - Must not be revoked and must not currently have an active bound device
+ * - Must have a non-empty recorded `lastUnboundDeviceId`
+ * - Must have immutable `auditLog` history corroborating `lastUnboundDeviceId` with model `"Realme P1 5G"`
+ */
+export function isEligibleForOwnerDeviceRestoration(lic: LicenseRecord | null | undefined): boolean {
+  if (!lic) return false;
+  if (lic.status === 'revoked') return false;
+  if (lic.linkedDevice && lic.linkedDevice.deviceId) return false;
+  if ((lic.customerEmail || '').trim().toLowerCase() !== CANONICAL_OWNER_EMAIL) return false;
+
+  const lastUnboundId =
+    typeof lic.lastUnboundDeviceId === 'string' ? lic.lastUnboundDeviceId.trim() : '';
+  if (!lastUnboundId) return false;
+
+  const entries = Array.isArray(lic.auditLog) ? [...lic.auditLog].reverse() : [];
+  const patterns = [
+    /Released from (.+?) \(([^()]+)\)\./i,
+    /permanently bound to (.+?) \(([^()]+)\)\./i,
+  ];
+
+  for (const entry of entries) {
+    const details = typeof entry?.details === 'string' ? entry.details : '';
+    for (const regex of patterns) {
+      const match = details.match(regex);
+      if (match) {
+        const model = match[1]?.trim() || '';
+        const id = match[2]?.trim() || '';
+        if (id === lastUnboundId && model === CANONICAL_OWNER_DEVICE_MODEL) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
 
 interface LicenseManagerProps {
   token: string;
@@ -77,15 +122,14 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
   // Selected License for Details + Actions
   const [selectedLicenseId, setSelectedLicenseId] = useState<string | null>(null);
 
-  // Rebind Device Action State
-  const [rebindLicenseId, setRebindLicenseId] = useState<string | null>(null);
-  const [rebindReason, setRebindReason] = useState('');
-  const [submittingRebind, setSubmittingRebind] = useState(false);
-
-  // Revoke Action State
-  const [revokingLicenseId, setRevokingLicenseId] = useState<string | null>(null);
-  const [revokeReason, setRevokeReason] = useState('');
-  const [submittingRevoke, setSubmittingRevoke] = useState(false);
+  // Modal Confirmation Dialog State for Unbind/Rebind, Revoke License, and Restore Owner Device
+  const [confirmDialog, setConfirmDialog] = useState<{
+    action: AdminLicenseConfirmAction;
+    license: LicenseRecord;
+  } | null>(null);
+  const [confirmReason, setConfirmReason] = useState('');
+  const [submittingAction, setSubmittingAction] = useState(false);
+  const actionInFlightRef = useRef(false);
 
   // Action feedback inside details panel
   const [actionFeedback, setActionFeedback] = useState<{
@@ -492,50 +536,96 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
     }, 2500);
   };
 
-  // Open rebind panel
-  const openRebindPanel = (lic: LicenseRecord) => {
+  /**
+   * Opens the confirmation popup dialog for one of the three administrative actions:
+   * - 'rebind' ("Unbind / Rebind")
+   * - 'restore_device' ("Restore Owner Device (Realme P1 5G)")
+   * - 'revoke' ("Revoke License")
+   * Never executes any API mutation until the administrator explicitly clicks Confirm.
+   */
+  const openActionConfirmDialog = (action: AdminLicenseConfirmAction, lic: LicenseRecord) => {
+    if (submittingAction || actionInFlightRef.current) return;
     setActionFeedback(null);
-    setRevokingLicenseId(null);
-    setRebindLicenseId(lic.id);
-    setRebindReason('');
+    setConfirmReason('');
+    setConfirmDialog({ action, license: lic });
   };
 
-  // Admin Rebind Device Submission
-  const handleConfirmRebind = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!rebindLicenseId || submittingRebind) return;
+  /**
+   * Cancels and closes the confirmation popup dialog without executing any mutation or API call.
+   */
+  const closeActionConfirmDialog = () => {
+    if (submittingAction || actionInFlightRef.current) return;
+    setConfirmDialog(null);
+    setConfirmReason('');
+  };
 
-    const trimmedReason = rebindReason.trim();
-    if (trimmedReason.length < 5) {
-      setActionFeedback({
-        type: 'error',
-        text: 'Please provide a clear reason for rebinding (at least 5 characters).',
-      });
-      return;
+  /**
+   * Executes the confirmed administrative license mutation after the admin clicks Confirm in the popup.
+   * Uses both `actionInFlightRef` and `submittingAction` state to prevent duplicate submissions.
+   */
+  const handleExecuteConfirmedAction = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!confirmDialog || submittingAction || actionInFlightRef.current) return;
+
+    const { action, license } = confirmDialog;
+    const trimmedReason = confirmReason.trim();
+
+    let payload: Record<string, unknown>;
+    if (action === 'rebind') {
+      payload = {
+        action: 'rebind',
+        reason: trimmedReason.length >= 3 ? trimmedReason : 'Administrative device unbind / rebind',
+      };
+    } else if (action === 'restore_device') {
+      const recordedDeviceId =
+        typeof license.lastUnboundDeviceId === 'string' ? license.lastUnboundDeviceId.trim() : '';
+      if (!recordedDeviceId) {
+        setActionFeedback({
+          type: 'error',
+          text: 'Cannot restore device binding: license does not have a recorded lastUnboundDeviceId.',
+        });
+        setConfirmDialog(null);
+        return;
+      }
+      payload = {
+        action: 'restore_device',
+        deviceId: recordedDeviceId,
+        expectedDeviceModel: CANONICAL_OWNER_DEVICE_MODEL,
+        reason:
+          trimmedReason.length >= 3
+            ? trimmedReason
+            : 'Restored verified owner Realme P1 5G device binding',
+      };
+    } else {
+      payload = {
+        action: 'revoke',
+        reason: trimmedReason.length >= 3 ? trimmedReason : 'Revoked by administrator',
+      };
     }
 
-    setSubmittingRebind(true);
+    actionInFlightRef.current = true;
+    setSubmittingAction(true);
     setActionFeedback(null);
 
     try {
-      const res = await fetch(`/api/admin/licenses/${encodeURIComponent(rebindLicenseId)}`, {
+      const res = await fetch(`/api/admin/licenses/${encodeURIComponent(license.id)}`, {
         method: 'POST',
         credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({
-          action: 'rebind',
-          reason: trimmedReason,
-        }),
+        body: JSON.stringify(payload),
       });
 
       const rawText = await res.text();
       if (res.status === 401) {
+        setConfirmDialog(null);
+        setConfirmReason('');
         onUnauthorized?.();
         return;
       }
+
       let data: any = {};
       try {
         data = rawText ? JSON.parse(rawText) : {};
@@ -544,93 +634,46 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
       }
 
       if (!res.ok || !data.success) {
-        throw new Error(data.error || `Failed to unbind/rebind device (${res.status}).`);
+        throw new Error(
+          data.error ||
+            (action === 'rebind'
+              ? `Failed to unbind/rebind device (${res.status}).`
+              : action === 'restore_device'
+                ? `Failed to restore owner device binding (${res.status}).`
+                : `Failed to revoke license (${res.status}).`)
+        );
       }
 
-      setRebindLicenseId(null);
+      setConfirmDialog(null);
+      setConfirmReason('');
       setActionFeedback({
         type: 'success',
-        text: data.message || 'Device unbound. License is now unactivated and ready for a new phone.',
+        text:
+          data.message ||
+          (action === 'rebind'
+            ? 'Device unbound. License is now unactivated and ready for a new phone.'
+            : action === 'restore_device'
+              ? 'Verified owner device binding restored to Realme P1 5G.'
+              : 'License has been permanently revoked.'),
       });
       await fetchLicenses();
     } catch (err: unknown) {
+      setConfirmDialog(null);
+      setConfirmReason('');
       setActionFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to rebind device.',
+        text:
+          err instanceof Error
+            ? err.message
+            : action === 'rebind'
+              ? 'Failed to unbind/rebind device.'
+              : action === 'restore_device'
+                ? 'Failed to restore owner device binding.'
+                : 'Failed to revoke license.',
       });
     } finally {
-      setSubmittingRebind(false);
-    }
-  };
-
-  // Open revoke panel
-  const openRevokePanel = (lic: LicenseRecord) => {
-    setActionFeedback(null);
-    setRebindLicenseId(null);
-    setRevokingLicenseId(lic.id);
-    setRevokeReason('');
-  };
-
-  // Confirm Revocation
-  const handleConfirmRevoke = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!revokingLicenseId || submittingRevoke) return;
-
-    const trimmedReason = revokeReason.trim();
-    if (trimmedReason.length < 3) {
-      setActionFeedback({
-        type: 'error',
-        text: 'Please enter a brief reason before revoking this license.',
-      });
-      return;
-    }
-
-    setSubmittingRevoke(true);
-    setActionFeedback(null);
-
-    try {
-      const res = await fetch(`/api/admin/licenses/${encodeURIComponent(revokingLicenseId)}`, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          action: 'revoke',
-          reason: trimmedReason,
-        }),
-      });
-
-      const rawText = await res.text();
-      if (res.status === 401) {
-        onUnauthorized?.();
-        return;
-      }
-      let data: any = {};
-      try {
-        data = rawText ? JSON.parse(rawText) : {};
-      } catch {
-        throw new Error(`Unexpected response from server (HTTP ${res.status}).`);
-      }
-
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || `Failed to revoke license (${res.status}).`);
-      }
-
-      setRevokingLicenseId(null);
-      setActionFeedback({
-        type: 'success',
-        text: data.message || 'License has been permanently revoked.',
-      });
-      await fetchLicenses();
-    } catch (err: unknown) {
-      setActionFeedback({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to revoke license.',
-      });
-    } finally {
-      setSubmittingRevoke(false);
+      actionInFlightRef.current = false;
+      setSubmittingAction(false);
     }
   };
 
@@ -678,6 +721,27 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
 
   return (
     <div className="space-y-6 text-left">
+      {/* SECTION HEADING: LICENSE MANAGEMENT */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-xl bg-teal-950 border border-teal-500/40 text-teal-300 flex items-center justify-center shrink-0">
+            <Key className="w-4 h-4" />
+          </div>
+          <div>
+            <h3
+              id="license-management-section-heading"
+              data-testid="license-management-heading"
+              className="text-base sm:text-lg font-bold text-white tracking-tight"
+            >
+              License Management
+            </h3>
+            <p className="text-xs text-slate-400">
+              One-phone lifetime license directory, device bindings, and administrative controls
+            </p>
+          </div>
+        </div>
+      </div>
+
       {/* ERROR BANNER: FIRESTORE OUTAGE / UNAVAILABLE */}
       {fetchError && (
         <div
@@ -1017,8 +1081,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                     onClick={() => {
                       setSelectedLicenseId(lic.id);
                       setActionFeedback(null);
-                      setRebindLicenseId(null);
-                      setRevokingLicenseId(null);
+                      closeActionConfirmDialog();
                     }}
                     className={`p-4 rounded-xl border transition-all cursor-pointer ${
                       isSelected
@@ -1117,6 +1180,10 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                           {lic.linkedDevice ? (
                             <span className="text-emerald-300/90 font-mono">
                               Bound: {lic.linkedDevice.deviceModel}
+                            </span>
+                          ) : lic.lastUnboundDeviceId ? (
+                            <span className="text-amber-300/90 font-mono">
+                              Unbound ({lic.unbindCount || 1}x)
                             </span>
                           ) : (
                             <span className="text-amber-300/80">
@@ -1328,6 +1395,15 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                       <span>{formatTimestamp(selectedLicense.linkedDevice.linkedAt)}</span>
                     </div>
                   </div>
+                ) : selectedLicense.lastUnboundDeviceId ? (
+                  <div className="p-2.5 rounded-lg bg-amber-950/20 border border-amber-500/20 text-amber-200/90 text-xs space-y-1">
+                    <div>
+                      <strong>Device Unbound:</strong> Previous phone binding was cleared. Ready to bind to a replacement phone or restore verified owner device.
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-300 break-all">
+                      Last Unbound Device ID: <span className="text-teal-300">{selectedLicense.lastUnboundDeviceId}</span>
+                    </div>
+                  </div>
                 ) : (
                   <div className="p-2.5 rounded-lg bg-amber-950/20 border border-amber-500/20 text-amber-200/90 text-xs">
                     <strong>No Phone Bound:</strong> This license key has not been activated on any phone yet.
@@ -1357,128 +1433,42 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
               {/* Administrative Action Controls */}
               <div className="space-y-2.5 pt-1">
                 {/* 1. UNBIND / REBIND ACTION (Only if active and has bound phone) */}
-                {selectedLicense.status === 'active' && selectedLicense.linkedDevice && rebindLicenseId !== selectedLicense.id && (
+                {selectedLicense.status === 'active' && selectedLicense.linkedDevice && (
                   <button
                     type="button"
-                    onClick={() => openRebindPanel(selectedLicense)}
-                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 min-h-[38px] rounded-xl font-semibold text-xs text-amber-300 bg-amber-950/30 hover:bg-amber-900/40 border border-amber-500/30 transition-colors cursor-pointer"
+                    disabled={submittingAction}
+                    onClick={() => openActionConfirmDialog('rebind', selectedLicense)}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[40px] rounded-xl font-semibold text-xs text-amber-300 bg-amber-950/30 hover:bg-amber-900/40 border border-amber-500/30 transition-colors cursor-pointer disabled:opacity-50"
                   >
-                    <Smartphone className="w-3.5 h-3.5" />
-                    <span>Unbind / Rebind Device</span>
+                    <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                    <span>Unbind / Rebind</span>
                   </button>
                 )}
 
-                {/* Inline Unbind / Rebind Confirmation Form */}
-                {rebindLicenseId === selectedLicense.id && (
-                  <form
-                    onSubmit={handleConfirmRebind}
-                    className="p-3.5 rounded-xl bg-slate-900 border border-amber-500/40 space-y-3 text-xs"
-                  >
-                    <div className="font-bold text-amber-300 uppercase tracking-wider text-[11px] flex items-center justify-between">
-                      <span>Unbind / Rebind Device</span>
-                      <button
-                        type="button"
-                        onClick={() => setRebindLicenseId(null)}
-                        className="text-slate-400 hover:text-white"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                    <p className="text-[11px] text-amber-200/80 leading-relaxed">
-                      This unbinds the current phone ({selectedLicense.linkedDevice?.deviceModel}) without revoking or deleting the license.
-                      The license returns to <strong>Unactivated</strong> status so the customer can activate a replacement phone. Admin unbind bypasses the 24-hour user cooldown.
-                    </p>
-                    <div>
-                      <label className="block text-[11px] text-slate-300 mb-1">
-                        Reason for Unbinding / Rebinding <span className="text-amber-400">*</span>
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        value={rebindReason}
-                        onChange={(e) => setRebindReason(e.target.value)}
-                        placeholder="e.g., Customer replaced phone / Factory reset device"
-                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs text-white"
-                      />
-                    </div>
-                    <div className="flex items-center gap-2 pt-1">
-                      <button
-                        type="submit"
-                        disabled={submittingRebind}
-                        className="flex-1 py-2 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs cursor-pointer disabled:opacity-50"
-                      >
-                        {submittingRebind ? 'Unbinding...' : 'Confirm Unbind / Rebind'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setRebindLicenseId(null)}
-                        className="py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </form>
-                )}
-
-                {/* 3. REVOKE ACTION (If not revoked) */}
-                {selectedLicense.status !== 'revoked' && revokingLicenseId !== selectedLicense.id && (
+                {/* 2. RESTORE OWNER DEVICE (REALME P1 5G) ACTION (Only for canonical owner license when eligible) */}
+                {isEligibleForOwnerDeviceRestoration(selectedLicense) && (
                   <button
                     type="button"
-                    onClick={() => openRevokePanel(selectedLicense)}
-                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 min-h-[38px] rounded-xl font-semibold text-xs text-red-300 bg-red-950/40 hover:bg-red-900/50 border border-red-500/30 transition-colors cursor-pointer"
+                    disabled={submittingAction}
+                    onClick={() => openActionConfirmDialog('restore_device', selectedLicense)}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[40px] rounded-xl font-semibold text-xs text-teal-200 bg-teal-950/40 hover:bg-teal-900/50 border border-teal-400/40 transition-colors cursor-pointer disabled:opacity-50"
                   >
-                    <Ban className="w-3.5 h-3.5" />
+                    <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                    <span>Restore Owner Device (Realme P1 5G)</span>
+                  </button>
+                )}
+
+                {/* 3. REVOKE LICENSE ACTION (If not revoked) */}
+                {selectedLicense.status !== 'revoked' && (
+                  <button
+                    type="button"
+                    disabled={submittingAction}
+                    onClick={() => openActionConfirmDialog('revoke', selectedLicense)}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[40px] rounded-xl font-semibold text-xs text-red-300 bg-red-950/40 hover:bg-red-900/50 border border-red-500/30 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <Ban className="w-3.5 h-3.5 shrink-0" />
                     <span>Revoke License</span>
                   </button>
-                )}
-
-                {/* Inline Revoke Confirmation Form */}
-                {revokingLicenseId === selectedLicense.id && (
-                  <form
-                    onSubmit={handleConfirmRevoke}
-                    className="p-3.5 rounded-xl bg-slate-900 border border-red-500/40 space-y-3 text-xs"
-                  >
-                    <div className="font-bold text-red-300 uppercase tracking-wider text-[11px] flex items-center justify-between">
-                      <span>Confirm License Revocation</span>
-                      <button
-                        type="button"
-                        onClick={() => setRevokingLicenseId(null)}
-                        className="text-slate-400 hover:text-white"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-slate-300 mb-1">
-                        Revocation Reason <span className="text-red-400">*</span>
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        maxLength={300}
-                        value={revokeReason}
-                        onChange={(e) => setRevokeReason(e.target.value)}
-                        placeholder="e.g., Customer requested cancellation / Compromised key"
-                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs text-white"
-                      />
-                    </div>
-                    <div className="flex items-center gap-2 pt-1">
-                      <button
-                        type="submit"
-                        disabled={submittingRevoke}
-                        className="flex-1 py-2 px-3 rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold text-xs cursor-pointer disabled:opacity-50"
-                      >
-                        {submittingRevoke ? 'Revoking...' : 'Permanently Revoke'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setRevokingLicenseId(null)}
-                        className="py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </form>
                 )}
               </div>
 
@@ -1529,6 +1519,170 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
           )}
         </div>
       </div>
+
+      {/* CONFIRMATION POPUP MODAL FOR ALL THREE ADMIN LICENSE ACTIONS */}
+      {confirmDialog && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="license-action-confirm-title"
+          onClick={closeActionConfirmDialog}
+          className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-fade-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-md rounded-2xl bg-[#071319] border p-5 sm:p-6 shadow-2xl space-y-4 ${
+              confirmDialog.action === 'revoke'
+                ? 'border-red-500/40'
+                : confirmDialog.action === 'restore_device'
+                  ? 'border-teal-400/40'
+                  : 'border-amber-500/40'
+            }`}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div
+                  className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
+                    confirmDialog.action === 'revoke'
+                      ? 'bg-red-500/15 border-red-500/30 text-red-300'
+                      : confirmDialog.action === 'restore_device'
+                        ? 'bg-teal-500/15 border-teal-400/30 text-teal-300'
+                        : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+                  }`}
+                >
+                  {confirmDialog.action === 'revoke' ? (
+                    <Ban className="w-4 h-4" />
+                  ) : confirmDialog.action === 'restore_device' ? (
+                    <RefreshCw className="w-4 h-4" />
+                  ) : (
+                    <Smartphone className="w-4 h-4" />
+                  )}
+                </div>
+                <div>
+                  <h4
+                    id="license-action-confirm-title"
+                    className="text-sm sm:text-base font-bold text-white"
+                  >
+                    {confirmDialog.action === 'rebind'
+                      ? 'Confirm Unbind / Rebind'
+                      : confirmDialog.action === 'restore_device'
+                        ? 'Confirm Restore Owner Device (Realme P1 5G)'
+                        : 'Confirm Revoke License'}
+                  </h4>
+                  <p className="text-[11px] font-mono text-slate-400">
+                    {confirmDialog.license.maskedKey} · {confirmDialog.license.customerEmail}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={submittingAction}
+                onClick={closeActionConfirmDialog}
+                aria-label="Close confirmation dialog"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800/70 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleExecuteConfirmedAction} className="space-y-4">
+              {confirmDialog.action === 'rebind' && (
+                <div className="p-3.5 rounded-xl bg-amber-950/25 border border-amber-500/25 text-xs text-amber-100/90 space-y-2 leading-relaxed">
+                  <p>
+                    <strong>Operation: Administrative Unbind for Rebind.</strong> This action unbinds the currently bound device (
+                    <strong className="text-white">
+                      {confirmDialog.license.linkedDevice?.deviceModel || 'Current Phone'}
+                    </strong>
+                    ) from this license.
+                  </p>
+                  <p className="text-amber-200/80 text-[11px]">
+                    The license will return to <strong>Unactivated</strong> status so the user can rebind it by activating on a replacement Android phone. The previous device will receive an immediate unbind notification.
+                  </p>
+                </div>
+              )}
+
+              {confirmDialog.action === 'revoke' && (
+                <div className="p-3.5 rounded-xl bg-red-950/30 border border-red-500/30 text-xs text-red-100/90 space-y-2 leading-relaxed">
+                  <p>
+                    <strong>Warning: Revoking this license permanently disables its entitlement.</strong>
+                  </p>
+                  <p className="text-red-200/80 text-[11px]">
+                    Any bound Android device ({confirmDialog.license.linkedDevice?.deviceModel || 'if active'}) will immediately lose access to Zoya pro features and cannot reactivate this license key.
+                  </p>
+                </div>
+              )}
+
+              {confirmDialog.action === 'restore_device' && (
+                <div className="p-3.5 rounded-xl bg-teal-950/30 border border-teal-400/30 text-xs text-teal-100/90 space-y-2 leading-relaxed">
+                  <p>
+                    <strong>Restore Verified Original Device Binding:</strong> This will restore the canonical owner&apos;s original verified{' '}
+                    <strong className="text-white">{CANONICAL_OWNER_DEVICE_MODEL}</strong> device binding on this license.
+                  </p>
+                  <div className="text-[11px] font-mono text-slate-300 bg-[#050d12] p-2.5 rounded-lg border border-slate-800 space-y-1">
+                    <div>
+                      Model: <strong className="text-teal-300">{CANONICAL_OWNER_DEVICE_MODEL}</strong>
+                    </div>
+                    <div className="break-all">
+                      Device ID: <strong className="text-teal-300">{confirmDialog.license.lastUnboundDeviceId}</strong>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="license-confirm-reason-input"
+                  className="block text-[11px] font-medium text-slate-300 mb-1.5"
+                >
+                  Audit Note / Reason
+                </label>
+                <input
+                  id="license-confirm-reason-input"
+                  type="text"
+                  maxLength={300}
+                  disabled={submittingAction}
+                  value={confirmReason}
+                  onChange={(e) => setConfirmReason(e.target.value)}
+                  placeholder={
+                    confirmDialog.action === 'rebind'
+                      ? 'Reason for unbinding / rebinding device'
+                      : confirmDialog.action === 'restore_device'
+                        ? 'Reason for restoring verified Realme P1 5G binding'
+                        : 'Reason for revoking license entitlement'
+                  }
+                  className="w-full px-3 py-2 bg-[#050d12] border border-slate-700 rounded-xl text-xs text-white focus:outline-none focus:border-teal-400 disabled:opacity-60"
+                />
+              </div>
+
+              <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  disabled={submittingAction}
+                  onClick={closeActionConfirmDialog}
+                  className="px-4 py-2.5 min-h-[40px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingAction}
+                  className={`inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[40px] rounded-xl font-bold text-xs transition-colors cursor-pointer disabled:opacity-50 ${
+                    confirmDialog.action === 'revoke'
+                      ? 'bg-red-600 hover:bg-red-500 text-white'
+                      : confirmDialog.action === 'restore_device'
+                        ? 'bg-teal-400 hover:bg-teal-300 text-slate-950'
+                        : 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                  }`}
+                >
+                  {submittingAction && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+                  <span>{submittingAction ? 'Processing...' : 'Confirm'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* ANDROID VALIDATION API SPECIFICATION FOOTER */}
       <div className="p-4 sm:p-5 rounded-2xl bg-[#071319] border border-slate-800 space-y-2 text-xs text-slate-300">
