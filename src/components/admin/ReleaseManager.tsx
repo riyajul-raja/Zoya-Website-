@@ -55,6 +55,18 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
   const [uploading, setUploading] = useState<boolean>(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadedDraft, setUploadedDraft] = useState<ReleaseMetadata | null>(null);
+  const [uploadStatusText, setUploadStatusText] = useState<string>('');
+  const [uploadedChunkCount, setUploadedChunkCount] = useState<number>(0);
+  const [totalChunkCount, setTotalChunkCount] = useState<number>(0);
+
+  // Resumable upload session ref so retrying a failed upload skips already-uploaded 512 KB chunks
+  const uploadSessionRef = useRef<{
+    fileFingerprint: string;
+    storageKey: string;
+    totalChunks: number;
+    uploadedChunks: Set<number>;
+  } | null>(null);
+  const uploadingRef = useRef<boolean>(false);
 
   // Publish Form State (Only Release Notes is manual; all APK metadata & server date are automatic)
   const [releaseNotes, setReleaseNotes] = useState('');
@@ -125,6 +137,10 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
     setUploadedDraft(null);
     setPublishMessage(null);
     setUploadProgress(0);
+    setUploadStatusText('');
+    setUploadedChunkCount(0);
+    setTotalChunkCount(0);
+    uploadSessionRef.current = null;
 
     if (!file) return;
 
@@ -150,6 +166,8 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
         return;
       }
 
+      const CHUNK_SIZE = 524288;
+      setTotalChunkCount(Math.ceil(arrayBuffer.byteLength / CHUNK_SIZE));
       setExtractedApk(metadata);
       setCachedBuffer(arrayBuffer);
     } catch (err: unknown) {
@@ -163,96 +181,393 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
     }
   };
 
-  // Chunked binary upload so APKs of any size persist reliably across Vercel serverless invocations
+  // Formats raw fetch/HTTP errors into actionable diagnostics instead of generic "Failed to fetch"
+  const describeUploadFailure = (
+    err: unknown,
+    contextLabel: string,
+    completedCount: number,
+    totalCount: number
+  ): string => {
+    const rawMsg = err instanceof Error ? err.message : String(err || 'Unknown network error');
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const isAbort =
+      (err instanceof DOMException && err.name === 'AbortError') ||
+      /aborted|timed out|timeout/i.test(rawMsg);
+    const isNetworkFetchError =
+      /failed to fetch|networkerror|load failed|network request failed|fetch failed/i.test(rawMsg);
+
+    const resumeHint =
+      completedCount > 0 && completedCount < totalCount
+        ? ` (${completedCount}/${totalCount} chunks are already saved — click "Resume Upload" to continue without re-uploading completed chunks.)`
+        : '';
+
+    if (isOffline) {
+      return `${contextLabel} failed: Your browser appears to be offline. Please check your internet connection.${resumeHint}`;
+    }
+    if (isAbort) {
+      return `${contextLabel} timed out waiting for the server response. Connection was slow or interrupted.${resumeHint}`;
+    }
+    if (isNetworkFetchError) {
+      return `${contextLabel} failed due to a network connection drop or server timeout (${rawMsg}).${resumeHint}`;
+    }
+    return `${rawMsg}${resumeHint}`;
+  };
+
+  // Chunked binary upload (512 KB chunks) with parallel workers, automatic per-chunk retry, and resumable progress
   const handleUploadApk = async () => {
-    if (!selectedFile || !extractedApk || !cachedBuffer || validationError) return;
+    if (!selectedFile || !extractedApk || !cachedBuffer || validationError || uploadingRef.current) return;
+    uploadingRef.current = true;
+
+    const CHUNK_SIZE = 524288; // Preserve exact 512 KB chunk architecture
+    const MAX_CHUNK_RETRIES = 4; // Up to 4 attempts per chunk on transient errors
+    const CHUNK_TIMEOUT_MS = 30000; // 30s per 512 KB chunk request
+    const FINALIZE_TIMEOUT_MS = 55000; // 55s for server-side 55-chunk reassembly & manifest verification
+    const PARALLEL_WORKERS = 3; // 3 concurrent chunk uploads (~3x speedup without saturating connection)
+
+    const uint8 = new Uint8Array(cachedBuffer);
+    const totalBytes = uint8.byteLength;
+    const totalChunks = Math.ceil(totalBytes / CHUNK_SIZE);
+    const fileFingerprint = `${selectedFile.name}:${totalBytes}:${extractedApk.sha256}`;
+    const safeBase = selectedFile.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+
+    // Reuse existing session if retrying the exact same APK file
+    let session = uploadSessionRef.current;
+    if (!session || session.fileFingerprint !== fileFingerprint || session.totalChunks !== totalChunks) {
+      session = {
+        fileFingerprint,
+        storageKey: `${Date.now()}-${safeBase}`,
+        totalChunks,
+        uploadedChunks: new Set<number>(),
+      };
+      uploadSessionRef.current = session;
+    }
+
+    const { storageKey, uploadedChunks } = session;
 
     setUploadError(null);
-    setUploadProgress(0);
     setUploading(true);
     setUploadedDraft(null);
     setPublishMessage(null);
+    setTotalChunkCount(totalChunks);
 
-    try {
-      const uint8 = new Uint8Array(cachedBuffer);
+    const formatMb = (bytes: number) => (bytes / (1024 * 1024)).toFixed(2);
+    const totalMbStr = formatMb(totalBytes);
 
-      const CHUNK_SIZE = 524288; // 512 KB per chunk
-      const totalChunks = Math.ceil(uint8.length / CHUNK_SIZE);
-      const safeBase = selectedFile.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const storageKey = `${Date.now()}-${safeBase}`;
+    const computeCompletedBytes = (completedSet: Set<number>): number => {
+      let bytes = 0;
+      completedSet.forEach((idx) => {
+        const start = idx * CHUNK_SIZE;
+        const end = Math.min(start + CHUNK_SIZE, totalBytes);
+        bytes += Math.max(0, end - start);
+      });
+      return bytes;
+    };
 
-      let completedChunks = 0;
+    const refreshProgressUi = (statusOverride?: string) => {
+      const doneCount = uploadedChunks.size;
+      const doneBytes = computeCompletedBytes(uploadedChunks);
+      const pct = Math.min(95, Math.round((doneBytes / totalBytes) * 95));
+      setUploadedChunkCount(doneCount);
+      setUploadProgress(pct);
+      if (statusOverride) {
+        setUploadStatusText(statusOverride);
+      } else {
+        setUploadStatusText(
+          `Uploading chunks (${doneCount}/${totalChunks}) · ${formatMb(doneBytes)} MB / ${totalMbStr} MB`
+        );
+      }
+    };
 
-      // Upload chunks sequentially to ensure reliable serverless reception and exact size bounds
-      for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
-        const start = chunkIndex * CHUNK_SIZE;
-        const end = Math.min(start + CHUNK_SIZE, uint8.length);
-        const chunkSlice = uint8.slice(start, end);
+    // Helper: upload a single 512 KB chunk slice with automatic exponential backoff retries
+    const uploadSingleChunkWithRetry = async (chunkIndex: number): Promise<void> => {
+      if (uploadedChunks.has(chunkIndex)) {
+        return;
+      }
 
-        const chunkRes = await fetch(
-          `/api/admin/upload?phase=chunk&storageKey=${encodeURIComponent(storageKey)}&index=${chunkIndex}&totalChunks=${totalChunks}`,
-          {
+      const start = chunkIndex * CHUNK_SIZE;
+      const end = Math.min(start + CHUNK_SIZE, totalBytes);
+      // Zero-copy view of ONLY this 512 KB chunk's bytes (never the full APK buffer)
+      const chunkSlice = uint8.subarray(start, end);
+      const expectedSize = chunkSlice.byteLength;
+
+      let lastErr: unknown = null;
+
+      for (let attempt = 1; attempt <= MAX_CHUNK_RETRIES; attempt++) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), CHUNK_TIMEOUT_MS);
+
+        try {
+          if (attempt > 1) {
+            refreshProgressUi(
+              `Retrying chunk ${chunkIndex + 1}/${totalChunks} (attempt ${attempt}/${MAX_CHUNK_RETRIES})...`
+            );
+          }
+
+          const chunkUrl = `/api/admin/upload?phase=chunk&storageKey=${encodeURIComponent(
+            storageKey
+          )}&index=${chunkIndex}&totalChunks=${totalChunks}&expectedSize=${expectedSize}`;
+
+          const chunkRes = await fetch(chunkUrl, {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${token}`,
               'Content-Type': 'application/octet-stream',
             },
             body: chunkSlice,
+            signal: controller.signal,
+          });
+
+          clearTimeout(timer);
+
+          if (chunkRes.status === 401) {
+            onUnauthorized?.();
+            throw new Error(
+              'Unauthorized (HTTP 401): Your admin session expired during upload. Please sign in again.'
+            );
           }
+
+          const chunkText = await chunkRes.text();
+          let chunkData: any = {};
+          try {
+            chunkData = chunkText ? JSON.parse(chunkText) : {};
+          } catch {
+            // Non-JSON error response (e.g. gateway 502/504 HTML)
+          }
+
+          if (!chunkRes.ok || !chunkData.success) {
+            const serverReason =
+              chunkData.error ||
+              (chunkText ? chunkText.slice(0, 140).trim() : '') ||
+              chunkRes.statusText ||
+              `HTTP ${chunkRes.status}`;
+            const statusErr = new Error(
+              `Chunk ${chunkIndex + 1}/${totalChunks} failed (HTTP ${chunkRes.status}): ${serverReason}`
+            );
+            // Do not retry permanent client auth/CSRF errors (401/403)
+            if (chunkRes.status === 401 || chunkRes.status === 403) {
+              (statusErr as any).nonRetryable = true;
+            }
+            throw statusErr;
+          }
+
+          uploadedChunks.add(chunkIndex);
+          refreshProgressUi();
+          return;
+        } catch (err: unknown) {
+          clearTimeout(timer);
+          lastErr = err;
+
+          if ((err as any)?.nonRetryable) {
+            break;
+          }
+
+          if (attempt < MAX_CHUNK_RETRIES) {
+            // Exponential backoff with jitter: 600ms, 1400ms, 2800ms
+            const backoffMs = Math.round(600 * Math.pow(2, attempt - 1) + Math.random() * 250);
+            await new Promise((resolve) => setTimeout(resolve, backoffMs));
+          }
+        }
+      }
+
+      throw new Error(
+        describeUploadFailure(
+          lastErr,
+          `Chunk ${chunkIndex + 1}/${totalChunks}`,
+          uploadedChunks.size,
+          totalChunks
+        )
+      );
+    };
+
+    // Helper: upload a list of chunk indices using bounded parallel workers
+    const uploadChunkQueue = async (indicesToUpload: number[]) => {
+      if (indicesToUpload.length === 0) return;
+
+      // Always ensure chunk 0 is uploaded first so header/auth errors fail immediately
+      if (indicesToUpload.includes(0) && !uploadedChunks.has(0)) {
+        await uploadSingleChunkWithRetry(0);
+      }
+
+      const remaining = indicesToUpload.filter((idx) => !uploadedChunks.has(idx));
+      if (remaining.length === 0) return;
+
+      let cursor = 0;
+      let firstError: Error | null = null;
+
+      const workerCount = Math.min(PARALLEL_WORKERS, remaining.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (cursor < remaining.length && !firstError) {
+          const nextIdx = remaining[cursor++];
+          try {
+            await uploadSingleChunkWithRetry(nextIdx);
+          } catch (err) {
+            if (!firstError) {
+              firstError = err instanceof Error ? err : new Error(String(err));
+            }
+            return;
+          }
+        }
+      });
+
+      await Promise.all(workers);
+
+      if (firstError) {
+        throw firstError;
+      }
+    };
+
+    try {
+      // If resuming a previous session with partially uploaded chunks, sync with server status first
+      if (uploadedChunks.size > 0) {
+        refreshProgressUi(
+          `Resuming upload from chunk ${uploadedChunks.size + 1}/${totalChunks} (${uploadedChunks.size} chunks already uploaded)...`
+        );
+        try {
+          const statusRes = await fetch(
+            `/api/admin/upload?phase=status&storageKey=${encodeURIComponent(
+              storageKey
+            )}&totalChunks=${totalChunks}`,
+            {
+              method: 'GET',
+              headers: {
+                Authorization: `Bearer ${token}`,
+              },
+            }
+          );
+          if (statusRes.ok) {
+            const statusData = await statusRes.json();
+            if (statusData?.success && Array.isArray(statusData.uploadedChunks)) {
+              uploadedChunks.clear();
+              statusData.uploadedChunks.forEach((idx: number) => {
+                if (Number.isInteger(idx) && idx >= 0 && idx < totalChunks) {
+                  uploadedChunks.add(idx);
+                }
+              });
+            }
+          }
+        } catch {
+          // Proceed with client-side tracked uploadedChunks if status probe fails
+        }
+      }
+
+      refreshProgressUi();
+
+      const allIndices = Array.from({ length: totalChunks }, (_, i) => i);
+      const pendingIndices = allIndices.filter((i) => !uploadedChunks.has(i));
+
+      // Step 1: Upload all missing chunks
+      await uploadChunkQueue(pendingIndices);
+
+      // Verify client-side that every chunk 0..totalChunks-1 completed before calling finalize
+      if (uploadedChunks.size !== totalChunks) {
+        const missingLocal = allIndices.filter((i) => !uploadedChunks.has(i));
+        throw new Error(
+          `Cannot finalize APK: ${missingLocal.length} chunk(s) have not finished uploading yet.`
+        );
+      }
+
+      // Step 2: Finalize upload (with automatic repair if server reports any missing/corrupted chunks)
+      for (let finalizeAttempt = 1; finalizeAttempt <= 2; finalizeAttempt++) {
+        setUploadProgress(96);
+        setUploadStatusText(
+          `All ${totalChunks}/${totalChunks} chunks uploaded (${totalMbStr} MB). Verifying SHA-256 & AndroidManifest.xml on server...`
         );
 
-        const chunkText = await chunkRes.text();
-        let chunkData: any = {};
-        try {
-          chunkData = chunkText ? JSON.parse(chunkText) : {};
-        } catch {
-          // Ignore
-        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), FINALIZE_TIMEOUT_MS);
 
-        if (!chunkRes.ok || !chunkData.success) {
+        let finalizeRes: Response;
+        try {
+          finalizeRes = await fetch('/api/admin/upload?phase=finalize', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              storageKey,
+              fileName: selectedFile.name,
+              fileSize: totalBytes,
+              totalChunks,
+              sha256: extractedApk.sha256,
+            }),
+            signal: controller.signal,
+          });
+        } catch (fetchErr) {
+          clearTimeout(timer);
           throw new Error(
-            chunkData.error || `Failed to upload chunk ${chunkIndex + 1}/${totalChunks} (HTTP ${chunkRes.status})`
+            describeUploadFailure(
+              fetchErr,
+              'Finalizing APK upload',
+              uploadedChunks.size,
+              totalChunks
+            )
+          );
+        }
+        clearTimeout(timer);
+
+        if (finalizeRes.status === 401) {
+          onUnauthorized?.();
+          throw new Error(
+            'Unauthorized (HTTP 401): Your admin session expired. Please sign in again.'
           );
         }
 
-        completedChunks += 1;
-        setUploadProgress(Math.min(95, Math.round((completedChunks / totalChunks) * 95)));
+        const finalizeText = await finalizeRes.text();
+        let finalizeData: any = {};
+        try {
+          finalizeData = finalizeText ? JSON.parse(finalizeText) : {};
+        } catch {
+          throw new Error(
+            `Server returned an unexpected response while finalizing APK (HTTP ${finalizeRes.status}): ${
+              finalizeText.slice(0, 120).trim() || finalizeRes.statusText
+            }`
+          );
+        }
+
+        // If server verification detected any missing/corrupted chunks, re-upload ONLY those chunks and retry finalize once
+        if (
+          !finalizeRes.ok &&
+          finalizeData?.code === 'INCOMPLETE_OR_CORRUPTED_CHUNKS' &&
+          finalizeAttempt === 1
+        ) {
+          const repairIndices: number[] = [
+            ...(Array.isArray(finalizeData.missingChunks) ? finalizeData.missingChunks : []),
+            ...(Array.isArray(finalizeData.corruptedChunks) ? finalizeData.corruptedChunks : []),
+          ].filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < totalChunks);
+
+          if (repairIndices.length > 0) {
+            repairIndices.forEach((idx) => uploadedChunks.delete(idx));
+            refreshProgressUi(
+              `Re-uploading ${repairIndices.length} unverified chunk(s) reported by server...`
+            );
+            await uploadChunkQueue(repairIndices);
+            continue;
+          }
+        }
+
+        if (!finalizeRes.ok || !finalizeData.success) {
+          throw new Error(
+            finalizeData.error ||
+              `Failed to finalize APK upload (HTTP ${finalizeRes.status}).`
+          );
+        }
+
+        setUploadProgress(100);
+        setUploadedChunkCount(totalChunks);
+        setUploadStatusText(
+          `Verified ${totalChunks}/${totalChunks} chunks (${totalMbStr} MB) · SHA-256 matches.`
+        );
+        setUploadedDraft(finalizeData.draft);
+        uploadSessionRef.current = null;
+        fetchReleases();
+        return;
       }
-
-      // Finalize upload: server independently parses AndroidManifest.xml and saves the verified draft
-      const finalizeRes = await fetch('/api/admin/upload?phase=finalize', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          storageKey,
-          fileName: selectedFile.name,
-          fileSize: uint8.length,
-          totalChunks,
-          sha256: extractedApk.sha256,
-        }),
-      });
-
-      const finalizeText = await finalizeRes.text();
-      let finalizeData: any = {};
-      try {
-        finalizeData = finalizeText ? JSON.parse(finalizeText) : {};
-      } catch {
-        throw new Error('Unexpected server response when finalizing APK upload.');
-      }
-
-      if (!finalizeRes.ok || !finalizeData.success) {
-        throw new Error(finalizeData.error || 'Failed to finalize APK upload.');
-      }
-
-      setUploadProgress(100);
-      setUploadedDraft(finalizeData.draft);
-      fetchReleases();
     } catch (err: unknown) {
+      setUploadedChunkCount(uploadedChunks.size);
       setUploadError(err instanceof Error ? err.message : 'APK upload failed.');
     } finally {
+      uploadingRef.current = false;
       setUploading(false);
     }
   };
@@ -977,7 +1292,9 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
                 {!uploadedDraft && !validationError && (
                   <div className="pt-1 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
                     <span className="text-xs text-slate-400">
-                      Metadata verified. Upload the APK binary to stage a release draft.
+                      {uploadedChunkCount > 0 && uploadedChunkCount < totalChunkCount
+                        ? `${uploadedChunkCount} of ${totalChunkCount} chunks already uploaded. Resume to finish remaining chunks.`
+                        : 'Metadata verified. Upload the APK binary to stage a release draft.'}
                     </span>
                     <button
                       type="button"
@@ -985,7 +1302,13 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
                       disabled={uploading}
                       className="px-5 py-2.5 min-h-[42px] bg-teal-400 hover:bg-teal-300 text-slate-950 font-bold text-xs sm:text-sm rounded-xl transition-all cursor-pointer disabled:opacity-50 shrink-0"
                     >
-                      {uploading ? `Uploading Draft (${uploadProgress}%)...` : 'Upload & Stage Draft APK'}
+                      {uploading
+                        ? `Uploading Draft (${uploadProgress}%)...`
+                        : uploadedChunkCount > 0 && uploadedChunkCount < totalChunkCount
+                        ? `Resume Upload (${uploadedChunkCount}/${totalChunkCount} chunks)`
+                        : uploadError
+                        ? 'Retry Upload & Stage Draft APK'
+                        : 'Upload & Stage Draft APK'}
                     </button>
                   </div>
                 )}
@@ -994,9 +1317,12 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
 
             {uploading && (
               <div className="space-y-1.5">
-                <div className="flex justify-between text-xs text-slate-400">
-                  <span>Uploading APK chunks &amp; verifying AndroidManifest.xml on server...</span>
-                  <span className="font-mono font-bold text-teal-300">{uploadProgress}%</span>
+                <div className="flex justify-between gap-2 text-xs text-slate-400">
+                  <span>
+                    {uploadStatusText ||
+                      'Uploading APK chunks & verifying AndroidManifest.xml on server...'}
+                  </span>
+                  <span className="font-mono font-bold text-teal-300 shrink-0">{uploadProgress}%</span>
                 </div>
                 <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
                   <div
@@ -1008,9 +1334,11 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
             )}
 
             {uploadError && (
-              <div className="p-3.5 rounded-xl bg-red-950/40 border border-red-500/40 text-xs text-red-300 flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0 text-red-400" />
-                <span>{uploadError}</span>
+              <div className="p-3.5 rounded-xl bg-red-950/40 border border-red-500/40 text-xs text-red-300 flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0 text-red-400 mt-0.5" />
+                <div className="space-y-1 flex-1">
+                  <span className="block leading-relaxed">{uploadError}</span>
+                </div>
               </div>
             )}
           </div>

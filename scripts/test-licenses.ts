@@ -59,7 +59,10 @@ import {
   getReleaseById,
   deleteRelease,
   storeApkBuffer,
+  storeApkChunk,
   verifyStoredChunks,
+  verifyAndAssembleStoredChunks,
+  getUploadedChunkIndices,
   hasApkBinary,
   getApkBuffer,
   clearReleasesInMemoryCache,
@@ -1153,7 +1156,288 @@ async function runTests() {
     });
     assert.equal(regRes.statusCode, 200);
     assert.equal(regRes.json?.success, true);
-    console.log('  ✓ Passed Releases, APK binary chunks & FCM preservation checks.');
+
+    // 10b. Verify 512 KB chunk upload flow, missing middle chunk detection, truncated chunk rejection, and status resume
+    const threeChunkSize = APK_CHUNK_SIZE * 2 + 40960; // 3 chunks: 512 KB, 512 KB, 40 KB
+    const threeChunkApk = Buffer.alloc(threeChunkSize);
+    threeChunkApk[0] = 0x50;
+    threeChunkApk[1] = 0x4b;
+    threeChunkApk[2] = 0x03;
+    threeChunkApk[3] = 0x04;
+    crypto.randomFillSync(threeChunkApk, 4);
+
+    const chunkTestStorageKey = `${Date.now()}-zoya-chunk-resume-test.apk`;
+    const chunk0 = threeChunkApk.subarray(0, APK_CHUNK_SIZE);
+    const chunk1 = threeChunkApk.subarray(APK_CHUNK_SIZE, APK_CHUNK_SIZE * 2);
+    const chunk2 = threeChunkApk.subarray(APK_CHUNK_SIZE * 2);
+
+    // Upload chunk 0 and chunk 2 via API (intentionally skip middle chunk 1 first)
+    const uploadChunk0Res = await invokeHandler({
+      method: 'POST',
+      url: `/api/admin/upload?phase=chunk&storageKey=${encodeURIComponent(chunkTestStorageKey)}&index=0&totalChunks=3&expectedSize=${chunk0.length}`,
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: chunk0,
+    });
+    assert.equal(uploadChunk0Res.statusCode, 200);
+    assert.equal(uploadChunk0Res.json?.size, APK_CHUNK_SIZE);
+
+    // Verify truncated chunk payload is rejected before storing
+    const truncatedChunk1Res = await invokeHandler({
+      method: 'POST',
+      url: `/api/admin/upload?phase=chunk&storageKey=${encodeURIComponent(chunkTestStorageKey)}&index=1&totalChunks=3&expectedSize=${APK_CHUNK_SIZE}`,
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: chunk1.subarray(0, 1024), // Only 1 KB instead of 512 KB
+    });
+    assert.equal(truncatedChunk1Res.statusCode, 400, 'Truncated non-final chunk must be rejected with HTTP 400');
+
+    const uploadChunk2Res = await invokeHandler({
+      method: 'POST',
+      url: `/api/admin/upload?phase=chunk&storageKey=${encodeURIComponent(chunkTestStorageKey)}&index=2&totalChunks=3&expectedSize=${chunk2.length}`,
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: chunk2,
+    });
+    assert.equal(uploadChunk2Res.statusCode, 200);
+    assert.equal(uploadChunk2Res.json?.size, chunk2.length);
+
+    // Query status endpoint: should report [0, 2] uploaded, missing chunk 1
+    const statusBeforeChunk1 = await invokeHandler({
+      method: 'GET',
+      url: `/api/admin/upload?phase=status&storageKey=${encodeURIComponent(chunkTestStorageKey)}&totalChunks=3`,
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(statusBeforeChunk1.statusCode, 200);
+    assert.deepEqual(statusBeforeChunk1.json?.uploadedChunks, [0, 2]);
+
+    // Attempting finalize while middle chunk 1 is missing MUST fail with INCOMPLETE_OR_CORRUPTED_CHUNKS and list missingChunks: [1]
+    const prematureFinalizeRes = await invokeHandler({
+      method: 'POST',
+      url: '/api/admin/upload?phase=finalize',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: {
+        storageKey: chunkTestStorageKey,
+        fileName: 'zoya-chunk-resume-test.apk',
+        fileSize: threeChunkSize,
+        totalChunks: 3,
+      },
+    });
+    assert.equal(prematureFinalizeRes.statusCode, 400);
+    assert.equal(prematureFinalizeRes.json?.code, 'INCOMPLETE_OR_CORRUPTED_CHUNKS');
+    assert.deepEqual(prematureFinalizeRes.json?.missingChunks, [1]);
+
+    // Now upload ONLY the missing middle chunk 1 (without re-uploading chunk 0 or chunk 2)
+    const uploadChunk1Res = await invokeHandler({
+      method: 'POST',
+      url: `/api/admin/upload?phase=chunk&storageKey=${encodeURIComponent(chunkTestStorageKey)}&index=1&totalChunks=3&expectedSize=${chunk1.length}`,
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: chunk1,
+    });
+    assert.equal(uploadChunk1Res.statusCode, 200);
+
+    // Verify all 3 chunks now assemble identically to the original buffer
+    const verifyReport = await verifyAndAssembleStoredChunks(chunkTestStorageKey, 3, threeChunkSize);
+    assert.equal(verifyReport.verified, true);
+    assert.equal(verifyReport.actualTotalSize, threeChunkSize);
+    assert.ok(verifyReport.apkBuffer && verifyReport.apkBuffer.equals(threeChunkApk));
+
+    // 10c. Full 27.49 MB (55-chunk) End-to-End Upload & Finalize Test (3-worker concurrency, exact size, SHA-256 & AXML parsing)
+    const buildMinimalAxmlManifest = (pkgName: string, verName: string, verCode: number): Buffer => {
+      // Strings: [0]="manifest", [1]="package", [2]="versionCode", [3]="versionName", [4]=pkgName, [5]=verName, [6]="uses-sdk", [7]="minSdkVersion", [8]="targetSdkVersion"
+      const strs = [
+        'manifest',
+        'package',
+        'versionCode',
+        'versionName',
+        pkgName,
+        verName,
+        'uses-sdk',
+        'minSdkVersion',
+        'targetSdkVersion',
+      ];
+      const encodedStrs = strs.map((s) => {
+        const u16 = Buffer.from(s, 'utf16le');
+        const lenBuf = Buffer.alloc(2);
+        lenBuf.writeUInt16LE(s.length, 0);
+        return Buffer.concat([lenBuf, u16, Buffer.from([0, 0])]);
+      });
+      const offsetsBuf = Buffer.alloc(strs.length * 4);
+      let runningOffset = 0;
+      for (let i = 0; i < encodedStrs.length; i++) {
+        offsetsBuf.writeUInt32LE(runningOffset, i * 4);
+        runningOffset += encodedStrs[i].length;
+      }
+      const rawPoolData = Buffer.concat(encodedStrs);
+      const padLen = (4 - (rawPoolData.length % 4)) % 4;
+      const poolData = Buffer.concat([rawPoolData, Buffer.alloc(padLen)]);
+      const spHeaderSize = 28;
+      const stringsStart = spHeaderSize + offsetsBuf.length;
+      const spChunkSize = stringsStart + poolData.length;
+      const spHeader = Buffer.alloc(spHeaderSize);
+      spHeader.writeUInt16LE(0x0001, 0); // RES_STRING_POOL_TYPE
+      spHeader.writeUInt16LE(spHeaderSize, 2);
+      spHeader.writeUInt32LE(spChunkSize, 4);
+      spHeader.writeUInt32LE(strs.length, 8);
+      spHeader.writeUInt32LE(0, 12);
+      spHeader.writeUInt32LE(0, 16); // UTF-16
+      spHeader.writeUInt32LE(stringsStart, 20);
+      spHeader.writeUInt32LE(0, 24);
+      const stringPoolChunk = Buffer.concat([spHeader, offsetsBuf, poolData]);
+
+      const makeStartElement = (
+        elemNameIdx: number,
+        attrs: Array<{ nameIdx: number; rawValIdx: number; dataType: number; dataVal: number }>
+      ): Buffer => {
+        const headerAndExtSize = 36;
+        const attrSize = 20;
+        const chunkSize = headerAndExtSize + attrs.length * attrSize;
+        const buf = Buffer.alloc(chunkSize);
+        buf.writeUInt16LE(0x0102, 0); // RES_XML_START_ELEMENT_TYPE
+        buf.writeUInt16LE(16, 2);
+        buf.writeUInt32LE(chunkSize, 4);
+        buf.writeUInt32LE(1, 8);
+        buf.writeInt32LE(-1, 12);
+        buf.writeInt32LE(-1, 16); // ns
+        buf.writeInt32LE(elemNameIdx, 20); // name
+        buf.writeUInt16LE(20, 24); // attrStart (relative to offset+16 -> 36)
+        buf.writeUInt16LE(20, 26); // attrSize
+        buf.writeUInt16LE(attrs.length, 28); // attrCount
+        attrs.forEach((a, i) => {
+          const aOff = 36 + i * 20;
+          buf.writeInt32LE(-1, aOff); // ns
+          buf.writeInt32LE(a.nameIdx, aOff + 4);
+          buf.writeInt32LE(a.rawValIdx, aOff + 8);
+          buf.writeUInt16LE(8, aOff + 12);
+          buf[aOff + 14] = 0;
+          buf[aOff + 15] = a.dataType;
+          buf.writeInt32LE(a.dataVal, aOff + 16);
+        });
+        return buf;
+      };
+
+      const manifestElem = makeStartElement(0, [
+        { nameIdx: 1, rawValIdx: 4, dataType: 0x03, dataVal: 4 },
+        { nameIdx: 2, rawValIdx: -1, dataType: 0x10, dataVal: verCode },
+        { nameIdx: 3, rawValIdx: 5, dataType: 0x03, dataVal: 5 },
+      ]);
+      const usesSdkElem = makeStartElement(6, [
+        { nameIdx: 7, rawValIdx: -1, dataType: 0x10, dataVal: 26 },
+        { nameIdx: 8, rawValIdx: -1, dataType: 0x10, dataVal: 34 },
+      ]);
+
+      const totalSize = 8 + stringPoolChunk.length + manifestElem.length + usesSdkElem.length;
+      const xmlHeader = Buffer.alloc(8);
+      xmlHeader.writeUInt16LE(0x0003, 0); // RES_XML_TYPE
+      xmlHeader.writeUInt16LE(8, 2);
+      xmlHeader.writeUInt32LE(totalSize, 4);
+      return Buffer.concat([xmlHeader, stringPoolChunk, manifestElem, usesSdkElem]);
+    };
+
+    const axmlBytes = buildMinimalAxmlManifest('com.riyajul.zoya', '2.6.0-e2e', 260);
+    const entryNameBuf = Buffer.from('AndroidManifest.xml', 'utf8');
+    const localFileHeader = Buffer.alloc(30);
+    localFileHeader.writeUInt32LE(0x04034b50, 0); // PK\x03\x04
+    localFileHeader.writeUInt16LE(20, 4);
+    localFileHeader.writeUInt16LE(0, 6);
+    localFileHeader.writeUInt16LE(0, 8); // stored (uncompressed)
+    localFileHeader.writeUInt32LE(axmlBytes.length, 18); // compressedSize
+    localFileHeader.writeUInt32LE(axmlBytes.length, 22); // uncompressedSize
+    localFileHeader.writeUInt16LE(entryNameBuf.length, 26); // fileNameLen
+    localFileHeader.writeUInt16LE(0, 28); // extraLen
+
+    // Exact 27.49 MB size: 28,825,190 bytes -> ceil(28825190 / 524288) = 55 chunks
+    const target2749MbBytes = 28825190;
+    const expected55Chunks = Math.ceil(target2749MbBytes / APK_CHUNK_SIZE);
+    assert.equal(expected55Chunks, 55, '27.49 MB APK must split into exactly 55 chunks of 512 KB');
+
+    const full2749MbApk = Buffer.alloc(target2749MbBytes, 0x41);
+    const prefix = Buffer.concat([localFileHeader, entryNameBuf, axmlBytes]);
+    prefix.copy(full2749MbApk, 0);
+    // Add deterministic pattern across all 55 chunks so any out-of-order or missing chunk alters SHA-256
+    for (let c = 0; c < expected55Chunks; c++) {
+      const markerOffset = Math.max(prefix.length + 16, c * APK_CHUNK_SIZE + 8);
+      if (markerOffset + 4 <= full2749MbApk.length) {
+        full2749MbApk.writeUInt32LE(0xa5a50000 + c, markerOffset);
+      }
+    }
+
+    const expected2749MbSha256 = crypto.createHash('sha256').update(full2749MbApk).digest('hex');
+    const storageKey55 = `${Date.now()}-zoya-27-49mb-55chunks.apk`;
+
+    // Upload 54 of the 55 chunks using a 3-worker pool (intentionally omit chunk #27 first to test resume)
+    const initialIndices54 = Array.from({ length: expected55Chunks }, (_, i) => i).filter((i) => i !== 27);
+    let cursor54 = 0;
+    const workers3 = Array.from({ length: 3 }, async () => {
+      while (cursor54 < initialIndices54.length) {
+        const idx = initialIndices54[cursor54++];
+        const start = idx * APK_CHUNK_SIZE;
+        const end = Math.min(start + APK_CHUNK_SIZE, full2749MbApk.length);
+        const slice = full2749MbApk.subarray(start, end);
+        const res = await invokeHandler({
+          method: 'POST',
+          url: `/api/admin/upload?phase=chunk&storageKey=${encodeURIComponent(storageKey55)}&index=${idx}&totalChunks=${expected55Chunks}&expectedSize=${slice.length}`,
+          headers: { Authorization: `Bearer ${adminToken}` },
+          body: slice,
+        });
+        assert.equal(res.statusCode, 200, `Chunk ${idx + 1}/55 upload must succeed`);
+        assert.equal(res.json?.size, slice.length);
+      }
+    });
+    await Promise.all(workers3);
+
+    // Finalize with chunk #27 missing must fail and report missingChunks: [27] without deleting the 54 uploaded chunks
+    const finalizeMissing27 = await invokeHandler({
+      method: 'POST',
+      url: '/api/admin/upload?phase=finalize',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: {
+        storageKey: storageKey55,
+        fileName: 'zoya-27-49mb-55chunks.apk',
+        fileSize: target2749MbBytes,
+        totalChunks: expected55Chunks,
+        sha256: expected2749MbSha256,
+      },
+    });
+    assert.equal(finalizeMissing27.statusCode, 400);
+    assert.equal(finalizeMissing27.json?.code, 'INCOMPLETE_OR_CORRUPTED_CHUNKS');
+    assert.deepEqual(finalizeMissing27.json?.missingChunks, [27]);
+
+    // Upload ONLY missing chunk #27 (resume without re-uploading the other 54 chunks)
+    const slice27 = full2749MbApk.subarray(27 * APK_CHUNK_SIZE, 28 * APK_CHUNK_SIZE);
+    const upload27Res = await invokeHandler({
+      method: 'POST',
+      url: `/api/admin/upload?phase=chunk&storageKey=${encodeURIComponent(storageKey55)}&index=27&totalChunks=${expected55Chunks}&expectedSize=${slice27.length}`,
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: slice27,
+    });
+    assert.equal(upload27Res.statusCode, 200);
+
+    // Finalize all 55 chunks: must verify all 55 chunks, exact 28,825,190 byte size, exact SHA-256, and AXML metadata
+    const finalize55Success = await invokeHandler({
+      method: 'POST',
+      url: '/api/admin/upload?phase=finalize',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: {
+        storageKey: storageKey55,
+        fileName: 'zoya-27-49mb-55chunks.apk',
+        fileSize: target2749MbBytes,
+        totalChunks: expected55Chunks,
+        sha256: expected2749MbSha256,
+      },
+    });
+    assert.equal(finalize55Success.statusCode, 201, 'Finalize after all 55 chunks must succeed with HTTP 201');
+    assert.equal(finalize55Success.json?.success, true);
+    assert.equal(finalize55Success.json?.draft?.chunkCount, 55);
+    assert.equal(finalize55Success.json?.draft?.fileSize, target2749MbBytes);
+    assert.equal(finalize55Success.json?.draft?.sha256, expected2749MbSha256);
+    assert.equal(finalize55Success.json?.draft?.versionName, '2.6.0-e2e');
+    assert.equal(finalize55Success.json?.draft?.versionCode, 260);
+    assert.equal(finalize55Success.json?.draft?.binaryVerified, true);
+
+    // Re-fetch assembled 27.49 MB buffer from storage and confirm byte-for-byte identity
+    const reassembled55 = await getApkBuffer(storageKey55, `apk_chunks/${storageKey55}`, 55);
+    assert.ok(reassembled55 && reassembled55.equals(full2749MbApk), 'Reassembled 55-chunk APK must match byte-for-byte');
+    await deleteRelease(finalize55Success.json.draft.id);
+
+    console.log('  ✓ Passed Releases, 55-chunk (27.49 MB) E2E upload, 3-worker resume, SHA-256 & FCM preservation checks.');
 
     // ---------------------------------------------------------
     // 11. PERMANENT LICENSE KEY VISIBILITY & AES-256-GCM AUTHENTICATED ENCRYPTION

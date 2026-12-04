@@ -320,6 +320,18 @@ export async function deleteRelease(id: string): Promise<boolean> {
 // PERSISTENT APK BINARY CHUNK OPERATIONS (FIRESTORE + STORAGE)
 // ----------------------------------------------------
 
+// Number of Firestore chunk reads to execute concurrently during finalize/reassembly
+const CHUNK_READ_BATCH_SIZE = 10;
+
+export interface ChunkVerificationReport {
+  verified: boolean;
+  missingChunks: number[];
+  corruptedChunks: number[];
+  actualTotalSize: number;
+  reason?: string;
+  apkBuffer?: Buffer;
+}
+
 /**
  * Stores a single binary chunk (<= 512 KB) in Cloud Firestore `apk_chunks`.
  */
@@ -327,55 +339,251 @@ export async function storeApkChunk(
   storageKey: string,
   index: number,
   totalChunks: number,
-  chunkBuffer: Buffer
+  chunkBuffer: Buffer,
+  expectedSize?: number,
+  expectedChunkSha256?: string
 ): Promise<void> {
   if (!storageKey) {
     throw new Error('storageKey is required for chunk storage.');
   }
+  if (!Number.isInteger(index) || index < 0 || !Number.isInteger(totalChunks) || totalChunks <= 0 || index >= totalChunks) {
+    throw new Error(`Invalid chunk coordinates: index=${index}, totalChunks=${totalChunks}.`);
+  }
+  if (!chunkBuffer || chunkBuffer.length === 0) {
+    throw new Error(`Chunk ${index + 1}/${totalChunks} is empty.`);
+  }
+  if (chunkBuffer.length > APK_CHUNK_SIZE) {
+    throw new Error(
+      `Chunk ${index + 1}/${totalChunks} size (${chunkBuffer.length} bytes) exceeds the 512 KB (${APK_CHUNK_SIZE} bytes) chunk architecture limit.`
+    );
+  }
+  if (index < totalChunks - 1 && chunkBuffer.length !== APK_CHUNK_SIZE) {
+    throw new Error(
+      `Non-final chunk ${index + 1}/${totalChunks} must be exactly ${APK_CHUNK_SIZE} bytes (received ${chunkBuffer.length} bytes).`
+    );
+  }
+  if (typeof expectedSize === 'number' && Number.isFinite(expectedSize) && expectedSize > 0) {
+    if (chunkBuffer.length !== expectedSize) {
+      throw new Error(
+        `Chunk ${index + 1}/${totalChunks} truncated in transit: expected ${expectedSize} bytes, received ${chunkBuffer.length} bytes.`
+      );
+    }
+  }
+  if (expectedChunkSha256) {
+    const actualSha256 = crypto.createHash('sha256').update(chunkBuffer).digest('hex').toLowerCase();
+    if (actualSha256 !== expectedChunkSha256.trim().toLowerCase()) {
+      throw new Error(
+        `Chunk ${index + 1}/${totalChunks} SHA-256 mismatch: data corrupted in transit.`
+      );
+    }
+  }
   if (index === 0 && !isValidApkHeader(chunkBuffer)) {
     throw new Error('Invalid APK file: Header does not match Android Package / ZIP format (magic bytes PK\\x03\\x04).');
   }
-  if (chunkBuffer.length > 900000) {
-    throw new Error(`Chunk size (${chunkBuffer.length} bytes) exceeds safe Firestore document limit.`);
-  }
 
   const binarySlice = Buffer.from(chunkBuffer.buffer, chunkBuffer.byteOffset, chunkBuffer.byteLength);
+  const chunkSha256 = crypto.createHash('sha256').update(binarySlice).digest('hex');
+
   await serverSetDocumentById('apk_chunks', `${storageKey}_chunk_${index}`, {
     storageKey,
     index,
     totalChunks,
-    size: chunkBuffer.length,
+    size: binarySlice.length,
+    sha256: chunkSha256,
     data: binarySlice,
     createdAt: new Date().toISOString(),
   });
 }
 
 /**
- * Verifies that all expected chunks (or chunk 0 and last chunk) exist in Cloud Firestore.
+ * Queries which chunk indices (0..totalChunks-1) are already stored and valid in Cloud Firestore.
+ * Used to safely resume interrupted uploads without re-uploading completed chunks.
+ */
+export async function getUploadedChunkIndices(
+  storageKey: string,
+  totalChunks: number
+): Promise<number[]> {
+  if (!storageKey || !Number.isInteger(totalChunks) || totalChunks <= 0) {
+    return [];
+  }
+  const uploaded: number[] = [];
+  for (let batchStart = 0; batchStart < totalChunks; batchStart += CHUNK_READ_BATCH_SIZE) {
+    const batchEnd = Math.min(batchStart + CHUNK_READ_BATCH_SIZE, totalChunks);
+    const indices = Array.from({ length: batchEnd - batchStart }, (_, i) => batchStart + i);
+    const snaps = await Promise.all(
+      indices.map((idx) => serverGetDocumentById('apk_chunks', `${storageKey}_chunk_${idx}`))
+    );
+    for (let k = 0; k < snaps.length; k++) {
+      const idx = indices[k];
+      const snap = snaps[k];
+      if (!snap.exists || !snap.data) continue;
+      if (typeof snap.data.totalChunks === 'number' && snap.data.totalChunks !== totalChunks) continue;
+      if (typeof snap.data.index === 'number' && snap.data.index !== idx) continue;
+      if (typeof snap.data.storageKey === 'string' && snap.data.storageKey !== storageKey) continue;
+      const buf = extractBinaryBuffer(snap.data.data);
+      if (!buf || buf.length === 0 || buf.length > APK_CHUNK_SIZE) continue;
+      if (idx < totalChunks - 1 && buf.length !== APK_CHUNK_SIZE) continue;
+      if (typeof snap.data.size === 'number' && snap.data.size !== buf.length) continue;
+      if (idx === 0 && !isValidApkHeader(buf)) continue;
+      uploaded.push(idx);
+    }
+  }
+  return uploaded;
+}
+
+/**
+ * Verifies every chunk (0..totalChunks-1) in controlled batches and reassembles the full APK buffer.
+ * Ensures no missing, out-of-order, or truncated chunks can pass finalize.
+ */
+export async function verifyAndAssembleStoredChunks(
+  storageKey: string,
+  totalChunks: number,
+  expectedFileSize?: number
+): Promise<ChunkVerificationReport> {
+  if (!storageKey || !Number.isInteger(totalChunks) || totalChunks <= 0) {
+    return {
+      verified: false,
+      missingChunks: [],
+      corruptedChunks: [],
+      actualTotalSize: 0,
+      reason: 'Invalid storageKey or totalChunks parameter.',
+    };
+  }
+
+  const missingChunks: number[] = [];
+  const corruptedChunks: number[] = [];
+  const chunkBuffers: Buffer[] = new Array(totalChunks);
+  let actualTotalSize = 0;
+
+  try {
+    for (let batchStart = 0; batchStart < totalChunks; batchStart += CHUNK_READ_BATCH_SIZE) {
+      const batchEnd = Math.min(batchStart + CHUNK_READ_BATCH_SIZE, totalChunks);
+      const indices = Array.from({ length: batchEnd - batchStart }, (_, i) => batchStart + i);
+      const snaps = await Promise.all(
+        indices.map((idx) => serverGetDocumentById('apk_chunks', `${storageKey}_chunk_${idx}`))
+      );
+
+      for (let k = 0; k < snaps.length; k++) {
+        const idx = indices[k];
+        const snap = snaps[k];
+        if (!snap.exists || !snap.data) {
+          missingChunks.push(idx);
+          continue;
+        }
+        if (
+          (typeof snap.data.totalChunks === 'number' && snap.data.totalChunks !== totalChunks) ||
+          (typeof snap.data.index === 'number' && snap.data.index !== idx) ||
+          (typeof snap.data.storageKey === 'string' && snap.data.storageKey !== storageKey)
+        ) {
+          corruptedChunks.push(idx);
+          continue;
+        }
+        const buf = extractBinaryBuffer(snap.data.data);
+        if (!buf || buf.length === 0 || buf.length > APK_CHUNK_SIZE) {
+          corruptedChunks.push(idx);
+          continue;
+        }
+        if (idx < totalChunks - 1 && buf.length !== APK_CHUNK_SIZE) {
+          corruptedChunks.push(idx);
+          continue;
+        }
+        if (typeof snap.data.size === 'number' && snap.data.size !== buf.length) {
+          corruptedChunks.push(idx);
+          continue;
+        }
+        if (typeof snap.data.sha256 === 'string' && snap.data.sha256.length === 64) {
+          const actualChunkSha = crypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
+          if (actualChunkSha !== snap.data.sha256.toLowerCase()) {
+            corruptedChunks.push(idx);
+            continue;
+          }
+        }
+        if (idx === 0 && !isValidApkHeader(buf)) {
+          corruptedChunks.push(idx);
+          continue;
+        }
+        chunkBuffers[idx] = buf;
+        actualTotalSize += buf.length;
+      }
+    }
+
+    if (missingChunks.length > 0 || corruptedChunks.length > 0) {
+      const details: string[] = [];
+      if (missingChunks.length > 0) {
+        details.push(`missing chunk indices [${missingChunks.slice(0, 10).join(', ')}${missingChunks.length > 10 ? '...' : ''}]`);
+      }
+      if (corruptedChunks.length > 0) {
+        details.push(`corrupted chunk indices [${corruptedChunks.slice(0, 10).join(', ')}${corruptedChunks.length > 10 ? '...' : ''}]`);
+      }
+      return {
+        verified: false,
+        missingChunks,
+        corruptedChunks,
+        actualTotalSize,
+        reason: `APK chunk verification failed (${details.join('; ')}).`,
+      };
+    }
+
+    if (typeof expectedFileSize === 'number' && expectedFileSize > 0 && actualTotalSize !== expectedFileSize) {
+      return {
+        verified: false,
+        missingChunks: [],
+        corruptedChunks: [],
+        actualTotalSize,
+        reason: `Assembled APK size (${actualTotalSize} bytes) does not match expected file size (${expectedFileSize} bytes).`,
+      };
+    }
+
+    const fullBuffer = Buffer.concat(chunkBuffers, actualTotalSize);
+    if (!isValidApkHeader(fullBuffer)) {
+      return {
+        verified: false,
+        missingChunks: [],
+        corruptedChunks: [0],
+        actualTotalSize,
+        reason: 'Reassembled APK header does not match Android Package / ZIP format.',
+      };
+    }
+
+    // Cache locally for current process/invocation
+    try {
+      ensureDataDirs();
+      const { apksDir } = getStoragePaths();
+      const localPath = path.join(apksDir, storageKey);
+      fs.writeFileSync(localPath, fullBuffer);
+    } catch {
+      // Ignore local cache write notice on read-only/ephemeral FS
+    }
+
+    return {
+      verified: true,
+      missingChunks: [],
+      corruptedChunks: [],
+      actualTotalSize,
+      apkBuffer: fullBuffer,
+    };
+  } catch (err) {
+    console.error('Error verifying and assembling stored APK chunks:', err);
+    return {
+      verified: false,
+      missingChunks,
+      corruptedChunks,
+      actualTotalSize,
+      reason: err instanceof Error ? err.message : 'Unexpected Firestore error while verifying APK chunks.',
+    };
+  }
+}
+
+/**
+ * Verifies that all expected chunks (0..totalChunks-1) exist and are intact in Cloud Firestore.
  */
 export async function verifyStoredChunks(
   storageKey: string,
-  totalChunks: number
+  totalChunks: number,
+  expectedFileSize?: number
 ): Promise<boolean> {
-  if (!storageKey || totalChunks <= 0) return false;
-  try {
-    const firstSnap = await serverGetDocumentById('apk_chunks', `${storageKey}_chunk_0`);
-    if (!firstSnap.exists || !firstSnap.data) return false;
-    const firstBytes = extractBinaryBuffer(firstSnap.data.data);
-    if (!firstBytes || !isValidApkHeader(firstBytes)) return false;
-
-    if (totalChunks > 1) {
-      const lastSnap = await serverGetDocumentById(
-        'apk_chunks',
-        `${storageKey}_chunk_${totalChunks - 1}`
-      );
-      if (!lastSnap.exists) return false;
-    }
-    return true;
-  } catch (err) {
-    console.error('Error verifying stored APK chunks:', err);
-    return false;
-  }
+  const report = await verifyAndAssembleStoredChunks(storageKey, totalChunks, expectedFileSize);
+  return report.verified;
 }
 
 /**
@@ -469,8 +677,8 @@ export async function storeApkBuffer(
 
 /**
  * Retrieves APK binary buffer persistently across Vercel serverless invocations.
- * Checks local cache first, then reassembles binary chunks from Cloud Firestore `apk_chunks`,
- * then falls back to Firebase Cloud Storage if configured.
+ * Checks local cache first, then reassembles binary chunks from Cloud Firestore `apk_chunks`
+ * in controlled concurrent batches.
  */
 export async function getApkBuffer(
   storageKey: string,
@@ -510,65 +718,18 @@ export async function getApkBuffer(
   // 2. Download permanently from Cloud Firestore `apk_chunks` across separate Vercel Lambdas
   try {
     let total = chunkCount && chunkCount > 0 ? chunkCount : 0;
-    let chunk0Buffer: Buffer | null = null;
 
     if (!total) {
       const snap0 = await serverGetDocumentById('apk_chunks', `${storageKey}_chunk_0`);
       if (snap0.exists && snap0.data) {
-        const bytes0 = extractBinaryBuffer(snap0.data.data);
-        if (bytes0) {
-          total = Number(snap0.data.totalChunks) || 1;
-          chunk0Buffer = bytes0;
-        }
+        total = Number(snap0.data.totalChunks) || 1;
       }
     }
 
     if (total > 0) {
-      const chunkBuffers: Buffer[] = new Array(total);
-      const startIndex = chunk0Buffer ? 1 : 0;
-      if (chunk0Buffer) {
-        chunkBuffers[0] = chunk0Buffer;
-      }
-
-      if (startIndex < total) {
-        const indices = Array.from({ length: total - startIndex }, (_, idx) => idx + startIndex);
-        const snaps = await Promise.all(
-          indices.map((idx) => serverGetDocumentById('apk_chunks', `${storageKey}_chunk_${idx}`))
-        );
-
-        let allFound = true;
-        for (let k = 0; k < snaps.length; k++) {
-          const snap = snaps[k];
-          if (!snap.exists || !snap.data) {
-            allFound = false;
-            break;
-          }
-          const buf = extractBinaryBuffer(snap.data.data);
-          if (!buf) {
-            allFound = false;
-            break;
-          }
-          chunkBuffers[indices[k]] = buf;
-        }
-
-        if (allFound) {
-          const fullBuffer = Buffer.concat(chunkBuffers);
-          if (isValidApkHeader(fullBuffer)) {
-            try {
-              fs.writeFileSync(localPath, fullBuffer);
-            } catch {
-              // Ignore local cache write error
-            }
-            return fullBuffer;
-          }
-        }
-      } else if (chunk0Buffer && isValidApkHeader(chunk0Buffer)) {
-        try {
-          fs.writeFileSync(localPath, chunk0Buffer);
-        } catch {
-          // Ignore
-        }
-        return chunk0Buffer;
+      const report = await verifyAndAssembleStoredChunks(storageKey, total);
+      if (report.verified && report.apkBuffer) {
+        return report.apkBuffer;
       }
     }
   } catch (err) {

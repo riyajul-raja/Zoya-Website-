@@ -11,10 +11,13 @@ import {
   storeApkBuffer,
   storeApkChunk,
   verifyStoredChunks,
+  verifyAndAssembleStoredChunks,
+  getUploadedChunkIndices,
   hasApkBinary,
   getApkBuffer,
   formatBytes,
   isValidApkHeader,
+  APK_CHUNK_SIZE,
   ReleaseMetadata,
   ReleaseManifest,
 } from './storage';
@@ -266,9 +269,9 @@ async function readBinaryBody(req: IncomingMessage): Promise<Buffer> {
     const timer = setTimeout(() => {
       if (!done) {
         done = true;
-        resolve(Buffer.concat(chunks));
+        reject(new Error('Binary upload stream timed out while reading request body.'));
       }
-    }, 30000);
+    }, 25000);
 
     req.on('data', (chunk: Buffer) => {
       totalSize += chunk.length;
@@ -1442,33 +1445,120 @@ export async function handleApiRequest(
         return true;
       }
 
+      // GET /api/admin/upload?phase=status — inspect already-uploaded chunks for safe resume
+      if (pathname === '/api/admin/upload' && method === 'GET') {
+        const phase = parsedUrl.searchParams.get('phase');
+        if (phase === 'status') {
+          const storageKey = (parsedUrl.searchParams.get('storageKey') || '').trim();
+          const totalChunks = Number(parsedUrl.searchParams.get('totalChunks'));
+          if (!storageKey || !Number.isInteger(totalChunks) || totalChunks <= 0) {
+            sendError(res, 400, 'Invalid status parameters for APK chunk inspection.');
+            return true;
+          }
+          const uploadedChunks = await getUploadedChunkIndices(storageKey, totalChunks);
+          sendJson(res, 200, {
+            success: true,
+            storageKey,
+            totalChunks,
+            uploadedChunks,
+          });
+          return true;
+        }
+      }
+
       // POST /api/admin/upload
       if (pathname === '/api/admin/upload' && method === 'POST') {
         const phase = parsedUrl.searchParams.get('phase');
 
-        // Mode 1: Chunked binary upload (for reliable serverless uploads of any size)
+        // Mode 1: Chunked binary upload (512 KB chunks for reliable serverless uploads)
         if (phase === 'chunk') {
           const storageKey = (parsedUrl.searchParams.get('storageKey') || '').trim();
           const index = Number(parsedUrl.searchParams.get('index'));
           const totalChunks = Number(parsedUrl.searchParams.get('totalChunks'));
+          const expectedSizeParam = parsedUrl.searchParams.get('expectedSize');
+          const expectedSize =
+            expectedSizeParam !== null && expectedSizeParam.trim() !== ''
+              ? Number(expectedSizeParam)
+              : undefined;
+          const expectedChunkSha256 = (
+            parsedUrl.searchParams.get('chunkSha256') ||
+            (typeof req.headers['x-chunk-sha256'] === 'string' ? req.headers['x-chunk-sha256'] : '') ||
+            ''
+          ).trim();
 
-          if (!storageKey || isNaN(index) || index < 0 || isNaN(totalChunks) || totalChunks <= 0) {
-            sendError(res, 400, 'Invalid chunk parameters.');
+          if (
+            !storageKey ||
+            !Number.isInteger(index) ||
+            index < 0 ||
+            !Number.isInteger(totalChunks) ||
+            totalChunks <= 0 ||
+            index >= totalChunks
+          ) {
+            sendError(res, 400, `Invalid chunk parameters (index=${index}, totalChunks=${totalChunks}).`);
             return true;
           }
 
-          const chunkBuffer = await readBinaryBody(req);
+          if (
+            expectedSize !== undefined &&
+            (!Number.isInteger(expectedSize) || expectedSize <= 0 || expectedSize > APK_CHUNK_SIZE)
+          ) {
+            sendError(
+              res,
+              400,
+              `Invalid expectedSize (${expectedSizeParam}) for chunk ${index + 1}/${totalChunks}. Maximum chunk size is ${APK_CHUNK_SIZE} bytes.`
+            );
+            return true;
+          }
+
+          let chunkBuffer: Buffer;
+          try {
+            chunkBuffer = await readBinaryBody(req);
+          } catch (streamErr) {
+            sendError(
+              res,
+              408,
+              streamErr instanceof Error
+                ? `Chunk ${index + 1}/${totalChunks} read error: ${streamErr.message}`
+                : `Chunk ${index + 1}/${totalChunks} binary stream failed.`
+            );
+            return true;
+          }
+
           if (!chunkBuffer || chunkBuffer.length === 0) {
-            sendError(res, 400, 'Empty chunk payload.');
+            sendError(res, 400, `Empty chunk payload received for chunk ${index + 1}/${totalChunks}.`);
             return true;
           }
 
-          await storeApkChunk(storageKey, index, totalChunks, chunkBuffer);
-          sendJson(res, 200, { success: true, index, size: chunkBuffer.length });
+          try {
+            await storeApkChunk(
+              storageKey,
+              index,
+              totalChunks,
+              chunkBuffer,
+              expectedSize,
+              expectedChunkSha256 || undefined
+            );
+          } catch (storeErr) {
+            sendError(
+              res,
+              400,
+              storeErr instanceof Error
+                ? storeErr.message
+                : `Failed to store chunk ${index + 1}/${totalChunks}.`
+            );
+            return true;
+          }
+
+          sendJson(res, 200, {
+            success: true,
+            index,
+            totalChunks,
+            size: chunkBuffer.length,
+          });
           return true;
         }
 
-        // Mode 2: Finalize chunked upload, inspect APK metadata, validate package & version, and create draft record
+        // Mode 2: Finalize chunked upload, verify ALL chunks & checksum, inspect APK metadata, and create draft record
         if (phase === 'finalize') {
           const body = await parseJsonBody<{
             storageKey: string;
@@ -1481,22 +1571,71 @@ export async function handleApiRequest(
           const storageKey = (body.storageKey || '').trim();
           const fileName = path.basename(body.fileName || 'zoya-assistant.apk');
           const totalChunks = Number(body.totalChunks) || 0;
+          const expectedFileSize = Number(body.fileSize) || 0;
+          const clientSha256 = (body.sha256 || '').trim().toLowerCase();
 
-          if (!storageKey || !fileName.toLowerCase().endsWith('.apk') || totalChunks <= 0) {
+          if (
+            !storageKey ||
+            !fileName.toLowerCase().endsWith('.apk') ||
+            !Number.isInteger(totalChunks) ||
+            totalChunks <= 0
+          ) {
             sendError(res, 400, 'Invalid finalize parameters for APK upload.');
             return true;
           }
 
-          const verified = await verifyStoredChunks(storageKey, totalChunks);
-          if (!verified) {
-            sendError(res, 400, 'APK chunks failed verification in persistent cloud storage.');
+          if (
+            expectedFileSize > 0 &&
+            Math.ceil(expectedFileSize / APK_CHUNK_SIZE) !== totalChunks
+          ) {
+            sendError(
+              res,
+              400,
+              `Chunk count mismatch: fileSize (${expectedFileSize} bytes) requires ${Math.ceil(expectedFileSize / APK_CHUNK_SIZE)} chunks of 512 KB, but totalChunks=${totalChunks} was specified.`
+            );
             return true;
           }
 
-          const apkBuffer = await getApkBuffer(storageKey, `apk_chunks/${storageKey}`, totalChunks);
-          if (!apkBuffer || !isValidApkHeader(apkBuffer)) {
+          const verification = await verifyAndAssembleStoredChunks(
+            storageKey,
+            totalChunks,
+            expectedFileSize > 0 ? expectedFileSize : undefined
+          );
+
+          if (!verification.verified || !verification.apkBuffer) {
+            // Do NOT delete stored chunks here so the client can retry only missing/corrupted chunks
+            sendJson(res, 400, {
+              success: false,
+              error:
+                verification.reason ||
+                'APK chunks failed verification in persistent cloud storage.',
+              code: 'INCOMPLETE_OR_CORRUPTED_CHUNKS',
+              missingChunks: verification.missingChunks,
+              corruptedChunks: verification.corruptedChunks,
+              actualTotalSize: verification.actualTotalSize,
+            });
+            return true;
+          }
+
+          const apkBuffer = verification.apkBuffer;
+          if (!isValidApkHeader(apkBuffer)) {
             await deleteStoredChunks(storageKey, totalChunks);
-            sendError(res, 400, 'Invalid APK binary: Could not reassemble a valid Android package from uploaded chunks.');
+            sendError(
+              res,
+              400,
+              'Invalid APK binary: Could not reassemble a valid Android package from uploaded chunks.'
+            );
+            return true;
+          }
+
+          const serverSha256 = crypto.createHash('sha256').update(apkBuffer).digest('hex');
+          if (clientSha256 && serverSha256.toLowerCase() !== clientSha256) {
+            await deleteStoredChunks(storageKey, totalChunks);
+            sendError(
+              res,
+              400,
+              `APK SHA-256 integrity check failed after chunk reassembly (expected ${clientSha256.slice(0, 12)}..., got ${serverSha256.slice(0, 12)}...). Please retry the upload.`
+            );
             return true;
           }
 
@@ -1505,7 +1644,11 @@ export async function handleApiRequest(
             parsedApk = parseApkBuffer(apkBuffer);
           } catch (err) {
             await deleteStoredChunks(storageKey, totalChunks);
-            sendError(res, 400, err instanceof Error ? err.message : 'Failed to parse AndroidManifest.xml from APK.');
+            sendError(
+              res,
+              400,
+              err instanceof Error ? err.message : 'Failed to parse AndroidManifest.xml from APK.'
+            );
             return true;
           }
 
@@ -1530,7 +1673,6 @@ export async function handleApiRequest(
             return true;
           }
 
-          const serverSha256 = crypto.createHash('sha256').update(apkBuffer).digest('hex');
           const draftId = `rel_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
           const downloadUrl = `/api/releases/download?id=${draftId}`;
           const nowIso = new Date().toISOString();
@@ -1564,7 +1706,8 @@ export async function handleApiRequest(
 
           sendJson(res, 201, {
             success: true,
-            message: 'APK uploaded, inspected, and verified in persistent storage. Ready for release publication.',
+            message:
+              'APK uploaded, inspected, and verified in persistent storage. Ready for release publication.',
             draft: newDraft,
           });
           return true;
