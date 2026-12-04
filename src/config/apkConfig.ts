@@ -85,3 +85,56 @@ export function getApkFileName(config: ApkReleaseConfig): string {
   }
   return 'zoya-assistant.apk';
 }
+
+/**
+ * Single configurable YouTube / video URL for the Android Setup Guide section.
+ * Leave empty ('') while the setup video is being prepared to display the
+ * "Setup Video Coming Soon" placeholder; set to any YouTube watch, youtu.be,
+ * or embed URL (or VITE_ZOYA_SETUP_VIDEO_URL) when the video is live.
+ */
+export const SETUP_VIDEO_URL: string =
+  (import.meta.env.VITE_ZOYA_SETUP_VIDEO_URL || '').trim();
+
+/**
+ * Normalizes a YouTube watch, short (youtu.be), or embed URL into a valid
+ * privacy-enhanced YouTube embed URL. Returns null when no valid URL is set.
+ */
+export function resolveSetupVideoEmbedUrl(rawUrl: string = SETUP_VIDEO_URL): string | null {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return null;
+
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+
+    if (host === 'youtu.be') {
+      const videoId = parsed.pathname.replace(/^\/+/, '').split('/')[0];
+      return videoId ? `https://www.youtube-nocookie.com/embed/${encodeURIComponent(videoId)}?rel=0` : null;
+    }
+
+    if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'youtube-nocookie.com') {
+      if (parsed.pathname.startsWith('/embed/')) {
+        const videoId = parsed.pathname.replace('/embed/', '').split('/')[0];
+        return videoId ? `https://www.youtube-nocookie.com/embed/${encodeURIComponent(videoId)}?rel=0` : null;
+      }
+      if (parsed.pathname.startsWith('/shorts/')) {
+        const videoId = parsed.pathname.replace('/shorts/', '').split('/')[0];
+        return videoId ? `https://www.youtube-nocookie.com/embed/${encodeURIComponent(videoId)}?rel=0` : null;
+      }
+      const vParam = parsed.searchParams.get('v');
+      if (vParam) {
+        return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(vParam)}?rel=0`;
+      }
+    }
+
+    if (parsed.protocol === 'https:') {
+      return trimmed;
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+

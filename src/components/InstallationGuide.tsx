@@ -1,5 +1,5 @@
 import React, { useRef } from 'react';
-import { Info } from 'lucide-react';
+import { Info, Play } from 'lucide-react';
 import {
   motion,
   useReducedMotion,
@@ -7,13 +7,19 @@ import {
   useTransform,
   type Variants,
 } from 'motion/react';
+import { ZoyaLogo } from './ZoyaLogo';
+import {
+  SETUP_VIDEO_URL,
+  resolveSetupVideoEmbedUrl,
+} from '../config/apkConfig';
 
 const CUBIC_EASE = [0.16, 1, 0.3, 1] as const;
-const headingWords = ['How', 'to', 'install', 'Zoya', 'on', 'Android'];
+const headingWords = ['Download', '&', 'Install', '—', 'Android'];
 
 export const InstallationGuide: React.FC = () => {
   const sectionRef = useRef<HTMLElement>(null);
   const shouldReduceMotion = useReducedMotion();
+  const embedUrl = resolveSetupVideoEmbedUrl(SETUP_VIDEO_URL);
 
   const { scrollYProgress } = useScroll({
     target: sectionRef,
@@ -104,7 +110,7 @@ export const InstallationGuide: React.FC = () => {
               ease: CUBIC_EASE,
             }}
           >
-            Simple Setup
+            Watch First · Setup Guide
           </motion.div>
           <motion.h2
             className="text-2xl sm:text-3xl lg:text-4xl font-bold text-zinc-900 tracking-tight text-balance"
@@ -133,9 +139,78 @@ export const InstallationGuide: React.FC = () => {
               ease: CUBIC_EASE,
             }}
           >
-            Installing the standalone APK takes less than a minute on Android 8.0 or newer.
+            Watch the setup guide to learn how to install and activate Zoya on your Android phone.
           </motion.p>
         </div>
+
+        {/* 16:9 Responsive YouTube Video Placeholder (Just above the 4 Installation Steps) */}
+        <motion.div
+          className="max-w-4xl mx-auto mb-8 sm:mb-10 glass-panel rounded-3xl p-3 sm:p-5"
+          initial={shouldReduceMotion ? false : { opacity: 0, y: 20 }}
+          whileInView={{ opacity: 1, y: 0 }}
+          viewport={{ once: false, amount: 0.15 }}
+          transition={{
+            duration: shouldReduceMotion ? 0 : 0.55,
+            ease: CUBIC_EASE,
+          }}
+        >
+          <div className="relative w-full aspect-video rounded-2xl overflow-hidden border border-pink-200/80 bg-gradient-to-br from-pink-50/90 via-white to-rose-50/85 shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_12px_32px_-12px_rgba(219,39,119,0.12)]">
+            {embedUrl ? (
+              <iframe
+                src={embedUrl}
+                title="Zoya Android Setup Guide — Download & Install"
+                className="w-full h-full border-0"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                referrerPolicy="strict-origin-when-cross-origin"
+                allowFullScreen
+              />
+            ) : (
+              <div className="relative w-full h-full flex flex-col items-center justify-center p-5 sm:p-8 text-center select-none">
+                {/* Ambient radial glow backdrop inside video frame */}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_42%,rgba(244,114,182,0.16)_0%,rgba(251,113,133,0.08)_42%,transparent_72%)]"
+                />
+
+                {/* Top corner brand & OS badge */}
+                <div className="hidden sm:flex items-center justify-between w-full absolute top-4 left-0 right-0 px-5 pointer-events-none">
+                  <div className="inline-flex items-center gap-2 px-3 py-1 rounded-xl bg-white/85 backdrop-blur-md border border-pink-200/75 shadow-2xs">
+                    <ZoyaLogo size="xs" showText={false} />
+                    <span className="text-xs font-semibold text-zinc-800">
+                      Zoyalive · Official Setup Guide
+                    </span>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-lg bg-white/80 border border-pink-200/70 text-[11px] font-mono font-medium text-pink-700">
+                    Android 8.0+
+                  </span>
+                </div>
+
+                {/* Central Decorative Play Emblem & Coming Soon Badge */}
+                <div className="relative z-10 flex flex-col items-center max-w-md mx-auto">
+                  <div className="relative mb-3.5 sm:mb-4 flex items-center justify-center">
+                    <div
+                      aria-hidden="true"
+                      className="absolute -inset-2.5 rounded-full bg-pink-400/15 blur-md"
+                    />
+                    <div className="relative w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-gradient-to-br from-pink-600 via-pink-600 to-rose-500 border border-pink-400/40 shadow-[0_10px_24px_-6px_rgba(219,39,119,0.42),inset_0_1px_0_rgba(255,255,255,0.3)] flex items-center justify-center text-white">
+                      <Play className="w-6 h-6 sm:w-7 sm:h-7 fill-white/95 translate-x-0.5" aria-hidden="true" />
+                    </div>
+                  </div>
+
+                  {/* Required Badge: Setup Video Coming Soon */}
+                  <span className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-pink-50/95 border border-pink-200/90 text-pink-700 text-xs sm:text-sm font-bold tracking-tight shadow-2xs">
+                    <span className="w-2 h-2 rounded-full bg-pink-600 animate-pulse" aria-hidden="true" />
+                    <span>Setup Video Coming Soon</span>
+                  </span>
+
+                  <p className="mt-2.5 text-xs sm:text-sm text-zinc-600 leading-relaxed max-w-sm">
+                    Step-by-step video walkthrough for installing and activating Zoya on your Android phone.
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+        </motion.div>
 
         {/* 4-Step Ordered Grid */}
         <ol className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5 list-none p-0">
