@@ -104,6 +104,10 @@
     {
       "source": "/account",
       "destination": "/index.html"
+    },
+    {
+      "source": "/ploecy",
+      "destination": "/index.html"
     }
   ]
 }

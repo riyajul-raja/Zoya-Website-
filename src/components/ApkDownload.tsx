@@ -4,10 +4,8 @@ import {
   Smartphone,
   Calendar,
   HardDrive,
-  Check,
   FileCode,
   Clock,
-  ShieldCheck,
 } from 'lucide-react';
 import {
   motion,
@@ -78,7 +76,7 @@ export const ApkDownload: React.FC<ApkDownloadProps> = ({
       ref={sectionRef}
       id="download"
       aria-label="Download Zoya Android APK"
-      className="relative py-14 sm:py-20"
+      className="relative py-12 sm:py-20 overflow-hidden"
     >
       {/* Dynamic Section Atmospheric Blending */}
       <div
@@ -91,7 +89,7 @@ export const ApkDownload: React.FC<ApkDownloadProps> = ({
       />
 
       <motion.div
-        className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8"
+        className="max-w-4xl mx-auto px-3 sm:px-6 lg:px-8"
         style={
           shouldReduceMotion
             ? undefined
@@ -128,24 +126,11 @@ export const ApkDownload: React.FC<ApkDownloadProps> = ({
               </React.Fragment>
             ))}
           </motion.h2>
-          <motion.p
-            className="mt-3 text-sm sm:text-base text-zinc-600 leading-relaxed"
-            initial={shouldReduceMotion ? false : { opacity: 0, y: 12 }}
-            whileInView={{ opacity: 1, y: 0 }}
-            viewport={{ once: false, amount: 0.2 }}
-            transition={{
-              duration: shouldReduceMotion ? 0 : 0.5,
-              delay: shouldReduceMotion ? 0 : 0.28,
-              ease: CUBIC_EASE,
-            }}
-          >
-            Get the latest verified standalone Android installation package (<code className="font-mono text-pink-700">.apk</code>) directly from the official release channel.
-          </motion.p>
         </div>
 
         {/* Frosted Pink-Glass Release Card */}
         <motion.div
-          className="glass-panel rounded-3xl p-5 sm:p-8 md:p-10"
+          className="glass-panel rounded-2xl sm:rounded-3xl p-4 sm:p-8 md:p-10 min-w-0 max-w-full"
           initial={shouldReduceMotion ? false : { opacity: 0, y: 22 }}
           whileInView={{ opacity: 1, y: 0 }}
           viewport={{ once: false, amount: 0.15 }}
@@ -155,9 +140,9 @@ export const ApkDownload: React.FC<ApkDownloadProps> = ({
           }}
         >
           {/* Release Metadata Grid */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4 pb-6 border-b border-pink-200/60 tabular-nums">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-4 pb-5 sm:pb-6 border-b border-pink-200/60 tabular-nums">
             <motion.div
-              className="p-3.5 rounded-2xl bg-pink-50/50 border border-pink-200/60 text-left"
+              className="p-3 sm:p-3.5 rounded-2xl bg-pink-50/50 border border-pink-200/60 text-left min-w-0"
               initial={shouldReduceMotion ? false : { opacity: 0, y: 10 }}
               whileInView={{ opacity: 1, y: 0 }}
               viewport={{ once: false, amount: 0.15 }}
@@ -171,13 +156,13 @@ export const ApkDownload: React.FC<ApkDownloadProps> = ({
                 <FileCode className="w-3.5 h-3.5 text-pink-600 shrink-0" aria-hidden="true" />
                 <span>Version</span>
               </span>
-              <span className="text-sm sm:text-base font-bold text-zinc-900 font-mono truncate block">
+              <span className="text-xs sm:text-base font-bold text-zinc-900 font-mono break-words block">
                 {loading ? 'Checking...' : isAvailable ? latestRelease?.versionName : 'Upcoming'}
               </span>
             </motion.div>
 
             <motion.div
-              className="p-3.5 rounded-2xl bg-pink-50/50 border border-pink-200/60 text-left"
+              className="p-3 sm:p-3.5 rounded-2xl bg-pink-50/50 border border-pink-200/60 text-left min-w-0"
               initial={shouldReduceMotion ? false : { opacity: 0, y: 10 }}
               whileInView={{ opacity: 1, y: 0 }}
               viewport={{ once: false, amount: 0.15 }}
@@ -191,13 +176,13 @@ export const ApkDownload: React.FC<ApkDownloadProps> = ({
                 <HardDrive className="w-3.5 h-3.5 text-pink-600 shrink-0" aria-hidden="true" />
                 <span>APK Size</span>
               </span>
-              <span className="text-sm sm:text-base font-bold text-zinc-900 font-mono truncate block">
+              <span className="text-xs sm:text-base font-bold text-zinc-900 font-mono break-words block">
                 {loading ? '...' : isAvailable ? latestRelease?.fileSizeFormatted : 'TBA'}
               </span>
             </motion.div>
 
             <motion.div
-              className="p-3.5 rounded-2xl bg-pink-50/50 border border-pink-200/60 text-left"
+              className="p-3 sm:p-3.5 rounded-2xl bg-pink-50/50 border border-pink-200/60 text-left min-w-0"
               initial={shouldReduceMotion ? false : { opacity: 0, y: 10 }}
               whileInView={{ opacity: 1, y: 0 }}
               viewport={{ once: false, amount: 0.15 }}
@@ -211,13 +196,13 @@ export const ApkDownload: React.FC<ApkDownloadProps> = ({
                 <Calendar className="w-3.5 h-3.5 text-pink-600 shrink-0" aria-hidden="true" />
                 <span>Released</span>
               </span>
-              <span className="text-sm sm:text-base font-bold text-zinc-900 font-mono truncate block">
+              <span className="text-xs sm:text-base font-bold text-zinc-900 font-mono break-words block">
                 {loading ? '...' : isAvailable ? latestRelease?.releaseDate : 'Pending'}
               </span>
             </motion.div>
 
             <motion.div
-              className="p-3.5 rounded-2xl bg-pink-50/50 border border-pink-200/60 text-left"
+              className="p-3 sm:p-3.5 rounded-2xl bg-pink-50/50 border border-pink-200/60 text-left min-w-0"
               initial={shouldReduceMotion ? false : { opacity: 0, y: 10 }}
               whileInView={{ opacity: 1, y: 0 }}
               viewport={{ once: false, amount: 0.15 }}
@@ -231,37 +216,39 @@ export const ApkDownload: React.FC<ApkDownloadProps> = ({
                 <Smartphone className="w-3.5 h-3.5 text-pink-600 shrink-0" aria-hidden="true" />
                 <span>Android OS</span>
               </span>
-              <span className="text-xs sm:text-sm font-semibold text-zinc-800 truncate block mt-0.5">
+              <span className="text-xs sm:text-sm font-semibold text-zinc-800 break-words leading-snug block mt-0.5">
                 {isAvailable ? latestRelease?.minAndroidVersion : 'Android 8.0+'}
               </span>
             </motion.div>
           </div>
 
           {/* Primary Download Action */}
-          <div className="py-6 sm:py-8 flex flex-col items-center justify-center">
+          <div className="py-5 sm:py-8 flex flex-col items-center justify-center min-w-0">
             {loading ? (
               <div className="py-6 text-xs sm:text-sm text-zinc-500">
                 Checking latest published release...
               </div>
             ) : isAvailable && latestRelease ? (
-              <div className="w-full max-w-md flex flex-col items-center">
+              <div className="w-full max-w-lg flex flex-col items-center min-w-0">
                 <MagneticWrapper className="w-full">
                   <a
                     href={latestRelease.downloadUrl}
-                    className="group relative w-full inline-flex items-center justify-center gap-2.5 px-6 py-4 min-h-[54px] rounded-2xl font-semibold text-sm sm:text-base text-white bg-gradient-to-r from-pink-600 via-pink-600 to-rose-500 hover:from-pink-500 hover:via-pink-600 hover:to-rose-500 border border-pink-400/30 shadow-[0_10px_28px_-6px_rgba(219,39,119,0.38),inset_0_1px_0_rgba(255,255,255,0.25)] hover:shadow-[0_14px_34px_-6px_rgba(219,39,119,0.48),inset_0_1px_0_rgba(255,255,255,0.35)] hover:-translate-y-0.5 active:translate-y-0 active:scale-[0.99] transition-all duration-200 cursor-pointer text-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pink-600 tabular-nums"
+                    className="group relative w-full inline-flex items-center justify-center gap-2 sm:gap-2.5 px-3 sm:px-6 py-3.5 sm:py-4 min-h-[52px] sm:min-h-[54px] rounded-2xl font-semibold text-[11.5px] min-[360px]:text-[13px] min-[400px]:text-sm sm:text-base leading-snug tracking-tight text-white bg-gradient-to-r from-pink-600 via-pink-600 to-rose-500 hover:from-pink-500 hover:via-pink-600 hover:to-rose-500 border border-pink-400/30 shadow-[0_10px_28px_-6px_rgba(219,39,119,0.38),inset_0_1px_0_rgba(255,255,255,0.25)] hover:shadow-[0_14px_34px_-6px_rgba(219,39,119,0.48),inset_0_1px_0_rgba(255,255,255,0.35)] hover:-translate-y-0.5 active:translate-y-0 active:scale-[0.99] transition-all duration-200 cursor-pointer text-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pink-600 tabular-nums"
                   >
                     <Download
-                      className="w-5 h-5 text-white shrink-0 transition-transform duration-200 group-hover:translate-y-0.5"
+                      className="w-4 h-4 sm:w-5 sm:h-5 text-white shrink-0 transition-transform duration-200 group-hover:translate-y-0.5"
                       aria-hidden="true"
                     />
-                    <span>
+                    <span className="text-center whitespace-nowrap">
                       Download Zoya APK · {latestRelease.versionName} ({latestRelease.fileSizeFormatted})
                     </span>
                   </a>
                 </MagneticWrapper>
 
-                <div className="mt-3.5 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 text-xs text-zinc-500 text-center tabular-nums">
-                  <span className="font-mono text-zinc-700 font-medium">{latestRelease.fileName}</span>
+                <div className="mt-3.5 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[11px] sm:text-xs text-zinc-500 text-center tabular-nums max-w-full px-1">
+                  <span className="font-mono text-zinc-700 font-medium break-all">
+                    {latestRelease.fileName}
+                  </span>
                   <span aria-hidden="true" className="text-pink-300">·</span>
                   <span>Build {latestRelease.versionCode}</span>
                   {latestRelease.minAndroidVersion && (
@@ -273,7 +260,7 @@ export const ApkDownload: React.FC<ApkDownloadProps> = ({
                 </div>
               </div>
             ) : (
-              <div className="w-full max-w-md flex flex-col items-center p-6 rounded-2xl bg-pink-50/40 border border-pink-200/70 text-center">
+              <div className="w-full max-w-md flex flex-col items-center p-5 sm:p-6 rounded-2xl bg-pink-50/40 border border-pink-200/70 text-center">
                 <div className="w-10 h-10 rounded-xl bg-pink-100/80 border border-pink-200 flex items-center justify-center mb-3 text-pink-600">
                   <Clock className="w-5 h-5" aria-hidden="true" />
                 </div>
@@ -295,23 +282,6 @@ export const ApkDownload: React.FC<ApkDownloadProps> = ({
               </div>
             )}
           </div>
-
-          {/* Official Package Integrity Verification Bar */}
-          {isAvailable && (
-            <div className="pt-5 border-t border-pink-200/60 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
-              <div className="flex items-center gap-2 min-w-0 max-w-full">
-                <ShieldCheck className="w-4 h-4 text-pink-600 shrink-0" aria-hidden="true" />
-                <span className="font-medium text-zinc-700">Package Verification:</span>
-                <span className="text-zinc-600">
-                  Official Android Package · Cryptographically Verified Release
-                </span>
-              </div>
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/80 text-[11px] font-semibold shrink-0">
-                <Check className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
-                <span>Integrity Verified</span>
-              </span>
-            </div>
-          )}
 
           {/* Published Release Notes */}
           {isAvailable && latestRelease?.releaseNotes && (

@@ -11,6 +11,8 @@ interface NavbarProps {
   onOpenAdmin: () => void;
   onOpenLogin: () => void;
   onOpenAccount: () => void;
+  onOpenPrivacy: () => void;
+  onOpenContact: () => void;
   authUser: AuthenticatedUser | null;
   authLoading?: boolean;
 }
@@ -19,6 +21,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenAdmin,
   onOpenLogin,
   onOpenAccount,
+  onOpenPrivacy,
+  onOpenContact,
   authUser,
   authLoading = false,
 }) => {
@@ -312,25 +316,15 @@ export const Navbar: React.FC<NavbarProps> = ({
                 </button>
               </div>
 
-              {/* Drawer Navigation Links */}
-              <nav className="flex-1 px-4 py-5 space-y-1 overflow-y-auto">
-                <a
-                  href="#hero"
-                  aria-current={activeSection === '#hero' ? 'location' : undefined}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    handleLinkClick('#hero');
-                  }}
-                  className={`flex items-center justify-between px-4 py-3.5 min-h-[48px] rounded-xl text-base font-medium transition-colors ${
-                    activeSection === '#hero'
-                      ? 'bg-pink-50/90 text-pink-600 font-semibold'
-                      : 'text-zinc-800 hover:bg-pink-50/90 hover:text-pink-600'
-                  }`}
-                >
-                  <span>Home</span>
-                  <ChevronRight className="w-4 h-4 text-pink-400" aria-hidden="true" />
-                </a>
-                {navLinks.map((link) => {
+              {/* Drawer Navigation Links (1–8 Ordered Items) */}
+              <nav className="flex-1 px-4 py-4 space-y-1 overflow-y-auto" aria-label="Mobile Navigation Links">
+                {[
+                  { label: 'Home', href: '#hero' },
+                  { label: 'Installation Guide', href: '#installation' },
+                  { label: 'Download APK', href: '#download' },
+                  { label: 'Features', href: '#features' },
+                  { label: 'FAQ', href: '#faq' },
+                ].map((link) => {
                   const isActive = activeSection === link.href;
                   return (
                     <a
@@ -341,17 +335,56 @@ export const Navbar: React.FC<NavbarProps> = ({
                         e.preventDefault();
                         handleLinkClick(link.href);
                       }}
-                      className={`flex items-center justify-between px-4 py-3.5 min-h-[48px] rounded-xl text-base font-medium transition-colors ${
+                      className={`flex items-center justify-between px-3.5 py-2.5 min-h-[44px] rounded-xl text-sm font-medium transition-colors ${
                         isActive
                           ? 'bg-pink-50/90 text-pink-600 font-semibold'
                           : 'text-zinc-800 hover:bg-pink-50/90 hover:text-pink-600'
                       }`}
                     >
                       <span>{link.label}</span>
-                      <ChevronRight className="w-4 h-4 text-pink-400" aria-hidden="true" />
+                      <ChevronRight className="w-4 h-4 text-pink-400 shrink-0" aria-hidden="true" />
                     </a>
                   );
                 })}
+
+                <div className="my-1.5 border-t border-pink-100/90" aria-hidden="true" />
+
+                {/* 6. Privacy Policy — Opens dedicated /ploecy full-screen page */}
+                <a
+                  href="/ploecy"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setMobileMenuOpen(false);
+                    onOpenPrivacy();
+                  }}
+                  className="flex items-center justify-between px-3.5 py-2.5 min-h-[44px] rounded-xl text-sm font-medium text-zinc-800 hover:bg-pink-50/90 hover:text-pink-600 transition-colors"
+                >
+                  <span>Privacy Policy</span>
+                  <ChevronRight className="w-4 h-4 text-pink-400 shrink-0" aria-hidden="true" />
+                </a>
+
+                {/* 7. Contact Creator — Opens Contact Creator popup */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onOpenContact();
+                  }}
+                  className="w-full flex items-center justify-between px-3.5 py-2.5 min-h-[44px] rounded-xl text-sm font-medium text-zinc-800 hover:bg-pink-50/90 hover:text-pink-600 transition-colors cursor-pointer text-left"
+                >
+                  <span>Contact Creator</span>
+                  <ChevronRight className="w-4 h-4 text-pink-400 shrink-0" aria-hidden="true" />
+                </button>
+
+                {/* 8. Report an Issue */}
+                <a
+                  href="mailto:riyajulansari113b@gmail.com?subject=Zoya%20Feedback"
+                  onClick={() => setMobileMenuOpen(false)}
+                  className="flex items-center justify-between px-3.5 py-2.5 min-h-[44px] rounded-xl text-sm font-medium text-zinc-800 hover:bg-pink-50/90 hover:text-pink-600 transition-colors"
+                >
+                  <span>Report an Issue</span>
+                  <ChevronRight className="w-4 h-4 text-pink-400 shrink-0" aria-hidden="true" />
+                </a>
               </nav>
 
               {/* Mobile Drawer Footer — Clickable Google Login / Account Control */}

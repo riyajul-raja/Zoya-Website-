@@ -8,6 +8,9 @@ import {
   UserCheck,
   Workflow,
   BrainCircuit,
+  LockKeyhole,
+  PhoneCall,
+  ShieldAlert,
 } from 'lucide-react';
 import {
   motion,
@@ -75,7 +78,7 @@ const TiltFeatureCard: React.FC<TiltFeatureCardProps> = ({
             }
           : undefined
       }
-      className="glass-card feature-card-hover rounded-2xl p-6 flex flex-col justify-start will-change-transform"
+      className="glass-card feature-card-hover rounded-2xl p-4 sm:p-6 flex flex-col justify-start min-w-0 max-w-full will-change-transform"
       initial={shouldReduceMotion ? false : { opacity: 0, y: 22 }}
       whileInView={{ opacity: 1, y: 0 }}
       viewport={{ once: false, amount: 0.15 }}
@@ -85,15 +88,15 @@ const TiltFeatureCard: React.FC<TiltFeatureCardProps> = ({
         ease: [0.16, 1, 0.3, 1],
       }}
     >
-      <div className="feature-icon-wrap w-11 h-11 rounded-xl bg-pink-50 border border-pink-200/70 flex items-center justify-center text-pink-600 mb-4 shrink-0">
+      <div className="feature-icon-wrap w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-pink-50 border border-pink-200/70 flex items-center justify-center text-pink-600 mb-3.5 sm:mb-4 shrink-0">
         <Icon className="w-5 h-5" aria-hidden="true" />
       </div>
 
-      <h3 className="text-base font-bold text-zinc-900 tracking-tight leading-snug">
+      <h3 className="text-sm sm:text-base font-bold text-zinc-900 tracking-tight leading-snug break-words">
         {card.title}
       </h3>
 
-      <p className="mt-2 text-xs sm:text-sm text-zinc-600 leading-relaxed">
+      <p className="mt-1.5 sm:mt-2 text-xs sm:text-sm text-zinc-600 leading-relaxed break-words">
         {card.description}
       </p>
     </motion.article>
@@ -171,6 +174,27 @@ export const FeatureGrid: React.FC = () => {
         "Zoya builds on information saved across conversations, connecting important details, past context and preferences over time so you don't have to explain everything again.",
       icon: BrainCircuit,
     },
+    {
+      id: 'lock-and-unlock',
+      title: 'Lock & Unlock',
+      description:
+        'Lock your phone screen on command and handle screen wake and unlock interaction under supported Android conditions.',
+      icon: LockKeyhole,
+    },
+    {
+      id: 'call-announcement',
+      title: 'Call Announcement',
+      description:
+        'Announces the incoming caller’s name aloud so you know who is calling without looking at your phone.',
+      icon: PhoneCall,
+    },
+    {
+      id: 'voice-guardian',
+      title: 'Voice Guardian',
+      description:
+        'Identifies the owner through voice recognition and triggers configured Guard Mode protection when an unknown voice is detected.',
+      icon: ShieldAlert,
+    },
   ];
 
   return (
@@ -178,7 +202,7 @@ export const FeatureGrid: React.FC = () => {
       ref={sectionRef}
       id="features"
       aria-label="Zoya Capabilities"
-      className="relative pb-14 sm:pb-20 -mt-4 sm:-mt-6 scroll-mt-20 sm:scroll-mt-24"
+      className="relative pb-14 sm:pb-20 -mt-4 sm:-mt-6 scroll-mt-20 sm:scroll-mt-24 overflow-hidden"
     >
       {/* Dynamic Section Atmospheric Blending */}
       <div
@@ -191,14 +215,14 @@ export const FeatureGrid: React.FC = () => {
       />
 
       <motion.div
-        className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8"
+        className="max-w-6xl mx-auto px-3 sm:px-6 lg:px-8"
         style={
           shouldReduceMotion
             ? undefined
             : { y: storyY, scale: storyScale, opacity: storyOpacity }
         }
       >
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5 sm:gap-6">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
           {cards.map((card, index) => (
             <TiltFeatureCard
               key={card.id}

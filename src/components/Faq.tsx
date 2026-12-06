@@ -150,19 +150,6 @@ export const Faq: React.FC<FaqProps> = ({ apkConfig }) => {
               </React.Fragment>
             ))}
           </motion.h2>
-          <motion.p
-            className="mt-3 text-sm sm:text-base text-zinc-600 leading-relaxed"
-            initial={shouldReduceMotion ? false : { opacity: 0, y: 12 }}
-            whileInView={{ opacity: 1, y: 0 }}
-            viewport={{ once: false, amount: 0.2 }}
-            transition={{
-              duration: shouldReduceMotion ? 0 : 0.5,
-              delay: shouldReduceMotion ? 0 : 0.28,
-              ease: CUBIC_EASE,
-            }}
-          >
-            Clear answers about downloading, installing, and running Zoya AI Assistant on Android.
-          </motion.p>
         </div>
 
         {/* Accordion List */}

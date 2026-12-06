@@ -13,7 +13,7 @@ import { InstallationGuide } from './components/InstallationGuide';
 import { Faq } from './components/Faq';
 import { Footer } from './components/Footer';
 import { LivingBackground } from './components/LivingBackground';
-import { PrivacyModal } from './components/PrivacyModal';
+import { PrivacyPolicyPage } from './components/PrivacyPolicyPage';
 import { TermsModal } from './components/TermsModal';
 import { ContactModal } from './components/ContactModal';
 import { LoginModal, mapAuthErrorCode } from './components/LoginModal';
@@ -28,10 +28,14 @@ function isAccountPath(pathname: string): boolean {
   return clean === '/account' || clean === '/dashboard';
 }
 
+function isPrivacyPath(pathname: string): boolean {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  return clean === '/ploecy';
+}
+
 export default function App() {
   const [latestRelease, setLatestRelease] = useState<ReleaseMetadata | null>(null);
   const [loadingRelease, setLoadingRelease] = useState(true);
-  const [privacyOpen, setPrivacyOpen] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
   const [contactOpen, setContactOpen] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
@@ -41,9 +45,12 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [loginOpen, setLoginOpen] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
-  const [activeView, setActiveView] = useState<'home' | 'account'>(() =>
-    typeof window !== 'undefined' && isAccountPath(window.location.pathname) ? 'account' : 'home'
-  );
+  const [activeView, setActiveView] = useState<'home' | 'account' | 'privacy'>(() => {
+    if (typeof window === 'undefined') return 'home';
+    if (isPrivacyPath(window.location.pathname)) return 'privacy';
+    if (isAccountPath(window.location.pathname)) return 'account';
+    return 'home';
+  });
 
   // Fetch real latest published release from backend
   const fetchLatestRelease = useCallback(async () => {
@@ -138,6 +145,19 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
+  const navigateToPrivacy = useCallback((replaceHistory = false) => {
+    setActiveView('privacy');
+    setLoginOpen(false);
+    if (typeof window !== 'undefined' && !isPrivacyPath(window.location.pathname)) {
+      if (replaceHistory) {
+        window.history.replaceState({ view: 'privacy' }, '', '/ploecy');
+      } else {
+        window.history.pushState({ view: 'privacy' }, '', '/ploecy');
+      }
+    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, []);
+
   // Initial load: fetch releases, verify server session, handle OAuth callback error params & route protection
   useEffect(() => {
     let isCancelled = false;
@@ -223,6 +243,12 @@ export default function App() {
   // Protect browser back/forward navigation so protected account view is never exposed after logout
   useEffect(() => {
     const handlePopState = async () => {
+      if (isPrivacyPath(window.location.pathname)) {
+        setActiveView('privacy');
+        window.scrollTo({ top: 0, behavior: 'auto' });
+        return;
+      }
+
       if (isAccountPath(window.location.pathname)) {
         const verified = await verifyUserSession();
         if (verified) {
@@ -310,7 +336,12 @@ export default function App() {
       {/* Lightweight Living Particle & Flowing-Light Background */}
       <LivingBackground />
 
-      {activeView === 'account' ? (
+      {activeView === 'privacy' ? (
+        <PrivacyPolicyPage
+          onBackHome={() => navigateToHome(false)}
+          onOpenAdmin={() => setAdminOpen(true)}
+        />
+      ) : activeView === 'account' ? (
         authLoading && !authUser ? (
           <div className="relative z-10 flex-1 min-h-screen flex flex-col items-center justify-center p-6 text-center gap-3">
             <Loader2 className="w-8 h-8 text-pink-600 animate-spin" aria-hidden="true" />
@@ -337,6 +368,8 @@ export default function App() {
               setLoginOpen(true);
             }}
             onOpenAccount={() => navigateToAccount(false)}
+            onOpenPrivacy={() => navigateToPrivacy(false)}
+            onOpenContact={() => setContactOpen(true)}
             authUser={authUser}
             authLoading={authLoading}
           />
@@ -372,7 +405,7 @@ export default function App() {
           <div className="relative z-10">
             <Footer
               latestRelease={latestRelease}
-              onOpenPrivacy={() => setPrivacyOpen(true)}
+              onOpenPrivacy={() => navigateToPrivacy(false)}
               onOpenContact={() => setContactOpen(true)}
               onOpenAdmin={() => setAdminOpen(true)}
             />
@@ -388,13 +421,15 @@ export default function App() {
           setLoginError(null);
         }}
         onAuthSuccess={handleAuthSuccess}
-        onOpenPrivacy={() => setPrivacyOpen(true)}
+        onOpenPrivacy={() => {
+          setLoginOpen(false);
+          navigateToPrivacy(false);
+        }}
         onOpenTerms={() => setTermsOpen(true)}
         initialError={loginError}
       />
 
-      {/* Modals for Privacy Policy, Terms of Service & Direct Creator Contact */}
-      <PrivacyModal isOpen={privacyOpen} onClose={() => setPrivacyOpen(false)} />
+      {/* Modals for Terms of Service & Direct Creator Contact */}
       <TermsModal isOpen={termsOpen} onClose={() => setTermsOpen(false)} />
       <ContactModal isOpen={contactOpen} onClose={() => setContactOpen(false)} />
 

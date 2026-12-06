@@ -79,7 +79,7 @@ export const InstallationGuide: React.FC = () => {
       ref={sectionRef}
       id="installation"
       aria-label="Installation Instructions"
-      className="relative py-14 sm:py-20"
+      className="relative py-12 sm:py-20 overflow-hidden"
     >
       {/* Dynamic Section Atmospheric Blending */}
       <div
@@ -92,7 +92,7 @@ export const InstallationGuide: React.FC = () => {
       />
 
       <motion.div
-        className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8"
+        className="max-w-6xl mx-auto px-3 sm:px-6 lg:px-8"
         style={
           shouldReduceMotion
             ? undefined
@@ -128,24 +128,11 @@ export const InstallationGuide: React.FC = () => {
               </React.Fragment>
             ))}
           </motion.h2>
-          <motion.p
-            className="mt-3 text-sm sm:text-base text-zinc-600 leading-relaxed"
-            initial={shouldReduceMotion ? false : { opacity: 0, y: 12 }}
-            whileInView={{ opacity: 1, y: 0 }}
-            viewport={{ once: false, amount: 0.2 }}
-            transition={{
-              duration: shouldReduceMotion ? 0 : 0.5,
-              delay: shouldReduceMotion ? 0 : 0.3,
-              ease: CUBIC_EASE,
-            }}
-          >
-            Watch the setup guide to learn how to install and activate Zoya on your Android phone.
-          </motion.p>
         </div>
 
         {/* 16:9 Responsive YouTube Video Placeholder (Just above the 4 Installation Steps) */}
         <motion.div
-          className="max-w-4xl mx-auto mb-8 sm:mb-10 glass-panel rounded-3xl p-3 sm:p-5"
+          className="max-w-4xl mx-auto mb-7 sm:mb-10 glass-panel rounded-2xl sm:rounded-3xl p-2.5 sm:p-5 min-w-0 max-w-full"
           initial={shouldReduceMotion ? false : { opacity: 0, y: 20 }}
           whileInView={{ opacity: 1, y: 0 }}
           viewport={{ once: false, amount: 0.15 }}
@@ -154,7 +141,7 @@ export const InstallationGuide: React.FC = () => {
             ease: CUBIC_EASE,
           }}
         >
-          <div className="relative w-full aspect-video rounded-2xl overflow-hidden border border-pink-200/80 bg-gradient-to-br from-pink-50/90 via-white to-rose-50/85 shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_12px_32px_-12px_rgba(219,39,119,0.12)]">
+          <div className="relative w-full aspect-video min-h-[188px] sm:min-h-0 rounded-xl sm:rounded-2xl overflow-hidden border border-pink-200/80 bg-gradient-to-br from-pink-50/90 via-white to-rose-50/85 shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_12px_32px_-12px_rgba(219,39,119,0.12)]">
             {embedUrl ? (
               <iframe
                 src={embedUrl}
@@ -165,7 +152,7 @@ export const InstallationGuide: React.FC = () => {
                 allowFullScreen
               />
             ) : (
-              <div className="relative w-full h-full flex flex-col items-center justify-center p-5 sm:p-8 text-center select-none">
+              <div className="relative w-full h-full flex flex-col items-center justify-center px-3.5 py-4 sm:p-8 text-center select-none">
                 {/* Ambient radial glow backdrop inside video frame */}
                 <div
                   aria-hidden="true"
@@ -187,23 +174,23 @@ export const InstallationGuide: React.FC = () => {
 
                 {/* Central Decorative Play Emblem & Coming Soon Badge */}
                 <div className="relative z-10 flex flex-col items-center max-w-md mx-auto">
-                  <div className="relative mb-3.5 sm:mb-4 flex items-center justify-center">
+                  <div className="relative mb-2.5 sm:mb-4 flex items-center justify-center">
                     <div
                       aria-hidden="true"
                       className="absolute -inset-2.5 rounded-full bg-pink-400/15 blur-md"
                     />
-                    <div className="relative w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-gradient-to-br from-pink-600 via-pink-600 to-rose-500 border border-pink-400/40 shadow-[0_10px_24px_-6px_rgba(219,39,119,0.42),inset_0_1px_0_rgba(255,255,255,0.3)] flex items-center justify-center text-white">
-                      <Play className="w-6 h-6 sm:w-7 sm:h-7 fill-white/95 translate-x-0.5" aria-hidden="true" />
+                    <div className="relative w-11 h-11 sm:w-16 sm:h-16 rounded-xl sm:rounded-2xl bg-gradient-to-br from-pink-600 via-pink-600 to-rose-500 border border-pink-400/40 shadow-[0_10px_24px_-6px_rgba(219,39,119,0.42),inset_0_1px_0_rgba(255,255,255,0.3)] flex items-center justify-center text-white">
+                      <Play className="w-5 h-5 sm:w-7 sm:h-7 fill-white/95 translate-x-0.5" aria-hidden="true" />
                     </div>
                   </div>
 
                   {/* Required Badge: Setup Video Coming Soon */}
-                  <span className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-pink-50/95 border border-pink-200/90 text-pink-700 text-xs sm:text-sm font-bold tracking-tight shadow-2xs">
-                    <span className="w-2 h-2 rounded-full bg-pink-600 animate-pulse" aria-hidden="true" />
+                  <span className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-3.5 py-1 sm:py-1.5 rounded-xl bg-pink-50/95 border border-pink-200/90 text-pink-700 text-xs sm:text-sm font-bold tracking-tight shadow-2xs">
+                    <span className="w-2 h-2 rounded-full bg-pink-600 animate-pulse shrink-0" aria-hidden="true" />
                     <span>Setup Video Coming Soon</span>
                   </span>
 
-                  <p className="mt-2.5 text-xs sm:text-sm text-zinc-600 leading-relaxed max-w-sm">
+                  <p className="mt-2 sm:mt-2.5 text-[11px] sm:text-sm text-zinc-600 leading-relaxed max-w-sm">
                     Step-by-step video walkthrough for installing and activating Zoya on your Android phone.
                   </p>
                 </div>
@@ -213,11 +200,11 @@ export const InstallationGuide: React.FC = () => {
         </motion.div>
 
         {/* 4-Step Ordered Grid */}
-        <ol className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5 list-none p-0">
+        <ol className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5 list-none p-0">
           {steps.map((step, index) => (
             <motion.li
               key={step.number}
-              className="glass-card rounded-2xl p-6 text-left"
+              className="glass-card rounded-2xl p-4 sm:p-6 text-left min-w-0 max-w-full"
               initial={shouldReduceMotion ? false : { opacity: 0, y: 22 }}
               whileInView={{ opacity: 1, y: 0 }}
               viewport={{ once: false, amount: 0.15 }}
@@ -227,15 +214,15 @@ export const InstallationGuide: React.FC = () => {
                 ease: CUBIC_EASE,
               }}
             >
-              <span className="inline-block text-sm font-mono font-bold text-pink-600 tabular-nums mb-3">
+              <span className="inline-block text-sm font-mono font-bold text-pink-600 tabular-nums mb-2.5 sm:mb-3">
                 {step.number}.
               </span>
 
-              <h3 className="text-base font-bold text-zinc-900 mb-2 tracking-tight">
+              <h3 className="text-sm sm:text-base font-bold text-zinc-900 mb-1.5 sm:mb-2 tracking-tight break-words">
                 {step.title}
               </h3>
 
-              <p className="text-xs sm:text-sm text-zinc-600 leading-relaxed">
+              <p className="text-xs sm:text-sm text-zinc-600 leading-relaxed break-words">
                 {step.desc}
               </p>
             </motion.li>
