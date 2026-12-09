@@ -896,9 +896,6 @@ export async function createLifetimeLicense(
 
   return withLicenseLock(async () => {
     try {
-      const existingLicenses = await getAllLicenses();
-      const existingHashes = new Set(existingLicenses.map((l) => l.keyHash));
-
       const keyGen = customKeyGenerator || generateCryptographicLicenseKey;
       let rawKey = '';
       let keyHash = '';
@@ -910,7 +907,8 @@ export async function createLifetimeLicense(
           continue;
         }
         const candidateHash = hashLicenseKey(candidate);
-        if (!existingHashes.has(candidateHash)) {
+        const existingRecord = await getLicenseByKeyHash(candidateHash, { bypassCache: true });
+        if (!existingRecord) {
           rawKey = candidate;
           keyHash = candidateHash;
           break;
@@ -1575,6 +1573,8 @@ export interface AndroidValidationResponse {
   };
 }
 
+export const VALIDATION_WRITE_THROTTLE_MS = 24 * 60 * 60 * 1000; // 24 hours
+
 /**
  * Validates and activates a license key for the Zoya Android app.
  * - Rejects malformed keys (400)
@@ -1582,7 +1582,7 @@ export interface AndroidValidationResponse {
  * - Rejects revoked keys (403)
  * - Requires valid server-side device information (400)
  * - On first activation: atomically binds the license to the phone (200)
- * - On repeated validation from same phone: idempotent success (200)
+ * - On repeated validation from same phone: idempotent success (200) with a 24-hour Firestore write throttle
  * - On attempt from a different phone: rejects with DEVICE_MISMATCH (403)
  * - During Firestore outages: allows 30-day offline grace validation if previously verified ES256 entitlement token matches same phone.
  */
@@ -1654,7 +1654,61 @@ export async function validateLicenseForAndroid(
       // Fail closed BEFORE mutating Firestore if ES256 entitlement signing is not configured
       assertEntitlementSigningConfigured();
 
-      // Execute atomic transaction for device binding and validation
+      // Check existing device binding after fresh Firestore read (never skips revoked, unbound, or different-device checks)
+      if (existing.linkedDevice && existing.linkedDevice.deviceId) {
+        if (existing.linkedDevice.deviceId !== clientDevice.deviceId) {
+          return {
+            valid: false,
+            status: 'device_mismatch',
+            code: 'DEVICE_MISMATCH',
+            httpStatus: 403,
+            error: `This lifetime license is already bound to another phone (${existing.linkedDevice.deviceModel}). One-phone lifetime license policy is strictly enforced.`,
+          };
+        }
+
+        if (existing.status === 'active') {
+          const lastSeenMs = existing.lastSeenAt ? Date.parse(existing.lastSeenAt) : NaN;
+          const withinWriteThrottle =
+            Number.isFinite(lastSeenMs) &&
+            lastSeenMs > 0 &&
+            Date.now() - lastSeenMs < VALIDATION_WRITE_THROTTLE_MS;
+          const deviceMetadataUnchanged =
+            (!clientDevice.deviceModel || clientDevice.deviceModel === existing.linkedDevice.deviceModel) &&
+            (!clientDevice.androidVersion || clientDevice.androidVersion === existing.linkedDevice.androidVersion) &&
+            (!clientDevice.appVersion || clientDevice.appVersion === existing.linkedDevice.appVersion);
+
+          if (withinWriteThrottle && deviceMetadataUnchanged) {
+            const entitlementToken = generateSignedEntitlementToken({
+              licenseId: existing.id,
+              keyHash: existing.keyHash,
+              maskedKey: existing.maskedKey,
+              activatedAt: existing.activatedAt || existing.updatedAt || new Date().toISOString(),
+              deviceId: existing.linkedDevice.deviceId,
+              bindingVersion: existing.bindingVersion,
+            });
+
+            return {
+              valid: true,
+              status: 'active',
+              code: 'LICENSE_VALID',
+              httpStatus: 200,
+              entitlementToken,
+              license: buildSafeAndroidLicenseView(existing),
+            };
+          }
+        }
+      } else if (existing.lastUnboundDeviceId && existing.lastUnboundDeviceId === clientDevice.deviceId) {
+        return {
+          valid: false,
+          status: 'device_mismatch',
+          code: 'DEVICE_MISMATCH',
+          httpStatus: 403,
+          error:
+            'This device was unbound from the license and cannot automatically reclaim it. Activate the license on your new Android device first.',
+        };
+      }
+
+      // Execute atomic transaction for initial device binding or throttled (>24h / metadata-changed) validation update
       const txResult = await serverRunTransaction(async (tx) => {
         const snap = await tx.get('licenses', existing.id);
         if (!snap.exists || !snap.data) {
@@ -1682,18 +1736,7 @@ export async function validateLicenseForAndroid(
             };
           }
 
-          // SAME PHONE: Idempotent validation
-          const updatedAudit = [...(current.auditLog || [])];
-          if (updatedAudit.length < 50) {
-            updatedAudit.push({
-              id: `aud_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
-              action: 'validated',
-              timestamp: nowIso,
-              actor: 'Zoya Android Phone',
-              details: `Validated on bound device (${clientDevice.deviceModel}).`,
-            });
-          }
-
+          // SAME PHONE: Throttled validation metadata update (do not push repeated 'validated' entries to auditLog)
           const updated: LicenseRecord = sanitizeRecordForStorage({
             ...current,
             status: 'active',
@@ -1708,7 +1751,7 @@ export async function validateLicenseForAndroid(
             lastUnboundAt: current.lastUnboundAt ?? null,
             lastUserUnboundAt: current.lastUserUnboundAt ?? null,
             updatedAt: nowIso,
-            auditLog: updatedAudit,
+            auditLog: [...(current.auditLog || [])],
           });
 
           tx.set('licenses', current.id, updated);

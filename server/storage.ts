@@ -36,6 +36,11 @@ export interface ReleaseMetadata {
   publishedAt?: string;
   notificationSentAt?: string;
   notificationMessageId?: string;
+  githubReleaseId?: number;
+  githubAssetId?: number;
+  githubTagName?: string;
+  githubDownloadUrl?: string;
+  storageBackend?: 'firestore_chunks' | 'github';
   createdAt: string;
   updatedAt: string;
 }
@@ -208,7 +213,6 @@ export async function getReleaseById(id: string): Promise<ReleaseMetadata | null
 }
 
 export async function saveRelease(release: ReleaseMetadata): Promise<void> {
-  clearReleasesInMemoryCache();
   const rawRelease: ReleaseMetadata = {
     ...release,
     updatedAt: new Date().toISOString(),
@@ -222,20 +226,171 @@ export async function saveRelease(release: ReleaseMetadata): Promise<void> {
   // 1. Persist permanently to Cloud Firestore
   await serverSetDocumentById('releases', updatedRelease.id, updatedRelease);
 
-  // 2. Also save to local storage file as backup
-  try {
-    ensureDataDirs();
-    const { releasesFile } = getStoragePaths();
-    const all = await getAllReleases();
-    const index = all.findIndex((r) => r.id === updatedRelease.id);
-    if (index >= 0) {
-      all[index] = updatedRelease;
+  // 2. Update in-memory releasesCache in-place (without clearing and triggering a full collection scan)
+  if (releasesCache) {
+    const existingIdx = releasesCache.data.findIndex((r) => r.id === updatedRelease.id);
+    if (existingIdx >= 0) {
+      const nextData = [...releasesCache.data];
+      nextData[existingIdx] = updatedRelease;
+      releasesCache = { data: nextData, cachedAt: Date.now() };
     } else {
-      all.push(updatedRelease);
+      releasesCache = { data: [...releasesCache.data, updatedRelease], cachedAt: Date.now() };
     }
-    fs.writeFileSync(releasesFile, JSON.stringify(all, null, 2), 'utf-8');
-  } catch (err) {
-    console.warn('Local releases backup write notice:', err);
+  }
+
+  // 3. Save to local storage file as backup ONLY in non-serverless local development
+  // (never scan Firestore via getAllReleases() and never write /tmp backup on Vercel/serverless)
+  if (!IS_SERVERLESS) {
+    try {
+      ensureDataDirs();
+      const { releasesFile } = getStoragePaths();
+      let localList: ReleaseMetadata[] = [];
+      if (releasesCache) {
+        localList = [...releasesCache.data];
+      } else if (fs.existsSync(releasesFile)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(releasesFile, 'utf-8'));
+          if (Array.isArray(parsed)) {
+            localList = parsed;
+          }
+        } catch {
+          // Ignore malformed local backup file
+        }
+      }
+      const index = localList.findIndex((r) => r.id === updatedRelease.id);
+      if (index >= 0) {
+        localList[index] = updatedRelease;
+      } else {
+        localList.push(updatedRelease);
+      }
+      fs.writeFileSync(releasesFile, JSON.stringify(localList, null, 2), 'utf-8');
+    } catch (err) {
+      console.warn('Local releases backup write notice:', err);
+    }
+  }
+}
+
+/**
+ * Performs a targeted Firestore merge update for release notification fields
+ * (`notificationSentAt`, `notificationMessageId`, `updatedAt`) and updates `releasesCache`
+ * in-place without re-uploading the entire document or scanning the `releases` collection.
+ */
+export async function updateReleaseNotificationMetadata(
+  releaseId: string,
+  notificationSentAt: string,
+  notificationMessageId?: string
+): Promise<void> {
+  if (!releaseId || !notificationSentAt) return;
+  const updatedAt = new Date().toISOString();
+  const patch: Record<string, any> = {
+    notificationSentAt,
+    updatedAt,
+  };
+  if (notificationMessageId !== undefined) {
+    patch.notificationMessageId = notificationMessageId;
+  }
+
+  await serverSetDocumentById('releases', releaseId, patch, { merge: true });
+
+  if (releasesCache) {
+    const idx = releasesCache.data.findIndex((r) => r.id === releaseId);
+    if (idx >= 0) {
+      const nextData = [...releasesCache.data];
+      nextData[idx] = {
+        ...nextData[idx],
+        notificationSentAt,
+        ...(notificationMessageId !== undefined ? { notificationMessageId } : {}),
+        updatedAt,
+      };
+      releasesCache = { data: nextData, cachedAt: Date.now() };
+    }
+  }
+
+  if (!IS_SERVERLESS) {
+    try {
+      ensureDataDirs();
+      const { releasesFile } = getStoragePaths();
+      if (fs.existsSync(releasesFile)) {
+        const parsed = JSON.parse(fs.readFileSync(releasesFile, 'utf-8'));
+        if (Array.isArray(parsed)) {
+          const idx = parsed.findIndex((r: any) => r && r.id === releaseId);
+          if (idx >= 0) {
+            parsed[idx] = {
+              ...parsed[idx],
+              notificationSentAt,
+              ...(notificationMessageId !== undefined ? { notificationMessageId } : {}),
+              updatedAt,
+            };
+            fs.writeFileSync(releasesFile, JSON.stringify(parsed, null, 2), 'utf-8');
+          }
+        }
+      }
+    } catch {
+      // Ignore local backup update notice
+    }
+  }
+}
+
+/**
+ * Performs a write-ahead Firestore merge update for GitHub Releases asset metadata
+ * (`githubReleaseId`, `githubAssetId`, `githubTagName`, `githubDownloadUrl`, `storageBackend`)
+ * while preserving the current `isPublished` state and updating `releasesCache` in-place.
+ */
+export async function updateReleaseGitHubMetadata(
+  releaseId: string,
+  meta: {
+    githubReleaseId: number;
+    githubAssetId: number;
+    githubTagName: string;
+    githubDownloadUrl: string;
+    storageBackend?: 'firestore_chunks' | 'github';
+  }
+): Promise<void> {
+  if (!releaseId) return;
+  const updatedAt = new Date().toISOString();
+  const patch: Record<string, any> = {
+    githubReleaseId: meta.githubReleaseId,
+    githubAssetId: meta.githubAssetId,
+    githubTagName: meta.githubTagName,
+    githubDownloadUrl: meta.githubDownloadUrl,
+    storageBackend: meta.storageBackend || 'github',
+    updatedAt,
+  };
+
+  await serverSetDocumentById('releases', releaseId, patch, { merge: true });
+
+  if (releasesCache) {
+    const idx = releasesCache.data.findIndex((r) => r.id === releaseId);
+    if (idx >= 0) {
+      const nextData = [...releasesCache.data];
+      nextData[idx] = {
+        ...nextData[idx],
+        ...patch,
+      };
+      releasesCache = { data: nextData, cachedAt: Date.now() };
+    }
+  }
+
+  if (!IS_SERVERLESS) {
+    try {
+      ensureDataDirs();
+      const { releasesFile } = getStoragePaths();
+      if (fs.existsSync(releasesFile)) {
+        const parsed = JSON.parse(fs.readFileSync(releasesFile, 'utf-8'));
+        if (Array.isArray(parsed)) {
+          const idx = parsed.findIndex((r: any) => r && r.id === releaseId);
+          if (idx >= 0) {
+            parsed[idx] = {
+              ...parsed[idx],
+              ...patch,
+            };
+            fs.writeFileSync(releasesFile, JSON.stringify(parsed, null, 2), 'utf-8');
+          }
+        }
+      }
+    } catch {
+      // Ignore local backup update notice
+    }
   }
 }
 
@@ -254,7 +409,6 @@ export async function deleteStoredChunks(storageKey: string, totalChunks: number
 
 export async function deleteRelease(id: string): Promise<boolean> {
   if (!id) return false;
-  clearReleasesInMemoryCache();
 
   const existingRecord = await getReleaseById(id);
   if (!existingRecord) return false;
@@ -264,6 +418,14 @@ export async function deleteRelease(id: string): Promise<boolean> {
     await serverDeleteDocumentById('releases', id);
   } catch (err) {
     console.error('Firestore deleteRelease error:', err);
+  }
+
+  // Update in-memory cache in-place without triggering a full collection scan
+  if (releasesCache) {
+    releasesCache = {
+      data: releasesCache.data.filter((r) => r.id !== id),
+      cachedAt: Date.now(),
+    };
   }
 
   // 2. Delete binary chunks from Cloud Firestore apk_chunks collection
@@ -304,13 +466,19 @@ export async function deleteRelease(id: string): Promise<boolean> {
     }
   }
 
-  // 5. Update local backup file
-  try {
-    const all = await getAllReleases();
-    const filtered = all.filter((r) => r.id !== id);
-    fs.writeFileSync(releasesFile, JSON.stringify(filtered, null, 2), 'utf-8');
-  } catch (err) {
-    console.warn('Local releases backup update notice:', err);
+  // 5. Update local backup file ONLY in non-serverless local development without scanning Firestore
+  if (!IS_SERVERLESS) {
+    try {
+      if (fs.existsSync(releasesFile)) {
+        const parsed = JSON.parse(fs.readFileSync(releasesFile, 'utf-8'));
+        if (Array.isArray(parsed)) {
+          const filtered = parsed.filter((r: any) => r && r.id !== id);
+          fs.writeFileSync(releasesFile, JSON.stringify(filtered, null, 2), 'utf-8');
+        }
+      }
+    } catch (err) {
+      console.warn('Local releases backup update notice:', err);
+    }
   }
 
   return true;
@@ -320,8 +488,25 @@ export async function deleteRelease(id: string): Promise<boolean> {
 // PERSISTENT APK BINARY CHUNK OPERATIONS (FIRESTORE + STORAGE)
 // ----------------------------------------------------
 
-// Number of Firestore chunk reads to execute concurrently during finalize/reassembly
-const CHUNK_READ_BATCH_SIZE = 10;
+// Number of Firestore chunk reads to execute concurrently during finalize/reassembly (15 chunks = 4 controlled waves for 55 chunks)
+export const CHUNK_READ_BATCH_SIZE = 15;
+const MAX_CHUNK_READ_ATTEMPTS = 3;
+
+async function readChunkDocumentWithRetry(storageKey: string, idx: number) {
+  const docId = `${storageKey}_chunk_${idx}`;
+  let lastErr: unknown = null;
+  for (let attempt = 1; attempt <= MAX_CHUNK_READ_ATTEMPTS; attempt++) {
+    try {
+      return await serverGetDocumentById('apk_chunks', docId);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < MAX_CHUNK_READ_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, 40 * attempt));
+      }
+    }
+  }
+  throw lastErr;
+}
 
 export interface ChunkVerificationReport {
   verified: boolean;
@@ -411,7 +596,7 @@ export async function getUploadedChunkIndices(
     const batchEnd = Math.min(batchStart + CHUNK_READ_BATCH_SIZE, totalChunks);
     const indices = Array.from({ length: batchEnd - batchStart }, (_, i) => batchStart + i);
     const snaps = await Promise.all(
-      indices.map((idx) => serverGetDocumentById('apk_chunks', `${storageKey}_chunk_${idx}`))
+      indices.map((idx) => readChunkDocumentWithRetry(storageKey, idx))
     );
     for (let k = 0; k < snaps.length; k++) {
       const idx = indices[k];
@@ -460,7 +645,7 @@ export async function verifyAndAssembleStoredChunks(
       const batchEnd = Math.min(batchStart + CHUNK_READ_BATCH_SIZE, totalChunks);
       const indices = Array.from({ length: batchEnd - batchStart }, (_, i) => batchStart + i);
       const snaps = await Promise.all(
-        indices.map((idx) => serverGetDocumentById('apk_chunks', `${storageKey}_chunk_${idx}`))
+        indices.map((idx) => readChunkDocumentWithRetry(storageKey, idx))
       );
 
       for (let k = 0; k < snaps.length; k++) {
@@ -612,6 +797,45 @@ export async function hasApkBinary(release: ReleaseMetadata | null | undefined):
   }
 
   return false;
+}
+
+/**
+ * Safely resolves whether a release record's APK binary is verified without
+ * performing an unnecessary 512 KB Firestore `apk_chunks` read when `binaryVerified: true`
+ * and required release metadata fields are intact.
+ * Falls back to `hasApkBinary()` only if `binaryVerified` is missing or release metadata is incomplete.
+ */
+export async function resolveReleaseBinaryVerified(
+  release: ReleaseMetadata | null | undefined
+): Promise<boolean> {
+  if (!release || typeof release !== 'object') {
+    return false;
+  }
+  if (typeof release.storageKey !== 'string' || !release.storageKey.trim()) {
+    return false;
+  }
+  if (release.binaryVerified === false) {
+    return false;
+  }
+
+  const hasValidMetadata =
+    typeof release.id === 'string' &&
+    release.id.trim().length > 0 &&
+    typeof release.versionName === 'string' &&
+    release.versionName.trim().length > 0 &&
+    typeof release.versionCode === 'number' &&
+    Number.isInteger(release.versionCode) &&
+    release.versionCode > 0 &&
+    typeof release.fileSize === 'number' &&
+    release.fileSize > 0 &&
+    typeof release.downloadUrl === 'string' &&
+    release.downloadUrl.trim().length > 0;
+
+  if (release.binaryVerified === true && hasValidMetadata) {
+    return true;
+  }
+
+  return hasApkBinary(release);
 }
 
 /**

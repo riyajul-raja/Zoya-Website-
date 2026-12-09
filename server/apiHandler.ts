@@ -6,6 +6,8 @@ import {
   getLatestPublishedRelease,
   getReleaseById,
   saveRelease,
+  updateReleaseNotificationMetadata,
+  updateReleaseGitHubMetadata,
   deleteRelease,
   deleteStoredChunks,
   storeApkBuffer,
@@ -14,6 +16,7 @@ import {
   verifyAndAssembleStoredChunks,
   getUploadedChunkIndices,
   hasApkBinary,
+  resolveReleaseBinaryVerified,
   getApkBuffer,
   formatBytes,
   isValidApkHeader,
@@ -21,6 +24,14 @@ import {
   ReleaseMetadata,
   ReleaseManifest,
 } from './storage';
+import {
+  GitHubReleasesError,
+  uploadAndVerifyGitHubDraftReleaseAsset,
+  finalizeGitHubReleasePublication,
+  revertGitHubReleaseToDraft,
+  resolveGitHubAssetRedirectUrl,
+  verifyGitHubReleasesConnectionReadOnly,
+} from './githubReleases';
 import {
   parseApkBuffer,
   OFFICIAL_ZOYA_PACKAGE,
@@ -140,15 +151,66 @@ function buildAdminSessionCookie(
   return parts.join('; ');
 }
 
-export function sendJson(res: ServerResponse, status: number, data: unknown) {
+export const PUBLIC_RELEASE_CACHE_CONTROL =
+  'public, max-age=30, s-maxage=60, stale-while-revalidate=120';
+
+export function sendJson(
+  res: ServerResponse,
+  status: number,
+  data: unknown,
+  cacheControl = 'no-store, no-cache, must-revalidate'
+) {
   if (res.writableEnded || res.headersSent) {
     return;
   }
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Cache-Control', cacheControl);
   res.end(JSON.stringify(data));
 }
+
+/**
+ * Strips internal storage, GitHub asset, and notification implementation fields from public release responses
+ * while preserving all public metadata used by the website UI.
+ */
+function sanitizePublicReleaseForResponse(
+  release: ReleaseMetadata,
+  binaryVerified: boolean
+): Omit<
+  ReleaseMetadata,
+  | 'storageKey'
+  | 'storagePath'
+  | 'chunkCount'
+  | 'notificationSentAt'
+  | 'notificationMessageId'
+  | 'githubReleaseId'
+  | 'githubAssetId'
+  | 'githubTagName'
+  | 'githubDownloadUrl'
+  | 'storageBackend'
+> {
+  const {
+    storageKey: _storageKey,
+    storagePath: _storagePath,
+    chunkCount: _chunkCount,
+    notificationSentAt: _notificationSentAt,
+    notificationMessageId: _notificationMessageId,
+    githubReleaseId: _githubReleaseId,
+    githubAssetId: _githubAssetId,
+    githubTagName: _githubTagName,
+    githubDownloadUrl: _githubDownloadUrl,
+    storageBackend: _storageBackend,
+    ...publicFields
+  } = release;
+
+  return {
+    ...publicFields,
+    binaryVerified,
+  };
+}
+
+// Tracks in-flight POST /api/admin/publish operations per draftId to prevent concurrent duplicate publication
+const inFlightPublishDraftIds = new Set<string>();
 
 export function sendError(res: ServerResponse, status: number, message: string, code?: string) {
   sendJson(res, status, {
@@ -902,22 +964,29 @@ export async function handleApiRequest(
     if (pathname === '/api/releases/latest' && method === 'GET') {
       const latest = await getLatestPublishedRelease();
       if (!latest) {
-        sendJson(res, 200, {
-          published: false,
-          message: 'No official APK release has been published yet.',
-        });
+        sendJson(
+          res,
+          200,
+          {
+            published: false,
+            message: 'No official APK release has been published yet.',
+          },
+          PUBLIC_RELEASE_CACHE_CONTROL
+        );
         return true;
       }
 
-      const binaryVerified = await hasApkBinary(latest);
+      const binaryVerified = await resolveReleaseBinaryVerified(latest);
 
-      sendJson(res, 200, {
-        published: true,
-        release: {
-          ...latest,
-          binaryVerified,
+      sendJson(
+        res,
+        200,
+        {
+          published: true,
+          release: sanitizePublicReleaseForResponse(latest, binaryVerified),
         },
-      });
+        PUBLIC_RELEASE_CACHE_CONTROL
+      );
       return true;
     }
 
@@ -925,9 +994,14 @@ export async function handleApiRequest(
     if (pathname === '/api/releases/manifest' && method === 'GET') {
       const latest = await getLatestPublishedRelease();
       if (!latest) {
-        sendJson(res, 404, {
-          error: 'No published releases found',
-        });
+        sendJson(
+          res,
+          404,
+          {
+            error: 'No published releases found',
+          },
+          PUBLIC_RELEASE_CACHE_CONTROL
+        );
         return true;
       }
 
@@ -949,7 +1023,7 @@ export async function handleApiRequest(
         publishedAt: latest.publishedAt || latest.createdAt,
       };
 
-      sendJson(res, 200, manifest);
+      sendJson(res, 200, manifest, PUBLIC_RELEASE_CACHE_CONTROL);
       return true;
     }
 
@@ -964,11 +1038,31 @@ export async function handleApiRequest(
         targetRelease = await getLatestPublishedRelease();
       }
 
-      if (!targetRelease) {
+      // Never allow unpublished draft releases to be downloaded via the public endpoint
+      if (!targetRelease || !targetRelease.isPublished) {
         sendError(res, 404, 'Release not found.');
         return true;
       }
 
+      // If this published release is backed by GitHub Releases storage, issue a 302 redirect
+      const githubDownloadUrl =
+        typeof targetRelease.githubDownloadUrl === 'string'
+          ? targetRelease.githubDownloadUrl.trim()
+          : '';
+      if (githubDownloadUrl.startsWith('https://')) {
+        const redirectLocation = await resolveGitHubAssetRedirectUrl(
+          githubDownloadUrl,
+          method === 'HEAD' ? 'HEAD' : 'GET'
+        );
+        res.statusCode = 302;
+        res.setHeader('Location', redirectLocation);
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.end();
+        return true;
+      }
+
+      // Existing Firestore chunks download path (preserved for v1.0.2 and legacy releases)
       const apkBuffer = await getApkBuffer(
         targetRelease.storageKey,
         targetRelease.storagePath,
@@ -1426,6 +1520,24 @@ export async function handleApiRequest(
         return true;
       }
 
+      // Temporary Admin-Protected READ-ONLY GitHub Releases Connection Test Endpoint
+      if (
+        method === 'GET' &&
+        (pathname === '/api/admin/github-test' ||
+          pathname === '/api/admin/releases/github-test' ||
+          (pathname === '/api/admin/releases' &&
+            parsedUrl.searchParams.get('action') === 'github-test'))
+      ) {
+        const result = await verifyGitHubReleasesConnectionReadOnly();
+        sendJson(
+          res,
+          200,
+          result,
+          'no-store, no-cache, must-revalidate, private'
+        );
+        return true;
+      }
+
       // GET /api/admin/releases
       if (pathname === '/api/admin/releases' && method === 'GET') {
         const [releases, fcmStatus] = await Promise.all([
@@ -1437,11 +1549,16 @@ export async function handleApiRequest(
         const enriched = await Promise.all(
           releases.map(async (r) => ({
             ...r,
-            binaryVerified: await hasApkBinary(r),
+            binaryVerified: await resolveReleaseBinaryVerified(r),
           }))
         );
 
-        sendJson(res, 200, { success: true, releases: enriched, fcmStatus });
+        sendJson(
+          res,
+          200,
+          { success: true, releases: enriched, fcmStatus },
+          'no-store, no-cache, must-revalidate, private'
+        );
         return true;
       }
 
@@ -1805,138 +1922,270 @@ export async function handleApiRequest(
           releaseNotes?: string;
         }>(req);
 
-        if (!body.draftId) {
+        const draftId = typeof body.draftId === 'string' ? body.draftId.trim() : '';
+        if (!draftId) {
           sendError(res, 400, 'Draft ID is required.');
           return true;
         }
 
-        const draft = await getReleaseById(body.draftId);
-        if (!draft) {
-          sendError(res, 404, 'Draft release record not found.');
-          return true;
-        }
-
-        if (draft.isPublished) {
-          sendError(res, 400, `Release ${draft.versionName} (versionCode ${draft.versionCode}) is already published.`);
-          return true;
-        }
-
-        const binaryExists = await hasApkBinary(draft);
-        if (!binaryExists) {
+        if (inFlightPublishDraftIds.has(draftId)) {
           sendError(
             res,
-            400,
-            'Cannot publish release: APK binary is missing from persistent cloud storage. Please re-upload the APK file.'
+            409,
+            'Release publication is already in progress for this draft. Please wait for the active publish operation to finish.',
+            'PUBLISH_IN_PROGRESS'
           );
           return true;
         }
 
-        // Ensure metadata was genuinely extracted from the APK binary
-        let versionName = (draft.versionName || '').trim();
-        let versionCode = Number(draft.versionCode);
-        let applicationId = (draft.applicationId || '').trim();
-        let minAndroidVersion = draft.minAndroidVersion;
-        let minSdkVersion = draft.minSdkVersion ?? null;
-        let targetSdkVersion = draft.targetSdkVersion ?? null;
-        let targetAndroidVersion = draft.targetAndroidVersion ?? null;
-        let fileSize = draft.fileSize;
-        let fileSizeFormatted = draft.fileSizeFormatted;
-
-        if (!versionName || !versionCode || !applicationId) {
-          const apkBuffer = await getApkBuffer(draft.storageKey, draft.storagePath, draft.chunkCount);
-          if (!apkBuffer) {
-            sendError(res, 400, 'Cannot read APK binary to verify release metadata.');
+        inFlightPublishDraftIds.add(draftId);
+        try {
+          const draft = await getReleaseById(draftId);
+          if (!draft) {
+            sendError(res, 404, 'Draft release record not found.');
             return true;
           }
-          try {
-            const parsed = parseApkBuffer(apkBuffer);
-            versionName = parsed.versionName;
-            versionCode = parsed.versionCode;
-            applicationId = parsed.packageName;
-            minAndroidVersion = parsed.minAndroidVersion;
-            minSdkVersion = parsed.minSdkVersion;
-            targetSdkVersion = parsed.targetSdkVersion;
-            targetAndroidVersion = parsed.targetAndroidVersion;
-            fileSize = parsed.fileSize;
-            fileSizeFormatted = parsed.fileSizeFormatted;
-          } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid APK binary.');
-            return true;
-          }
-        }
 
-        if (applicationId !== OFFICIAL_ZOYA_PACKAGE) {
-          sendError(
-            res,
-            400,
-            `Cannot publish release: APK package name "${applicationId}" does not match official Zoya package "${OFFICIAL_ZOYA_PACKAGE}".`
-          );
-          return true;
-        }
-
-        if (!versionName) {
-          sendError(res, 400, 'Cannot publish release: APK versionName is missing.');
-          return true;
-        }
-
-        if (!versionCode || isNaN(versionCode) || versionCode <= 0 || !Number.isInteger(versionCode)) {
-          sendError(res, 400, 'Cannot publish release: APK versionCode must be a positive integer.');
-          return true;
-        }
-
-        const latestPublished = await getLatestPublishedRelease();
-        if (latestPublished && latestPublished.id !== draft.id) {
-          if (versionCode <= latestPublished.versionCode) {
+          if (draft.isPublished) {
             sendError(
               res,
               400,
-              `Cannot publish release: APK versionCode (${versionCode}) must be strictly greater than the currently published release (${latestPublished.versionName}, versionCode ${latestPublished.versionCode}) to prevent duplicate or downgrade releases.`
+              `Release ${draft.versionName} (versionCode ${draft.versionCode}) is already published.`
             );
             return true;
           }
+
+          // Reassemble and verify the full APK binary from persistent Firestore chunks before GitHub upload
+          const apkBuffer = await getApkBuffer(
+            draft.storageKey,
+            draft.storagePath,
+            draft.chunkCount
+          );
+          if (!apkBuffer || !isValidApkHeader(apkBuffer)) {
+            sendError(
+              res,
+              400,
+              'Cannot publish release: APK binary is missing or corrupted in persistent cloud storage. Please re-upload the APK file.'
+            );
+            return true;
+          }
+
+          const actualSha256 = crypto.createHash('sha256').update(apkBuffer).digest('hex');
+          if (draft.sha256 && actualSha256.toLowerCase() !== draft.sha256.trim().toLowerCase()) {
+            sendError(
+              res,
+              400,
+              'Cannot publish release: Assembled APK SHA-256 checksum does not match draft SHA-256.'
+            );
+            return true;
+          }
+
+          // Ensure metadata was genuinely extracted from the APK binary
+          let versionName = (draft.versionName || '').trim();
+          let versionCode = Number(draft.versionCode);
+          let applicationId = (draft.applicationId || '').trim();
+          let minAndroidVersion = draft.minAndroidVersion;
+          let minSdkVersion = draft.minSdkVersion ?? null;
+          let targetSdkVersion = draft.targetSdkVersion ?? null;
+          let targetAndroidVersion = draft.targetAndroidVersion ?? null;
+          const fileSize = apkBuffer.length;
+          const fileSizeFormatted = formatBytes(apkBuffer.length);
+
+          if (!versionName || !versionCode || !applicationId) {
+            try {
+              const parsed = parseApkBuffer(apkBuffer);
+              versionName = parsed.versionName;
+              versionCode = parsed.versionCode;
+              applicationId = parsed.packageName;
+              minAndroidVersion = parsed.minAndroidVersion;
+              minSdkVersion = parsed.minSdkVersion;
+              targetSdkVersion = parsed.targetSdkVersion;
+              targetAndroidVersion = parsed.targetAndroidVersion;
+            } catch (err) {
+              sendError(res, 400, err instanceof Error ? err.message : 'Invalid APK binary.');
+              return true;
+            }
+          }
+
+          if (applicationId !== OFFICIAL_ZOYA_PACKAGE) {
+            sendError(
+              res,
+              400,
+              `Cannot publish release: APK package name "${applicationId}" does not match official Zoya package "${OFFICIAL_ZOYA_PACKAGE}".`
+            );
+            return true;
+          }
+
+          if (!versionName) {
+            sendError(res, 400, 'Cannot publish release: APK versionName is missing.');
+            return true;
+          }
+
+          if (!versionCode || isNaN(versionCode) || versionCode <= 0 || !Number.isInteger(versionCode)) {
+            sendError(res, 400, 'Cannot publish release: APK versionCode must be a positive integer.');
+            return true;
+          }
+
+          const latestPublished = await getLatestPublishedRelease();
+          if (latestPublished && latestPublished.id !== draft.id) {
+            if (versionCode <= latestPublished.versionCode) {
+              sendError(
+                res,
+                400,
+                `Cannot publish release: APK versionCode (${versionCode}) must be strictly greater than the currently published release (${latestPublished.versionName}, versionCode ${latestPublished.versionCode}) to prevent duplicate or downgrade releases.`
+              );
+              return true;
+            }
+          }
+
+          const cleanReleaseNotes = (body.releaseNotes || '').trim();
+
+          // Step 1: Upload APK to GitHub Releases as an unpublished draft and verify exact asset size
+          let githubUpload;
+          try {
+            githubUpload = await uploadAndVerifyGitHubDraftReleaseAsset({
+              draftId: draft.id,
+              versionName,
+              versionCode,
+              fileName: draft.fileName,
+              expectedFileSize: draft.fileSize > 0 ? draft.fileSize : fileSize,
+              sha256: actualSha256,
+              releaseNotes: cleanReleaseNotes,
+              apkBuffer,
+              existingGitHubReleaseId: draft.githubReleaseId ?? null,
+            });
+          } catch (ghErr) {
+            if (ghErr instanceof GitHubReleasesError) {
+              sendError(res, ghErr.status, ghErr.message, ghErr.code);
+              return true;
+            }
+            sendError(
+              res,
+              502,
+              ghErr instanceof Error
+                ? ghErr.message
+                : 'Failed to upload APK binary to GitHub Releases.'
+            );
+            return true;
+          }
+
+          // Step 2: Write-ahead GitHub release/asset metadata to Firestore while keeping isPublished: false
+          try {
+            await updateReleaseGitHubMetadata(draft.id, {
+              githubReleaseId: githubUpload.githubReleaseId,
+              githubAssetId: githubUpload.githubAssetId,
+              githubTagName: githubUpload.githubTagName,
+              githubDownloadUrl: githubUpload.githubDownloadUrl,
+              storageBackend: 'github',
+            });
+          } catch {
+            sendError(
+              res,
+              503,
+              'Cloud Firestore is temporarily unavailable while recording GitHub release checkpoint. Please retry publishing.',
+              'STORAGE_UNAVAILABLE'
+            );
+            return true;
+          }
+
+          // Step 3: Flip GitHub Release from draft: true to draft: false (live)
+          try {
+            await finalizeGitHubReleasePublication(githubUpload.githubReleaseId);
+          } catch (ghPubErr) {
+            if (ghPubErr instanceof GitHubReleasesError) {
+              sendError(res, ghPubErr.status, ghPubErr.message, ghPubErr.code);
+              return true;
+            }
+            sendError(
+              res,
+              502,
+              ghPubErr instanceof Error
+                ? ghPubErr.message
+                : 'Failed to finalize release publication on GitHub Releases.'
+            );
+            return true;
+          }
+
+          // Step 4: Persist isPublished: true in Cloud Firestore with automatic retry & reverse compensation
+          const nowIso = new Date().toISOString();
+          const serverReleaseDate = nowIso.split('T')[0];
+
+          const updatedRelease: ReleaseMetadata = {
+            ...draft,
+            versionName,
+            versionCode,
+            applicationId,
+            fileSize,
+            fileSizeFormatted,
+            sha256: actualSha256,
+            releaseNotes: cleanReleaseNotes,
+            minAndroidVersion,
+            minSdkVersion,
+            targetSdkVersion,
+            targetAndroidVersion,
+            releaseDate: serverReleaseDate,
+            isPublished: true,
+            binaryVerified: true,
+            githubReleaseId: githubUpload.githubReleaseId,
+            githubAssetId: githubUpload.githubAssetId,
+            githubTagName: githubUpload.githubTagName,
+            githubDownloadUrl: githubUpload.githubDownloadUrl,
+            storageBackend: 'github',
+            publishedAt: nowIso,
+            updatedAt: nowIso,
+          };
+
+          let firestoreCommitted = false;
+          let lastFirestoreErr: unknown = null;
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            try {
+              await saveRelease(updatedRelease);
+              firestoreCommitted = true;
+              break;
+            } catch (fsErr) {
+              lastFirestoreErr = fsErr;
+              if (attempt < 3) {
+                await new Promise((resolve) => setTimeout(resolve, 150 * attempt));
+              }
+            }
+          }
+
+          if (!firestoreCommitted) {
+            // Reverse compensation: revert GitHub Release back to draft: true so unpublished release is never live
+            await revertGitHubReleaseToDraft(githubUpload.githubReleaseId);
+            console.error('Firestore commit failed after GitHub publish; reverted GitHub release to draft:', lastFirestoreErr);
+            sendError(
+              res,
+              503,
+              'Failed to commit published release state to Cloud Firestore. GitHub Release was safely reverted to draft state; please retry.',
+              'STORAGE_UNAVAILABLE'
+            );
+            return true;
+          }
+
+          // Step 5: Trigger idempotent FCM push notification ONLY after Firestore publish is confirmed
+          const notificationResult = await sendReleasePushNotification(updatedRelease);
+
+          if (notificationResult.sent && notificationResult.sentAt) {
+            updatedRelease.notificationSentAt = notificationResult.sentAt;
+            updatedRelease.notificationMessageId = notificationResult.messageId;
+            await updateReleaseNotificationMetadata(
+              updatedRelease.id,
+              notificationResult.sentAt,
+              notificationResult.messageId
+            );
+          }
+
+          sendJson(res, 200, {
+            success: true,
+            message: 'Release published successfully.',
+            release: updatedRelease,
+            notification: notificationResult,
+          });
+          return true;
+        } finally {
+          inFlightPublishDraftIds.delete(draftId);
         }
-
-        // Automatically set the release date and publication timestamp from the server's clock
-        const nowIso = new Date().toISOString();
-        const serverReleaseDate = nowIso.split('T')[0];
-
-        const updatedRelease: ReleaseMetadata = {
-          ...draft,
-          versionName,
-          versionCode,
-          applicationId,
-          fileSize,
-          fileSizeFormatted,
-          releaseNotes: (body.releaseNotes || '').trim(),
-          minAndroidVersion,
-          minSdkVersion,
-          targetSdkVersion,
-          targetAndroidVersion,
-          releaseDate: serverReleaseDate,
-          isPublished: true,
-          binaryVerified: true,
-          publishedAt: nowIso,
-          updatedAt: nowIso,
-        };
-
-        await saveRelease(updatedRelease);
-
-        // Trigger idempotent FCM push notification ONLY after release is published and verified
-        const notificationResult = await sendReleasePushNotification(updatedRelease);
-
-        if (notificationResult.sent && notificationResult.sentAt) {
-          updatedRelease.notificationSentAt = notificationResult.sentAt;
-          updatedRelease.notificationMessageId = notificationResult.messageId;
-          await saveRelease(updatedRelease);
-        }
-
-        sendJson(res, 200, {
-          success: true,
-          message: 'Release published successfully.',
-          release: updatedRelease,
-          notification: notificationResult,
-        });
-        return true;
       }
 
       // DELETE /api/admin/releases/:id or /api/admin/releases?id=...

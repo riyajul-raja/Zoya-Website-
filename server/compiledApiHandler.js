@@ -230,6 +230,12 @@ async function getActiveServerFirestoreAdapter() {
         }));
       });
     },
+    async countCollectionDocs(collectionName) {
+      return withFirestoreRetry(db, async (activeDb) => {
+        const snap = await activeDb.collection(collectionName).count().get();
+        return Number(snap.data().count) || 0;
+      });
+    },
     async getDocumentById(collectionName, docId) {
       return withFirestoreRetry(db, async (activeDb) => {
         const snap = await activeDb.collection(collectionName).doc(docId).get();
@@ -300,6 +306,14 @@ async function serverRunTransaction(updateFunction) {
 async function serverGetCollectionDocs(collectionName) {
   const adapter = await getActiveServerFirestoreAdapter();
   return adapter.getCollectionDocs(collectionName);
+}
+async function serverCountCollectionDocs(collectionName) {
+  const adapter = await getActiveServerFirestoreAdapter();
+  if (typeof adapter.countCollectionDocs === "function") {
+    return adapter.countCollectionDocs(collectionName);
+  }
+  const docs = await adapter.getCollectionDocs(collectionName);
+  return docs.length;
 }
 async function serverGetDocumentById(collectionName, docId) {
   const adapter = await getActiveServerFirestoreAdapter();
@@ -376,9 +390,6 @@ function logStorageNotice(context, err) {
     console.warn(`${context}:`, err);
   }
 }
-function clearReleasesInMemoryCache() {
-  releasesCache = null;
-}
 async function getAllReleases() {
   if (releasesCache && Date.now() - releasesCache.cachedAt < RELEASES_CACHE_TTL_MS) {
     return releasesCache.data;
@@ -436,7 +447,6 @@ async function getReleaseById(id) {
   return all.find((r) => r.id === id) || null;
 }
 async function saveRelease(release) {
-  clearReleasesInMemoryCache();
   const rawRelease = {
     ...release,
     updatedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -445,19 +455,133 @@ async function saveRelease(release) {
     Object.entries(rawRelease).filter(([, v]) => v !== void 0)
   );
   await serverSetDocumentById("releases", updatedRelease.id, updatedRelease);
-  try {
-    ensureDataDirs();
-    const { releasesFile } = getStoragePaths();
-    const all = await getAllReleases();
-    const index = all.findIndex((r) => r.id === updatedRelease.id);
-    if (index >= 0) {
-      all[index] = updatedRelease;
+  if (releasesCache) {
+    const existingIdx = releasesCache.data.findIndex((r) => r.id === updatedRelease.id);
+    if (existingIdx >= 0) {
+      const nextData = [...releasesCache.data];
+      nextData[existingIdx] = updatedRelease;
+      releasesCache = { data: nextData, cachedAt: Date.now() };
     } else {
-      all.push(updatedRelease);
+      releasesCache = { data: [...releasesCache.data, updatedRelease], cachedAt: Date.now() };
     }
-    fs.writeFileSync(releasesFile, JSON.stringify(all, null, 2), "utf-8");
-  } catch (err) {
-    console.warn("Local releases backup write notice:", err);
+  }
+  if (!IS_SERVERLESS) {
+    try {
+      ensureDataDirs();
+      const { releasesFile } = getStoragePaths();
+      let localList = [];
+      if (releasesCache) {
+        localList = [...releasesCache.data];
+      } else if (fs.existsSync(releasesFile)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(releasesFile, "utf-8"));
+          if (Array.isArray(parsed)) {
+            localList = parsed;
+          }
+        } catch {
+        }
+      }
+      const index = localList.findIndex((r) => r.id === updatedRelease.id);
+      if (index >= 0) {
+        localList[index] = updatedRelease;
+      } else {
+        localList.push(updatedRelease);
+      }
+      fs.writeFileSync(releasesFile, JSON.stringify(localList, null, 2), "utf-8");
+    } catch (err) {
+      console.warn("Local releases backup write notice:", err);
+    }
+  }
+}
+async function updateReleaseNotificationMetadata(releaseId, notificationSentAt, notificationMessageId) {
+  if (!releaseId || !notificationSentAt) return;
+  const updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const patch = {
+    notificationSentAt,
+    updatedAt
+  };
+  if (notificationMessageId !== void 0) {
+    patch.notificationMessageId = notificationMessageId;
+  }
+  await serverSetDocumentById("releases", releaseId, patch, { merge: true });
+  if (releasesCache) {
+    const idx = releasesCache.data.findIndex((r) => r.id === releaseId);
+    if (idx >= 0) {
+      const nextData = [...releasesCache.data];
+      nextData[idx] = {
+        ...nextData[idx],
+        notificationSentAt,
+        ...notificationMessageId !== void 0 ? { notificationMessageId } : {},
+        updatedAt
+      };
+      releasesCache = { data: nextData, cachedAt: Date.now() };
+    }
+  }
+  if (!IS_SERVERLESS) {
+    try {
+      ensureDataDirs();
+      const { releasesFile } = getStoragePaths();
+      if (fs.existsSync(releasesFile)) {
+        const parsed = JSON.parse(fs.readFileSync(releasesFile, "utf-8"));
+        if (Array.isArray(parsed)) {
+          const idx = parsed.findIndex((r) => r && r.id === releaseId);
+          if (idx >= 0) {
+            parsed[idx] = {
+              ...parsed[idx],
+              notificationSentAt,
+              ...notificationMessageId !== void 0 ? { notificationMessageId } : {},
+              updatedAt
+            };
+            fs.writeFileSync(releasesFile, JSON.stringify(parsed, null, 2), "utf-8");
+          }
+        }
+      }
+    } catch {
+    }
+  }
+}
+async function updateReleaseGitHubMetadata(releaseId, meta) {
+  if (!releaseId) return;
+  const updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const patch = {
+    githubReleaseId: meta.githubReleaseId,
+    githubAssetId: meta.githubAssetId,
+    githubTagName: meta.githubTagName,
+    githubDownloadUrl: meta.githubDownloadUrl,
+    storageBackend: meta.storageBackend || "github",
+    updatedAt
+  };
+  await serverSetDocumentById("releases", releaseId, patch, { merge: true });
+  if (releasesCache) {
+    const idx = releasesCache.data.findIndex((r) => r.id === releaseId);
+    if (idx >= 0) {
+      const nextData = [...releasesCache.data];
+      nextData[idx] = {
+        ...nextData[idx],
+        ...patch
+      };
+      releasesCache = { data: nextData, cachedAt: Date.now() };
+    }
+  }
+  if (!IS_SERVERLESS) {
+    try {
+      ensureDataDirs();
+      const { releasesFile } = getStoragePaths();
+      if (fs.existsSync(releasesFile)) {
+        const parsed = JSON.parse(fs.readFileSync(releasesFile, "utf-8"));
+        if (Array.isArray(parsed)) {
+          const idx = parsed.findIndex((r) => r && r.id === releaseId);
+          if (idx >= 0) {
+            parsed[idx] = {
+              ...parsed[idx],
+              ...patch
+            };
+            fs.writeFileSync(releasesFile, JSON.stringify(parsed, null, 2), "utf-8");
+          }
+        }
+      }
+    } catch {
+    }
   }
 }
 async function deleteStoredChunks(storageKey, totalChunks) {
@@ -474,13 +598,18 @@ async function deleteStoredChunks(storageKey, totalChunks) {
 }
 async function deleteRelease(id) {
   if (!id) return false;
-  clearReleasesInMemoryCache();
   const existingRecord = await getReleaseById(id);
   if (!existingRecord) return false;
   try {
     await serverDeleteDocumentById("releases", id);
   } catch (err) {
     console.error("Firestore deleteRelease error:", err);
+  }
+  if (releasesCache) {
+    releasesCache = {
+      data: releasesCache.data.filter((r) => r.id !== id),
+      cachedAt: Date.now()
+    };
   }
   if (existingRecord.storageKey) {
     try {
@@ -516,53 +645,234 @@ async function deleteRelease(id) {
       }
     }
   }
-  try {
-    const all = await getAllReleases();
-    const filtered = all.filter((r) => r.id !== id);
-    fs.writeFileSync(releasesFile, JSON.stringify(filtered, null, 2), "utf-8");
-  } catch (err) {
-    console.warn("Local releases backup update notice:", err);
+  if (!IS_SERVERLESS) {
+    try {
+      if (fs.existsSync(releasesFile)) {
+        const parsed = JSON.parse(fs.readFileSync(releasesFile, "utf-8"));
+        if (Array.isArray(parsed)) {
+          const filtered = parsed.filter((r) => r && r.id !== id);
+          fs.writeFileSync(releasesFile, JSON.stringify(filtered, null, 2), "utf-8");
+        }
+      }
+    } catch (err) {
+      console.warn("Local releases backup update notice:", err);
+    }
   }
   return true;
 }
-async function storeApkChunk(storageKey, index, totalChunks, chunkBuffer) {
+var CHUNK_READ_BATCH_SIZE = 15;
+var MAX_CHUNK_READ_ATTEMPTS = 3;
+async function readChunkDocumentWithRetry(storageKey, idx) {
+  const docId = `${storageKey}_chunk_${idx}`;
+  let lastErr = null;
+  for (let attempt = 1; attempt <= MAX_CHUNK_READ_ATTEMPTS; attempt++) {
+    try {
+      return await serverGetDocumentById("apk_chunks", docId);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < MAX_CHUNK_READ_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, 40 * attempt));
+      }
+    }
+  }
+  throw lastErr;
+}
+async function storeApkChunk(storageKey, index, totalChunks, chunkBuffer, expectedSize, expectedChunkSha256) {
   if (!storageKey) {
     throw new Error("storageKey is required for chunk storage.");
+  }
+  if (!Number.isInteger(index) || index < 0 || !Number.isInteger(totalChunks) || totalChunks <= 0 || index >= totalChunks) {
+    throw new Error(`Invalid chunk coordinates: index=${index}, totalChunks=${totalChunks}.`);
+  }
+  if (!chunkBuffer || chunkBuffer.length === 0) {
+    throw new Error(`Chunk ${index + 1}/${totalChunks} is empty.`);
+  }
+  if (chunkBuffer.length > APK_CHUNK_SIZE) {
+    throw new Error(
+      `Chunk ${index + 1}/${totalChunks} size (${chunkBuffer.length} bytes) exceeds the 512 KB (${APK_CHUNK_SIZE} bytes) chunk architecture limit.`
+    );
+  }
+  if (index < totalChunks - 1 && chunkBuffer.length !== APK_CHUNK_SIZE) {
+    throw new Error(
+      `Non-final chunk ${index + 1}/${totalChunks} must be exactly ${APK_CHUNK_SIZE} bytes (received ${chunkBuffer.length} bytes).`
+    );
+  }
+  if (typeof expectedSize === "number" && Number.isFinite(expectedSize) && expectedSize > 0) {
+    if (chunkBuffer.length !== expectedSize) {
+      throw new Error(
+        `Chunk ${index + 1}/${totalChunks} truncated in transit: expected ${expectedSize} bytes, received ${chunkBuffer.length} bytes.`
+      );
+    }
+  }
+  if (expectedChunkSha256) {
+    const actualSha256 = crypto.createHash("sha256").update(chunkBuffer).digest("hex").toLowerCase();
+    if (actualSha256 !== expectedChunkSha256.trim().toLowerCase()) {
+      throw new Error(
+        `Chunk ${index + 1}/${totalChunks} SHA-256 mismatch: data corrupted in transit.`
+      );
+    }
   }
   if (index === 0 && !isValidApkHeader(chunkBuffer)) {
     throw new Error("Invalid APK file: Header does not match Android Package / ZIP format (magic bytes PK\\x03\\x04).");
   }
-  if (chunkBuffer.length > 9e5) {
-    throw new Error(`Chunk size (${chunkBuffer.length} bytes) exceeds safe Firestore document limit.`);
-  }
   const binarySlice = Buffer.from(chunkBuffer.buffer, chunkBuffer.byteOffset, chunkBuffer.byteLength);
+  const chunkSha256 = crypto.createHash("sha256").update(binarySlice).digest("hex");
   await serverSetDocumentById("apk_chunks", `${storageKey}_chunk_${index}`, {
     storageKey,
     index,
     totalChunks,
-    size: chunkBuffer.length,
+    size: binarySlice.length,
+    sha256: chunkSha256,
     data: binarySlice,
     createdAt: (/* @__PURE__ */ new Date()).toISOString()
   });
 }
-async function verifyStoredChunks(storageKey, totalChunks) {
-  if (!storageKey || totalChunks <= 0) return false;
-  try {
-    const firstSnap = await serverGetDocumentById("apk_chunks", `${storageKey}_chunk_0`);
-    if (!firstSnap.exists || !firstSnap.data) return false;
-    const firstBytes = extractBinaryBuffer(firstSnap.data.data);
-    if (!firstBytes || !isValidApkHeader(firstBytes)) return false;
-    if (totalChunks > 1) {
-      const lastSnap = await serverGetDocumentById(
-        "apk_chunks",
-        `${storageKey}_chunk_${totalChunks - 1}`
-      );
-      if (!lastSnap.exists) return false;
+async function getUploadedChunkIndices(storageKey, totalChunks) {
+  if (!storageKey || !Number.isInteger(totalChunks) || totalChunks <= 0) {
+    return [];
+  }
+  const uploaded = [];
+  for (let batchStart = 0; batchStart < totalChunks; batchStart += CHUNK_READ_BATCH_SIZE) {
+    const batchEnd = Math.min(batchStart + CHUNK_READ_BATCH_SIZE, totalChunks);
+    const indices = Array.from({ length: batchEnd - batchStart }, (_, i) => batchStart + i);
+    const snaps = await Promise.all(
+      indices.map((idx) => readChunkDocumentWithRetry(storageKey, idx))
+    );
+    for (let k = 0; k < snaps.length; k++) {
+      const idx = indices[k];
+      const snap = snaps[k];
+      if (!snap.exists || !snap.data) continue;
+      if (typeof snap.data.totalChunks === "number" && snap.data.totalChunks !== totalChunks) continue;
+      if (typeof snap.data.index === "number" && snap.data.index !== idx) continue;
+      if (typeof snap.data.storageKey === "string" && snap.data.storageKey !== storageKey) continue;
+      const buf = extractBinaryBuffer(snap.data.data);
+      if (!buf || buf.length === 0 || buf.length > APK_CHUNK_SIZE) continue;
+      if (idx < totalChunks - 1 && buf.length !== APK_CHUNK_SIZE) continue;
+      if (typeof snap.data.size === "number" && snap.data.size !== buf.length) continue;
+      if (idx === 0 && !isValidApkHeader(buf)) continue;
+      uploaded.push(idx);
     }
-    return true;
+  }
+  return uploaded;
+}
+async function verifyAndAssembleStoredChunks(storageKey, totalChunks, expectedFileSize) {
+  if (!storageKey || !Number.isInteger(totalChunks) || totalChunks <= 0) {
+    return {
+      verified: false,
+      missingChunks: [],
+      corruptedChunks: [],
+      actualTotalSize: 0,
+      reason: "Invalid storageKey or totalChunks parameter."
+    };
+  }
+  const missingChunks = [];
+  const corruptedChunks = [];
+  const chunkBuffers = new Array(totalChunks);
+  let actualTotalSize = 0;
+  try {
+    for (let batchStart = 0; batchStart < totalChunks; batchStart += CHUNK_READ_BATCH_SIZE) {
+      const batchEnd = Math.min(batchStart + CHUNK_READ_BATCH_SIZE, totalChunks);
+      const indices = Array.from({ length: batchEnd - batchStart }, (_, i) => batchStart + i);
+      const snaps = await Promise.all(
+        indices.map((idx) => readChunkDocumentWithRetry(storageKey, idx))
+      );
+      for (let k = 0; k < snaps.length; k++) {
+        const idx = indices[k];
+        const snap = snaps[k];
+        if (!snap.exists || !snap.data) {
+          missingChunks.push(idx);
+          continue;
+        }
+        if (typeof snap.data.totalChunks === "number" && snap.data.totalChunks !== totalChunks || typeof snap.data.index === "number" && snap.data.index !== idx || typeof snap.data.storageKey === "string" && snap.data.storageKey !== storageKey) {
+          corruptedChunks.push(idx);
+          continue;
+        }
+        const buf = extractBinaryBuffer(snap.data.data);
+        if (!buf || buf.length === 0 || buf.length > APK_CHUNK_SIZE) {
+          corruptedChunks.push(idx);
+          continue;
+        }
+        if (idx < totalChunks - 1 && buf.length !== APK_CHUNK_SIZE) {
+          corruptedChunks.push(idx);
+          continue;
+        }
+        if (typeof snap.data.size === "number" && snap.data.size !== buf.length) {
+          corruptedChunks.push(idx);
+          continue;
+        }
+        if (typeof snap.data.sha256 === "string" && snap.data.sha256.length === 64) {
+          const actualChunkSha = crypto.createHash("sha256").update(buf).digest("hex").toLowerCase();
+          if (actualChunkSha !== snap.data.sha256.toLowerCase()) {
+            corruptedChunks.push(idx);
+            continue;
+          }
+        }
+        if (idx === 0 && !isValidApkHeader(buf)) {
+          corruptedChunks.push(idx);
+          continue;
+        }
+        chunkBuffers[idx] = buf;
+        actualTotalSize += buf.length;
+      }
+    }
+    if (missingChunks.length > 0 || corruptedChunks.length > 0) {
+      const details = [];
+      if (missingChunks.length > 0) {
+        details.push(`missing chunk indices [${missingChunks.slice(0, 10).join(", ")}${missingChunks.length > 10 ? "..." : ""}]`);
+      }
+      if (corruptedChunks.length > 0) {
+        details.push(`corrupted chunk indices [${corruptedChunks.slice(0, 10).join(", ")}${corruptedChunks.length > 10 ? "..." : ""}]`);
+      }
+      return {
+        verified: false,
+        missingChunks,
+        corruptedChunks,
+        actualTotalSize,
+        reason: `APK chunk verification failed (${details.join("; ")}).`
+      };
+    }
+    if (typeof expectedFileSize === "number" && expectedFileSize > 0 && actualTotalSize !== expectedFileSize) {
+      return {
+        verified: false,
+        missingChunks: [],
+        corruptedChunks: [],
+        actualTotalSize,
+        reason: `Assembled APK size (${actualTotalSize} bytes) does not match expected file size (${expectedFileSize} bytes).`
+      };
+    }
+    const fullBuffer = Buffer.concat(chunkBuffers, actualTotalSize);
+    if (!isValidApkHeader(fullBuffer)) {
+      return {
+        verified: false,
+        missingChunks: [],
+        corruptedChunks: [0],
+        actualTotalSize,
+        reason: "Reassembled APK header does not match Android Package / ZIP format."
+      };
+    }
+    try {
+      ensureDataDirs();
+      const { apksDir } = getStoragePaths();
+      const localPath = path.join(apksDir, storageKey);
+      fs.writeFileSync(localPath, fullBuffer);
+    } catch {
+    }
+    return {
+      verified: true,
+      missingChunks: [],
+      corruptedChunks: [],
+      actualTotalSize,
+      apkBuffer: fullBuffer
+    };
   } catch (err) {
-    console.error("Error verifying stored APK chunks:", err);
-    return false;
+    console.error("Error verifying and assembling stored APK chunks:", err);
+    return {
+      verified: false,
+      missingChunks,
+      corruptedChunks,
+      actualTotalSize,
+      reason: err instanceof Error ? err.message : "Unexpected Firestore error while verifying APK chunks."
+    };
   }
 }
 async function hasApkBinary(release) {
@@ -583,6 +893,22 @@ async function hasApkBinary(release) {
     return true;
   }
   return false;
+}
+async function resolveReleaseBinaryVerified(release) {
+  if (!release || typeof release !== "object") {
+    return false;
+  }
+  if (typeof release.storageKey !== "string" || !release.storageKey.trim()) {
+    return false;
+  }
+  if (release.binaryVerified === false) {
+    return false;
+  }
+  const hasValidMetadata = typeof release.id === "string" && release.id.trim().length > 0 && typeof release.versionName === "string" && release.versionName.trim().length > 0 && typeof release.versionCode === "number" && Number.isInteger(release.versionCode) && release.versionCode > 0 && typeof release.fileSize === "number" && release.fileSize > 0 && typeof release.downloadUrl === "string" && release.downloadUrl.trim().length > 0;
+  if (release.binaryVerified === true && hasValidMetadata) {
+    return true;
+  }
+  return hasApkBinary(release);
 }
 async function storeApkBuffer(buffer, originalFilename) {
   if (!isValidApkHeader(buffer)) {
@@ -648,64 +974,529 @@ async function getApkBuffer(storageKey, storagePath, chunkCount) {
   }
   try {
     let total = chunkCount && chunkCount > 0 ? chunkCount : 0;
-    let chunk0Buffer = null;
     if (!total) {
       const snap0 = await serverGetDocumentById("apk_chunks", `${storageKey}_chunk_0`);
       if (snap0.exists && snap0.data) {
-        const bytes0 = extractBinaryBuffer(snap0.data.data);
-        if (bytes0) {
-          total = Number(snap0.data.totalChunks) || 1;
-          chunk0Buffer = bytes0;
-        }
+        total = Number(snap0.data.totalChunks) || 1;
       }
     }
     if (total > 0) {
-      const chunkBuffers = new Array(total);
-      const startIndex = chunk0Buffer ? 1 : 0;
-      if (chunk0Buffer) {
-        chunkBuffers[0] = chunk0Buffer;
-      }
-      if (startIndex < total) {
-        const indices = Array.from({ length: total - startIndex }, (_, idx) => idx + startIndex);
-        const snaps = await Promise.all(
-          indices.map((idx) => serverGetDocumentById("apk_chunks", `${storageKey}_chunk_${idx}`))
-        );
-        let allFound = true;
-        for (let k = 0; k < snaps.length; k++) {
-          const snap = snaps[k];
-          if (!snap.exists || !snap.data) {
-            allFound = false;
-            break;
-          }
-          const buf = extractBinaryBuffer(snap.data.data);
-          if (!buf) {
-            allFound = false;
-            break;
-          }
-          chunkBuffers[indices[k]] = buf;
-        }
-        if (allFound) {
-          const fullBuffer = Buffer.concat(chunkBuffers);
-          if (isValidApkHeader(fullBuffer)) {
-            try {
-              fs.writeFileSync(localPath, fullBuffer);
-            } catch {
-            }
-            return fullBuffer;
-          }
-        }
-      } else if (chunk0Buffer && isValidApkHeader(chunk0Buffer)) {
-        try {
-          fs.writeFileSync(localPath, chunk0Buffer);
-        } catch {
-        }
-        return chunk0Buffer;
+      const report = await verifyAndAssembleStoredChunks(storageKey, total);
+      if (report.verified && report.apkBuffer) {
+        return report.apkBuffer;
       }
     }
   } catch (err) {
     console.error(`Firestore apk_chunks download error for ${storageKey}:`, err);
   }
   return null;
+}
+
+// server/githubReleases.ts
+var DEFAULT_GITHUB_RELEASES_OWNER = "riyajul-raja";
+var DEFAULT_GITHUB_RELEASES_REPO = "Zoya-Releases";
+var GitHubReleasesError = class extends Error {
+  constructor(message, status = 502, code = "GITHUB_RELEASES_ERROR") {
+    super(message);
+    this.name = "GitHubReleasesError";
+    this.status = status;
+    this.code = code;
+  }
+};
+var testAdapterOverride2 = null;
+function stripSurroundingQuotes2(raw) {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') || trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+function redactSecrets(message, token) {
+  let clean = String(message || "Unknown GitHub Releases error");
+  if (token && token.length >= 4) {
+    clean = clean.split(token).join("[REDACTED_GITHUB_TOKEN]");
+  }
+  return clean.replace(/gh[pousr]_[A-Za-z0-9_]+/g, "[REDACTED_GITHUB_TOKEN]");
+}
+function getGitHubReleasesConfig() {
+  const token = stripSurroundingQuotes2(String(process.env.GITHUB_RELEASES_TOKEN || ""));
+  const owner = stripSurroundingQuotes2(String(process.env.GITHUB_RELEASES_OWNER || "")) || DEFAULT_GITHUB_RELEASES_OWNER;
+  const repo = stripSurroundingQuotes2(String(process.env.GITHUB_RELEASES_REPO || "")) || DEFAULT_GITHUB_RELEASES_REPO;
+  const isPlaceholder = !token || token.startsWith("CHANGE_ME") || token === "YOUR_GITHUB_TOKEN";
+  return {
+    configured: Boolean(!isPlaceholder && owner && repo),
+    owner,
+    repo,
+    token: isPlaceholder ? "" : token
+  };
+}
+function buildGitHubReleaseTagName(versionName, versionCode) {
+  const cleanVersion = (versionName || "0.0.0").trim().replace(/[^a-zA-Z0-9._-]/g, "-");
+  return `v${cleanVersion}-b${Number(versionCode) || 0}`;
+}
+function buildGitHubAssetFileName(versionName) {
+  const cleanVersion = (versionName || "latest").trim().replace(/[^a-zA-Z0-9._-]/g, "-");
+  return `zoya-assistant-${cleanVersion}.apk`;
+}
+function buildGitHubHeaders(token, extra) {
+  return {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "Zoya-Release-Manager/1.0",
+    ...extra || {}
+  };
+}
+function createLiveGitHubReleasesAdapter(config) {
+  const apiBase = `https://api.github.com/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.repo)}`;
+  const uploadBase = `https://uploads.github.com/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.repo)}`;
+  const parseGitHubJson = async (res, context) => {
+    const text = await res.text();
+    let parsed = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = null;
+    }
+    if (!res.ok) {
+      const apiMsg = parsed && typeof parsed.message === "string" ? parsed.message : `HTTP ${res.status}`;
+      const safeMsg = redactSecrets(`${context} failed (${res.status}): ${apiMsg}`, config.token);
+      const status = res.status === 401 || res.status === 403 ? 502 : 502;
+      const code = res.status === 401 || res.status === 403 ? "GITHUB_AUTH_FAILED" : "GITHUB_API_ERROR";
+      throw new GitHubReleasesError(safeMsg, status, code);
+    }
+    return parsed;
+  };
+  return {
+    async findReleaseById(releaseId) {
+      if (!Number.isInteger(releaseId) || releaseId <= 0) return null;
+      const res = await fetch(`${apiBase}/releases/${releaseId}`, {
+        method: "GET",
+        headers: buildGitHubHeaders(config.token)
+      });
+      if (res.status === 404) {
+        return null;
+      }
+      return await parseGitHubJson(res, "GitHub findReleaseById");
+    },
+    async findReleaseByTag(tagName) {
+      if (!tagName) return null;
+      const res = await fetch(`${apiBase}/releases?per_page=50`, {
+        method: "GET",
+        headers: buildGitHubHeaders(config.token)
+      });
+      const list = await parseGitHubJson(res, "GitHub listReleases");
+      if (!Array.isArray(list)) {
+        return null;
+      }
+      const match = list.find(
+        (item) => item && typeof item.tag_name === "string" && item.tag_name === tagName
+      );
+      return match || null;
+    },
+    async createDraftRelease(params) {
+      const res = await fetch(`${apiBase}/releases`, {
+        method: "POST",
+        headers: buildGitHubHeaders(config.token, {
+          "Content-Type": "application/json; charset=utf-8"
+        }),
+        body: JSON.stringify({
+          tag_name: params.tagName,
+          name: params.name,
+          body: params.body,
+          draft: true,
+          prerelease: false
+        })
+      });
+      return await parseGitHubJson(res, "GitHub createDraftRelease");
+    },
+    async deleteReleaseAsset(assetId) {
+      if (!Number.isInteger(assetId) || assetId <= 0) return;
+      const res = await fetch(`${apiBase}/releases/assets/${assetId}`, {
+        method: "DELETE",
+        headers: buildGitHubHeaders(config.token)
+      });
+      if (res.status === 404 || res.status === 204) {
+        return;
+      }
+      await parseGitHubJson(res, "GitHub deleteReleaseAsset");
+    },
+    async uploadReleaseAsset(params) {
+      const url = `${uploadBase}/releases/${params.releaseId}/assets?name=${encodeURIComponent(params.assetName)}`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: buildGitHubHeaders(config.token, {
+          "Content-Type": "application/vnd.android.package-archive",
+          "Content-Length": String(params.apkBuffer.length)
+        }),
+        body: new Uint8Array(
+          params.apkBuffer.buffer,
+          params.apkBuffer.byteOffset,
+          params.apkBuffer.byteLength
+        )
+      });
+      return await parseGitHubJson(res, "GitHub uploadReleaseAsset");
+    },
+    async setReleaseDraftState(releaseId, draft) {
+      const res = await fetch(`${apiBase}/releases/${releaseId}`, {
+        method: "PATCH",
+        headers: buildGitHubHeaders(config.token, {
+          "Content-Type": "application/json; charset=utf-8"
+        }),
+        body: JSON.stringify({
+          draft,
+          prerelease: false
+        })
+      });
+      return await parseGitHubJson(
+        res,
+        `GitHub setReleaseDraftState(draft=${draft})`
+      );
+    },
+    async deleteRelease(releaseId, tagName) {
+      if (Number.isInteger(releaseId) && releaseId > 0) {
+        const res = await fetch(`${apiBase}/releases/${releaseId}`, {
+          method: "DELETE",
+          headers: buildGitHubHeaders(config.token)
+        });
+        if (!res.ok && res.status !== 404 && res.status !== 204) {
+          await parseGitHubJson(res, "GitHub deleteRelease");
+        }
+      }
+      if (tagName) {
+        try {
+          await fetch(`${apiBase}/git/refs/tags/${encodeURIComponent(tagName)}`, {
+            method: "DELETE",
+            headers: buildGitHubHeaders(config.token)
+          });
+        } catch {
+        }
+      }
+    },
+    async resolveDownloadRedirectUrl(githubDownloadUrl, method) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2e3);
+      try {
+        const res = await fetch(githubDownloadUrl, {
+          method,
+          redirect: "manual",
+          headers: {
+            "User-Agent": "Zoya-Download-Resolver/1.0"
+          },
+          signal: controller.signal
+        });
+        const location = res.headers.get("location");
+        if ((res.status === 301 || res.status === 302 || res.status === 307 || res.status === 308) && location && location.startsWith("https://")) {
+          return location;
+        }
+      } catch {
+      } finally {
+        clearTimeout(timer);
+      }
+      return githubDownloadUrl;
+    }
+  };
+}
+function getActiveGitHubReleasesAdapter() {
+  if (testAdapterOverride2) {
+    return testAdapterOverride2;
+  }
+  const config = getGitHubReleasesConfig();
+  if (!config.configured) {
+    throw new GitHubReleasesError(
+      "Cannot publish release: GitHub Releases storage credentials (GITHUB_RELEASES_TOKEN) are not configured on the server.",
+      503,
+      "GITHUB_STORAGE_NOT_CONFIGURED"
+    );
+  }
+  return createLiveGitHubReleasesAdapter(config);
+}
+async function uploadAndVerifyGitHubDraftReleaseAsset(input) {
+  const adapter = getActiveGitHubReleasesAdapter();
+  const tagName = buildGitHubReleaseTagName(input.versionName, input.versionCode);
+  const assetName = buildGitHubAssetFileName(input.versionName);
+  if (!input.apkBuffer || input.apkBuffer.length <= 0) {
+    throw new GitHubReleasesError("Cannot upload empty APK buffer to GitHub Releases.", 400, "INVALID_APK_BUFFER");
+  }
+  if (input.expectedFileSize > 0 && input.apkBuffer.length !== input.expectedFileSize) {
+    throw new GitHubReleasesError(
+      `APK buffer size (${input.apkBuffer.length} bytes) does not match expected release size (${input.expectedFileSize} bytes).`,
+      400,
+      "APK_SIZE_MISMATCH"
+    );
+  }
+  let release = null;
+  if (input.existingGitHubReleaseId && input.existingGitHubReleaseId > 0) {
+    release = await adapter.findReleaseById(input.existingGitHubReleaseId);
+  }
+  if (!release) {
+    release = await adapter.findReleaseByTag(tagName);
+  }
+  if (!release) {
+    const releaseBody = [
+      `Official Zoya AI Assistant Android Release v${input.versionName} (build ${input.versionCode})`,
+      `SHA-256: ${input.sha256}`,
+      `Size: ${input.apkBuffer.length} bytes`,
+      input.releaseNotes ? `
+${input.releaseNotes}` : ""
+    ].filter(Boolean).join("\n");
+    release = await adapter.createDraftRelease({
+      tagName,
+      name: `Zoya AI Assistant v${input.versionName}`,
+      body: releaseBody
+    });
+  }
+  const existingAssets = Array.isArray(release.assets) ? release.assets : [];
+  let verifiedAsset = null;
+  let reusedExistingAsset = false;
+  for (const asset of existingAssets) {
+    if (!asset || typeof asset.id !== "number") continue;
+    const isSameAssetName = asset.name === assetName || asset.name.toLowerCase().endsWith(".apk");
+    if (!isSameAssetName) continue;
+    if (asset.name === assetName && asset.state === "uploaded" && Number(asset.size) === input.apkBuffer.length && typeof asset.browser_download_url === "string" && asset.browser_download_url.startsWith("https://")) {
+      verifiedAsset = asset;
+      reusedExistingAsset = true;
+    } else {
+      await adapter.deleteReleaseAsset(asset.id);
+    }
+  }
+  if (!verifiedAsset) {
+    const uploaded = await adapter.uploadReleaseAsset({
+      releaseId: release.id,
+      assetName,
+      apkBuffer: input.apkBuffer
+    });
+    const actualSize = Number(uploaded?.size);
+    const actualState = String(uploaded?.state || "");
+    const downloadUrl = String(uploaded?.browser_download_url || "").trim();
+    if (!uploaded || actualState !== "uploaded" || actualSize !== input.apkBuffer.length || !downloadUrl.startsWith("https://")) {
+      if (uploaded && typeof uploaded.id === "number") {
+        try {
+          await adapter.deleteReleaseAsset(uploaded.id);
+        } catch {
+        }
+      }
+      throw new GitHubReleasesError(
+        `GitHub Releases asset verification failed: expected state="uploaded" and size=${input.apkBuffer.length}, got state="${actualState}" and size=${actualSize}.`,
+        502,
+        "GITHUB_ASSET_VERIFICATION_FAILED"
+      );
+    }
+    verifiedAsset = uploaded;
+  }
+  return {
+    githubReleaseId: release.id,
+    githubAssetId: verifiedAsset.id,
+    githubTagName: release.tag_name || tagName,
+    githubAssetName: verifiedAsset.name,
+    githubDownloadUrl: verifiedAsset.browser_download_url,
+    verifiedSize: Number(verifiedAsset.size),
+    reusedExistingAsset
+  };
+}
+async function finalizeGitHubReleasePublication(githubReleaseId) {
+  const adapter = getActiveGitHubReleasesAdapter();
+  const updated = await adapter.setReleaseDraftState(githubReleaseId, false);
+  if (!updated || updated.draft !== false) {
+    throw new GitHubReleasesError(
+      "GitHub Release remained in draft state after publish request.",
+      502,
+      "GITHUB_PUBLISH_STATE_ERROR"
+    );
+  }
+  return updated;
+}
+async function revertGitHubReleaseToDraft(githubReleaseId) {
+  if (!Number.isInteger(githubReleaseId) || githubReleaseId <= 0) return;
+  try {
+    const adapter = getActiveGitHubReleasesAdapter();
+    await adapter.setReleaseDraftState(githubReleaseId, true);
+  } catch (err) {
+    const cfg = getGitHubReleasesConfig();
+    console.error(
+      "GitHub reverse compensation (revert to draft) notice:",
+      redactSecrets(err instanceof Error ? err.message : String(err), cfg.token)
+    );
+  }
+}
+async function resolveGitHubAssetRedirectUrl(githubDownloadUrl, method = "GET") {
+  const cleanUrl = (githubDownloadUrl || "").trim();
+  if (!cleanUrl.startsWith("https://")) {
+    throw new GitHubReleasesError("Invalid GitHub download URL.", 500, "INVALID_GITHUB_DOWNLOAD_URL");
+  }
+  if (testAdapterOverride2 && typeof testAdapterOverride2.resolveDownloadRedirectUrl === "function") {
+    return testAdapterOverride2.resolveDownloadRedirectUrl(cleanUrl, method);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2e3);
+  try {
+    const res = await fetch(cleanUrl, {
+      method,
+      redirect: "manual",
+      headers: {
+        "User-Agent": "Zoya-Download-Resolver/1.0"
+      },
+      signal: controller.signal
+    });
+    const location = res.headers.get("location");
+    if ((res.status === 301 || res.status === 302 || res.status === 307 || res.status === 308) && location && location.startsWith("https://")) {
+      return location;
+    }
+  } catch {
+  } finally {
+    clearTimeout(timer);
+  }
+  return cleanUrl;
+}
+async function verifyGitHubReleasesConnectionReadOnly() {
+  const config = getGitHubReleasesConfig();
+  if (!config.configured) {
+    return {
+      status: "FAIL",
+      pass: false,
+      configured: false,
+      owner: config.owner,
+      repo: config.repo,
+      repoAccessible: false,
+      visibility: null,
+      contentsRead: false,
+      contentsWrite: false,
+      releasesEndpointAccessible: false,
+      reason: "GITHUB_RELEASES_TOKEN is not configured in server environment variables."
+    };
+  }
+  const apiBase = `https://api.github.com/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.repo)}`;
+  const headers = buildGitHubHeaders(config.token);
+  try {
+    const repoRes = await fetch(apiBase, {
+      method: "GET",
+      headers
+    });
+    const repoText = await repoRes.text();
+    let repoJson = null;
+    try {
+      repoJson = repoText ? JSON.parse(repoText) : null;
+    } catch {
+      repoJson = null;
+    }
+    if (!repoRes.ok) {
+      const apiMsg = repoJson && typeof repoJson.message === "string" ? repoJson.message : `HTTP ${repoRes.status}`;
+      return {
+        status: "FAIL",
+        pass: false,
+        configured: true,
+        owner: config.owner,
+        repo: config.repo,
+        repoAccessible: false,
+        visibility: null,
+        contentsRead: false,
+        contentsWrite: false,
+        releasesEndpointAccessible: false,
+        reason: redactSecrets(
+          `GitHub repository check failed (HTTP ${repoRes.status}): ${apiMsg}`,
+          config.token
+        )
+      };
+    }
+    const fullName = String(repoJson?.full_name || "");
+    const expectedFullName = `${config.owner}/${config.repo}`;
+    const repoAccessible = fullName.toLowerCase() === expectedFullName.toLowerCase();
+    const visibility = typeof repoJson?.visibility === "string" ? repoJson.visibility : repoJson?.private === false ? "public" : repoJson?.private === true ? "private" : null;
+    const perms = repoJson && typeof repoJson.permissions === "object" && repoJson.permissions || {};
+    const contentsRead = Boolean(
+      perms.pull === true || perms.push === true || perms.admin === true || perms.maintain === true
+    );
+    const contentsWrite = Boolean(
+      perms.push === true || perms.admin === true || perms.maintain === true
+    );
+    const releasesRes = await fetch(`${apiBase}/releases?per_page=1`, {
+      method: "GET",
+      headers
+    });
+    const releasesText = await releasesRes.text();
+    let releasesJson = null;
+    try {
+      releasesJson = releasesText ? JSON.parse(releasesText) : null;
+    } catch {
+      releasesJson = null;
+    }
+    const releasesEndpointAccessible = Boolean(releasesRes.ok && Array.isArray(releasesJson));
+    if (!repoAccessible) {
+      return {
+        status: "FAIL",
+        pass: false,
+        configured: true,
+        owner: config.owner,
+        repo: config.repo,
+        repoAccessible: false,
+        visibility,
+        contentsRead,
+        contentsWrite,
+        releasesEndpointAccessible,
+        reason: `Repository mismatch: expected "${expectedFullName}", got "${fullName || "unknown"}".`
+      };
+    }
+    if (!contentsRead || !contentsWrite) {
+      return {
+        status: "FAIL",
+        pass: false,
+        configured: true,
+        owner: config.owner,
+        repo: config.repo,
+        repoAccessible: true,
+        visibility,
+        contentsRead,
+        contentsWrite,
+        releasesEndpointAccessible,
+        reason: "GitHub token authenticated, but lacks required Contents Read/Write (push) permission on repository."
+      };
+    }
+    if (!releasesEndpointAccessible) {
+      return {
+        status: "FAIL",
+        pass: false,
+        configured: true,
+        owner: config.owner,
+        repo: config.repo,
+        repoAccessible: true,
+        visibility,
+        contentsRead,
+        contentsWrite,
+        releasesEndpointAccessible: false,
+        reason: `GitHub Releases endpoint check failed (HTTP ${releasesRes.status}).`
+      };
+    }
+    return {
+      status: "PASS",
+      pass: true,
+      configured: true,
+      owner: config.owner,
+      repo: config.repo,
+      repoAccessible: true,
+      visibility,
+      contentsRead: true,
+      contentsWrite: true,
+      releasesEndpointAccessible: true,
+      reason: `GitHub API access, repository ${expectedFullName}, and Contents Read/Write permissions verified.`
+    };
+  } catch (err) {
+    return {
+      status: "FAIL",
+      pass: false,
+      configured: true,
+      owner: config.owner,
+      repo: config.repo,
+      repoAccessible: false,
+      visibility: null,
+      contentsRead: false,
+      contentsWrite: false,
+      releasesEndpointAccessible: false,
+      reason: redactSecrets(
+        err instanceof Error ? err.message : "GitHub connection test failed.",
+        config.token
+      )
+    };
+  }
 }
 
 // server/apkParser.ts
@@ -1142,7 +1933,12 @@ function extractAuthToken(reqHeaders) {
 import crypto3 from "crypto";
 var DEFAULT_FCM_TOPIC = "zoya_releases";
 var DEFAULT_PRODUCTION_SITE_URL = "https://zoyalive.vercel.app";
+var FCM_DEVICES_COUNT_CACHE_TTL_MS = 6e4;
 var cachedAccessToken = null;
+var fcmDevicesCountCache = null;
+function clearFcmDevicesCountCache() {
+  fcmDevicesCountCache = null;
+}
 function getPublicSiteOrigin() {
   const envUrl = (process.env.PUBLIC_SITE_URL || DEFAULT_PRODUCTION_SITE_URL).trim();
   if (envUrl.startsWith("http://") || envUrl.startsWith("https://")) {
@@ -1304,6 +2100,7 @@ async function registerFcmDeviceToken(params) {
     },
     { merge: true }
   );
+  clearFcmDevicesCountCache();
   return { deviceId };
 }
 async function getFcmStatus() {
@@ -1311,10 +2108,17 @@ async function getFcmStatus() {
   const projectId = creds?.projectId || process.env.FIREBASE_PROJECT_ID || TARGET_FIREBASE_PROJECT_ID;
   const topic = getFcmTopic();
   let registeredDevicesCount = 0;
-  try {
-    const docs = await serverGetCollectionDocs("fcm_devices");
-    registeredDevicesCount = docs.length;
-  } catch {
+  if (fcmDevicesCountCache && Date.now() - fcmDevicesCountCache.cachedAt < FCM_DEVICES_COUNT_CACHE_TTL_MS) {
+    registeredDevicesCount = fcmDevicesCountCache.count;
+  } else {
+    try {
+      registeredDevicesCount = await serverCountCollectionDocs("fcm_devices");
+      fcmDevicesCountCache = {
+        count: registeredDevicesCount,
+        cachedAt: Date.now()
+      };
+    } catch {
+    }
   }
   return {
     configured: Boolean(creds),
@@ -1343,7 +2147,7 @@ async function sendReleasePushNotification(release) {
       data
     };
   }
-  const binaryValid = await hasApkBinary(release);
+  const binaryValid = await resolveReleaseBinaryVerified(release);
   if (!binaryValid) {
     return {
       sent: false,
@@ -1454,6 +2258,7 @@ async function sendReleasePushNotification(release) {
         await Promise.allSettled(
           staleDeviceIds.map((id) => serverDeleteDocumentById("fcm_devices", id))
         );
+        clearFcmDevicesCountCache();
       }
     } catch (devErr) {
       console.warn("FCM registered devices broadcast notice:", devErr);
@@ -1717,6 +2522,7 @@ ${message}`).digest("hex").substring(0, 32);
         await Promise.allSettled(
           staleDeviceIds.map((id) => serverDeleteDocumentById("fcm_devices", id))
         );
+        clearFcmDevicesCountCache();
       }
     } catch {
     }
@@ -1855,6 +2661,7 @@ async function removeStaleTokenFromFcmDevices(fcmToken) {
   try {
     const tokenDocId = crypto3.createHash("sha256").update(fcmToken).digest("hex").substring(0, 40);
     await serverDeleteDocumentById("fcm_devices", tokenDocId);
+    clearFcmDevicesCountCache();
     return true;
   } catch {
     return false;
@@ -2634,6 +3441,30 @@ function cacheLicenseRecord(record) {
     keyHashToLicenseCache.set(record.keyHash, { data: record, cachedAt: now });
   }
 }
+function extractAuthoritativeLastUserUnboundAt(raw) {
+  if (typeof raw.lastUserUnboundAt === "string" && raw.lastUserUnboundAt.trim()) {
+    const trimmed = raw.lastUserUnboundAt.trim();
+    if (Number.isFinite(Date.parse(trimmed))) {
+      return trimmed;
+    }
+  }
+  if (Array.isArray(raw.auditLog)) {
+    let latestMs = -Infinity;
+    let latestIso = null;
+    for (const entry of raw.auditLog) {
+      if (entry && typeof entry === "object" && entry.action === "device_unbound" && typeof entry.timestamp === "string" && entry.timestamp.trim()) {
+        const trimmed = entry.timestamp.trim();
+        const parsed = Date.parse(trimmed);
+        if (Number.isFinite(parsed) && parsed > latestMs) {
+          latestMs = parsed;
+          latestIso = trimmed;
+        }
+      }
+    }
+    return latestIso;
+  }
+  return null;
+}
 function normalizeRecordOnRead(raw) {
   const statusRaw = String(raw.status || "").trim();
   let status = "unactivated";
@@ -2680,7 +3511,7 @@ function normalizeRecordOnRead(raw) {
       (typeof raw.unbindCount === "number" && Number.isInteger(raw.unbindCount) && raw.unbindCount >= 0 ? raw.unbindCount : 0) + 1
     ),
     lastUnboundAt: raw.lastUnboundAt ? String(raw.lastUnboundAt) : null,
-    lastUserUnboundAt: raw.lastUserUnboundAt ? String(raw.lastUserUnboundAt) : null,
+    lastUserUnboundAt: extractAuthoritativeLastUserUnboundAt(raw),
     unbindCount: typeof raw.unbindCount === "number" && Number.isInteger(raw.unbindCount) && raw.unbindCount >= 0 ? raw.unbindCount : 0,
     lastUnboundDeviceId: raw.lastUnboundDeviceId && typeof raw.lastUnboundDeviceId === "string" ? raw.lastUnboundDeviceId.trim() : null,
     deviceFcmToken: raw.deviceFcmToken && typeof raw.deviceFcmToken === "string" ? raw.deviceFcmToken.trim() : null,
@@ -2889,8 +3720,6 @@ async function createLifetimeLicense(input, admin, customKeyGenerator) {
   }
   return withLicenseLock(async () => {
     try {
-      const existingLicenses = await getAllLicenses();
-      const existingHashes = new Set(existingLicenses.map((l) => l.keyHash));
       const keyGen = customKeyGenerator || generateCryptographicLicenseKey;
       let rawKey = "";
       let keyHash = "";
@@ -2901,7 +3730,8 @@ async function createLifetimeLicense(input, admin, customKeyGenerator) {
           continue;
         }
         const candidateHash = hashLicenseKey(candidate);
-        if (!existingHashes.has(candidateHash)) {
+        const existingRecord = await getLicenseByKeyHash(candidateHash, { bypassCache: true });
+        if (!existingRecord) {
           rawKey = candidate;
           keyHash = candidateHash;
           break;
@@ -3352,6 +4182,7 @@ function verifySignedEntitlementToken(token, expectedKeyHash, expectedDeviceId, 
     expectedLicenseId
   });
 }
+var VALIDATION_WRITE_THROTTLE_MS = 24 * 60 * 60 * 1e3;
 async function validateLicenseForAndroid(payload) {
   if (!payload || typeof payload !== "object") {
     return {
@@ -3408,6 +4239,48 @@ async function validateLicenseForAndroid(payload) {
         };
       }
       assertEntitlementSigningConfigured();
+      if (existing.linkedDevice && existing.linkedDevice.deviceId) {
+        if (existing.linkedDevice.deviceId !== clientDevice.deviceId) {
+          return {
+            valid: false,
+            status: "device_mismatch",
+            code: "DEVICE_MISMATCH",
+            httpStatus: 403,
+            error: `This lifetime license is already bound to another phone (${existing.linkedDevice.deviceModel}). One-phone lifetime license policy is strictly enforced.`
+          };
+        }
+        if (existing.status === "active") {
+          const lastSeenMs = existing.lastSeenAt ? Date.parse(existing.lastSeenAt) : NaN;
+          const withinWriteThrottle = Number.isFinite(lastSeenMs) && lastSeenMs > 0 && Date.now() - lastSeenMs < VALIDATION_WRITE_THROTTLE_MS;
+          const deviceMetadataUnchanged = (!clientDevice.deviceModel || clientDevice.deviceModel === existing.linkedDevice.deviceModel) && (!clientDevice.androidVersion || clientDevice.androidVersion === existing.linkedDevice.androidVersion) && (!clientDevice.appVersion || clientDevice.appVersion === existing.linkedDevice.appVersion);
+          if (withinWriteThrottle && deviceMetadataUnchanged) {
+            const entitlementToken2 = generateSignedEntitlementToken({
+              licenseId: existing.id,
+              keyHash: existing.keyHash,
+              maskedKey: existing.maskedKey,
+              activatedAt: existing.activatedAt || existing.updatedAt || (/* @__PURE__ */ new Date()).toISOString(),
+              deviceId: existing.linkedDevice.deviceId,
+              bindingVersion: existing.bindingVersion
+            });
+            return {
+              valid: true,
+              status: "active",
+              code: "LICENSE_VALID",
+              httpStatus: 200,
+              entitlementToken: entitlementToken2,
+              license: buildSafeAndroidLicenseView(existing)
+            };
+          }
+        }
+      } else if (existing.lastUnboundDeviceId && existing.lastUnboundDeviceId === clientDevice.deviceId) {
+        return {
+          valid: false,
+          status: "device_mismatch",
+          code: "DEVICE_MISMATCH",
+          httpStatus: 403,
+          error: "This device was unbound from the license and cannot automatically reclaim it. Activate the license on your new Android device first."
+        };
+      }
       const txResult = await serverRunTransaction(async (tx) => {
         const snap = await tx.get("licenses", existing.id);
         if (!snap.exists || !snap.data) {
@@ -3428,17 +4301,7 @@ async function validateLicenseForAndroid(payload) {
               boundModel: current.linkedDevice.deviceModel
             };
           }
-          const updatedAudit2 = [...current.auditLog || []];
-          if (updatedAudit2.length < 50) {
-            updatedAudit2.push({
-              id: `aud_${Date.now()}_${crypto5.randomBytes(3).toString("hex")}`,
-              action: "validated",
-              timestamp: nowIso,
-              actor: "Zoya Android Phone",
-              details: `Validated on bound device (${clientDevice.deviceModel}).`
-            });
-          }
-          const updated2 = {
+          const updated2 = sanitizeRecordForStorage({
             ...current,
             status: "active",
             lastSeenAt: nowIso,
@@ -3449,9 +4312,11 @@ async function validateLicenseForAndroid(payload) {
               androidVersion: clientDevice.androidVersion || current.linkedDevice.androidVersion,
               appVersion: clientDevice.appVersion || current.linkedDevice.appVersion
             },
+            lastUnboundAt: current.lastUnboundAt ?? null,
+            lastUserUnboundAt: current.lastUserUnboundAt ?? null,
             updatedAt: nowIso,
-            auditLog: updatedAudit2
-          };
+            auditLog: [...current.auditLog || []]
+          });
           tx.set("licenses", current.id, updated2);
           return { type: "success", record: updated2, isFirstActivation: false };
         }
@@ -3475,7 +4340,7 @@ async function validateLicenseForAndroid(payload) {
           actor: "Zoya Android Phone",
           details: `Lifetime license activated and permanently bound to ${clientDevice.deviceModel} (${clientDevice.deviceId}).`
         });
-        const updated = {
+        const updated = sanitizeRecordForStorage({
           ...current,
           status: "active",
           bindingVersion: current.bindingVersion >= 1 ? current.bindingVersion : 1,
@@ -3483,12 +4348,14 @@ async function validateLicenseForAndroid(payload) {
           lastSeenAt: nowIso,
           validationCount: 1,
           linkedDevice: newLinkedDevice,
+          lastUnboundAt: current.lastUnboundAt ?? null,
+          lastUserUnboundAt: current.lastUserUnboundAt ?? null,
           lastUnboundDeviceId: null,
           deviceFcmToken: null,
           deviceFcmTokenUpdatedAt: null,
           updatedAt: nowIso,
           auditLog: updatedAudit
-        };
+        });
         tx.set("licenses", current.id, updated);
         return { type: "success", record: updated, isFirstActivation: true };
       });
@@ -3739,7 +4606,7 @@ async function activateLicenseForAndroid(payload) {
           actor: "Zoya Android Phone",
           details: `Lifetime license activated and permanently bound to ${clientDevice.deviceModel} (${clientDevice.deviceId}).`
         });
-        const updated = {
+        const updated = sanitizeRecordForStorage({
           ...current,
           status: "active",
           bindingVersion: current.bindingVersion >= 1 ? current.bindingVersion : 1,
@@ -3747,12 +4614,14 @@ async function activateLicenseForAndroid(payload) {
           lastSeenAt: nowIso,
           validationCount: 1,
           linkedDevice: newLinkedDevice,
+          lastUnboundAt: current.lastUnboundAt ?? null,
+          lastUserUnboundAt: current.lastUserUnboundAt ?? null,
           lastUnboundDeviceId: null,
           deviceFcmToken: null,
           deviceFcmTokenUpdatedAt: null,
           updatedAt: nowIso,
           auditLog: updatedAudit
-        };
+        });
         tx.set("licenses", current.id, updated);
         return { type: "activated", record: updated };
       });
@@ -4074,6 +4943,7 @@ async function getUserOwnedLicenseSummary(user) {
         rec.licenseType === "Lifetime" && rec.status === "active" && rec.linkedDevice && rec.linkedDevice.deviceId && !cooldown.active
       ),
       lastUnboundAt: rec.lastUnboundAt ?? null,
+      lastUserUnboundAt: rec.lastUserUnboundAt ?? null,
       nextUnbindAvailableAt: cooldown.active ? cooldown.nextUnbindAvailableAt : null,
       matchMethod: primary.matchMethod,
       linkedDevice: rec.linkedDevice ? {
@@ -5541,15 +6411,36 @@ function buildAdminSessionCookie(req, tokenValue, maxAgeSeconds) {
   }
   return parts.join("; ");
 }
-function sendJson(res, status, data) {
+var PUBLIC_RELEASE_CACHE_CONTROL = "public, max-age=30, s-maxage=60, stale-while-revalidate=120";
+function sendJson(res, status, data, cacheControl = "no-store, no-cache, must-revalidate") {
   if (res.writableEnded || res.headersSent) {
     return;
   }
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
-  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  res.setHeader("Cache-Control", cacheControl);
   res.end(JSON.stringify(data));
 }
+function sanitizePublicReleaseForResponse(release, binaryVerified) {
+  const {
+    storageKey: _storageKey,
+    storagePath: _storagePath,
+    chunkCount: _chunkCount,
+    notificationSentAt: _notificationSentAt,
+    notificationMessageId: _notificationMessageId,
+    githubReleaseId: _githubReleaseId,
+    githubAssetId: _githubAssetId,
+    githubTagName: _githubTagName,
+    githubDownloadUrl: _githubDownloadUrl,
+    storageBackend: _storageBackend,
+    ...publicFields
+  } = release;
+  return {
+    ...publicFields,
+    binaryVerified
+  };
+}
+var inFlightPublishDraftIds = /* @__PURE__ */ new Set();
 function sendError(res, status, message, code) {
   sendJson(res, status, {
     success: false,
@@ -5651,9 +6542,9 @@ async function readBinaryBody(req) {
     const timer = setTimeout(() => {
       if (!done) {
         done = true;
-        resolve(Buffer.concat(chunks));
+        reject(new Error("Binary upload stream timed out while reading request body."));
       }
-    }, 3e4);
+    }, 25e3);
     req.on("data", (chunk) => {
       totalSize += chunk.length;
       if (totalSize > MAX_SIZE) {
@@ -6143,28 +7034,40 @@ async function handleApiRequest(req, res, explicitRoute) {
     if (pathname === "/api/releases/latest" && method === "GET") {
       const latest = await getLatestPublishedRelease();
       if (!latest) {
-        sendJson(res, 200, {
-          published: false,
-          message: "No official APK release has been published yet."
-        });
+        sendJson(
+          res,
+          200,
+          {
+            published: false,
+            message: "No official APK release has been published yet."
+          },
+          PUBLIC_RELEASE_CACHE_CONTROL
+        );
         return true;
       }
-      const binaryVerified = await hasApkBinary(latest);
-      sendJson(res, 200, {
-        published: true,
-        release: {
-          ...latest,
-          binaryVerified
-        }
-      });
+      const binaryVerified = await resolveReleaseBinaryVerified(latest);
+      sendJson(
+        res,
+        200,
+        {
+          published: true,
+          release: sanitizePublicReleaseForResponse(latest, binaryVerified)
+        },
+        PUBLIC_RELEASE_CACHE_CONTROL
+      );
       return true;
     }
     if (pathname === "/api/releases/manifest" && method === "GET") {
       const latest = await getLatestPublishedRelease();
       if (!latest) {
-        sendJson(res, 404, {
-          error: "No published releases found"
-        });
+        sendJson(
+          res,
+          404,
+          {
+            error: "No published releases found"
+          },
+          PUBLIC_RELEASE_CACHE_CONTROL
+        );
         return true;
       }
       const manifest = {
@@ -6184,7 +7087,7 @@ async function handleApiRequest(req, res, explicitRoute) {
         },
         publishedAt: latest.publishedAt || latest.createdAt
       };
-      sendJson(res, 200, manifest);
+      sendJson(res, 200, manifest, PUBLIC_RELEASE_CACHE_CONTROL);
       return true;
     }
     if (pathname === "/api/releases/download" && (method === "GET" || method === "HEAD")) {
@@ -6195,8 +7098,21 @@ async function handleApiRequest(req, res, explicitRoute) {
       } else {
         targetRelease = await getLatestPublishedRelease();
       }
-      if (!targetRelease) {
+      if (!targetRelease || !targetRelease.isPublished) {
         sendError(res, 404, "Release not found.");
+        return true;
+      }
+      const githubDownloadUrl = typeof targetRelease.githubDownloadUrl === "string" ? targetRelease.githubDownloadUrl.trim() : "";
+      if (githubDownloadUrl.startsWith("https://")) {
+        const redirectLocation = await resolveGitHubAssetRedirectUrl(
+          githubDownloadUrl,
+          method === "HEAD" ? "HEAD" : "GET"
+        );
+        res.statusCode = 302;
+        res.setHeader("Location", redirectLocation);
+        res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.end();
         return true;
       }
       const apkBuffer = await getApkBuffer(
@@ -6544,6 +7460,16 @@ async function handleApiRequest(req, res, explicitRoute) {
         );
         return true;
       }
+      if (method === "GET" && (pathname === "/api/admin/github-test" || pathname === "/api/admin/releases/github-test" || pathname === "/api/admin/releases" && parsedUrl.searchParams.get("action") === "github-test")) {
+        const result = await verifyGitHubReleasesConnectionReadOnly();
+        sendJson(
+          res,
+          200,
+          result,
+          "no-store, no-cache, must-revalidate, private"
+        );
+        return true;
+      }
       if (pathname === "/api/admin/releases" && method === "GET") {
         const [releases, fcmStatus] = await Promise.all([
           getAllReleases(),
@@ -6553,11 +7479,35 @@ async function handleApiRequest(req, res, explicitRoute) {
         const enriched = await Promise.all(
           releases.map(async (r) => ({
             ...r,
-            binaryVerified: await hasApkBinary(r)
+            binaryVerified: await resolveReleaseBinaryVerified(r)
           }))
         );
-        sendJson(res, 200, { success: true, releases: enriched, fcmStatus });
+        sendJson(
+          res,
+          200,
+          { success: true, releases: enriched, fcmStatus },
+          "no-store, no-cache, must-revalidate, private"
+        );
         return true;
+      }
+      if (pathname === "/api/admin/upload" && method === "GET") {
+        const phase = parsedUrl.searchParams.get("phase");
+        if (phase === "status") {
+          const storageKey = (parsedUrl.searchParams.get("storageKey") || "").trim();
+          const totalChunks = Number(parsedUrl.searchParams.get("totalChunks"));
+          if (!storageKey || !Number.isInteger(totalChunks) || totalChunks <= 0) {
+            sendError(res, 400, "Invalid status parameters for APK chunk inspection.");
+            return true;
+          }
+          const uploadedChunks = await getUploadedChunkIndices(storageKey, totalChunks);
+          sendJson(res, 200, {
+            success: true,
+            storageKey,
+            totalChunks,
+            uploadedChunks
+          });
+          return true;
+        }
       }
       if (pathname === "/api/admin/upload" && method === "POST") {
         const phase = parsedUrl.searchParams.get("phase");
@@ -6565,17 +7515,59 @@ async function handleApiRequest(req, res, explicitRoute) {
           const storageKey = (parsedUrl.searchParams.get("storageKey") || "").trim();
           const index = Number(parsedUrl.searchParams.get("index"));
           const totalChunks = Number(parsedUrl.searchParams.get("totalChunks"));
-          if (!storageKey || isNaN(index) || index < 0 || isNaN(totalChunks) || totalChunks <= 0) {
-            sendError(res, 400, "Invalid chunk parameters.");
+          const expectedSizeParam = parsedUrl.searchParams.get("expectedSize");
+          const expectedSize = expectedSizeParam !== null && expectedSizeParam.trim() !== "" ? Number(expectedSizeParam) : void 0;
+          const expectedChunkSha256 = (parsedUrl.searchParams.get("chunkSha256") || (typeof req.headers["x-chunk-sha256"] === "string" ? req.headers["x-chunk-sha256"] : "") || "").trim();
+          if (!storageKey || !Number.isInteger(index) || index < 0 || !Number.isInteger(totalChunks) || totalChunks <= 0 || index >= totalChunks) {
+            sendError(res, 400, `Invalid chunk parameters (index=${index}, totalChunks=${totalChunks}).`);
             return true;
           }
-          const chunkBuffer = await readBinaryBody(req);
+          if (expectedSize !== void 0 && (!Number.isInteger(expectedSize) || expectedSize <= 0 || expectedSize > APK_CHUNK_SIZE)) {
+            sendError(
+              res,
+              400,
+              `Invalid expectedSize (${expectedSizeParam}) for chunk ${index + 1}/${totalChunks}. Maximum chunk size is ${APK_CHUNK_SIZE} bytes.`
+            );
+            return true;
+          }
+          let chunkBuffer;
+          try {
+            chunkBuffer = await readBinaryBody(req);
+          } catch (streamErr) {
+            sendError(
+              res,
+              408,
+              streamErr instanceof Error ? `Chunk ${index + 1}/${totalChunks} read error: ${streamErr.message}` : `Chunk ${index + 1}/${totalChunks} binary stream failed.`
+            );
+            return true;
+          }
           if (!chunkBuffer || chunkBuffer.length === 0) {
-            sendError(res, 400, "Empty chunk payload.");
+            sendError(res, 400, `Empty chunk payload received for chunk ${index + 1}/${totalChunks}.`);
             return true;
           }
-          await storeApkChunk(storageKey, index, totalChunks, chunkBuffer);
-          sendJson(res, 200, { success: true, index, size: chunkBuffer.length });
+          try {
+            await storeApkChunk(
+              storageKey,
+              index,
+              totalChunks,
+              chunkBuffer,
+              expectedSize,
+              expectedChunkSha256 || void 0
+            );
+          } catch (storeErr) {
+            sendError(
+              res,
+              400,
+              storeErr instanceof Error ? storeErr.message : `Failed to store chunk ${index + 1}/${totalChunks}.`
+            );
+            return true;
+          }
+          sendJson(res, 200, {
+            success: true,
+            index,
+            totalChunks,
+            size: chunkBuffer.length
+          });
           return true;
         }
         if (phase === "finalize") {
@@ -6583,19 +7575,54 @@ async function handleApiRequest(req, res, explicitRoute) {
           const storageKey = (body.storageKey || "").trim();
           const fileName = path2.basename(body.fileName || "zoya-assistant.apk");
           const totalChunks = Number(body.totalChunks) || 0;
-          if (!storageKey || !fileName.toLowerCase().endsWith(".apk") || totalChunks <= 0) {
+          const expectedFileSize = Number(body.fileSize) || 0;
+          const clientSha256 = (body.sha256 || "").trim().toLowerCase();
+          if (!storageKey || !fileName.toLowerCase().endsWith(".apk") || !Number.isInteger(totalChunks) || totalChunks <= 0) {
             sendError(res, 400, "Invalid finalize parameters for APK upload.");
             return true;
           }
-          const verified = await verifyStoredChunks(storageKey, totalChunks);
-          if (!verified) {
-            sendError(res, 400, "APK chunks failed verification in persistent cloud storage.");
+          if (expectedFileSize > 0 && Math.ceil(expectedFileSize / APK_CHUNK_SIZE) !== totalChunks) {
+            sendError(
+              res,
+              400,
+              `Chunk count mismatch: fileSize (${expectedFileSize} bytes) requires ${Math.ceil(expectedFileSize / APK_CHUNK_SIZE)} chunks of 512 KB, but totalChunks=${totalChunks} was specified.`
+            );
             return true;
           }
-          const apkBuffer = await getApkBuffer(storageKey, `apk_chunks/${storageKey}`, totalChunks);
-          if (!apkBuffer || !isValidApkHeader(apkBuffer)) {
+          const verification = await verifyAndAssembleStoredChunks(
+            storageKey,
+            totalChunks,
+            expectedFileSize > 0 ? expectedFileSize : void 0
+          );
+          if (!verification.verified || !verification.apkBuffer) {
+            sendJson(res, 400, {
+              success: false,
+              error: verification.reason || "APK chunks failed verification in persistent cloud storage.",
+              code: "INCOMPLETE_OR_CORRUPTED_CHUNKS",
+              missingChunks: verification.missingChunks,
+              corruptedChunks: verification.corruptedChunks,
+              actualTotalSize: verification.actualTotalSize
+            });
+            return true;
+          }
+          const apkBuffer = verification.apkBuffer;
+          if (!isValidApkHeader(apkBuffer)) {
             await deleteStoredChunks(storageKey, totalChunks);
-            sendError(res, 400, "Invalid APK binary: Could not reassemble a valid Android package from uploaded chunks.");
+            sendError(
+              res,
+              400,
+              "Invalid APK binary: Could not reassemble a valid Android package from uploaded chunks."
+            );
+            return true;
+          }
+          const serverSha256 = crypto7.createHash("sha256").update(apkBuffer).digest("hex");
+          if (clientSha256 && serverSha256.toLowerCase() !== clientSha256) {
+            await deleteStoredChunks(storageKey, totalChunks);
+            sendError(
+              res,
+              400,
+              `APK SHA-256 integrity check failed after chunk reassembly (expected ${clientSha256.slice(0, 12)}..., got ${serverSha256.slice(0, 12)}...). Please retry the upload.`
+            );
             return true;
           }
           let parsedApk2;
@@ -6603,7 +7630,11 @@ async function handleApiRequest(req, res, explicitRoute) {
             parsedApk2 = parseApkBuffer(apkBuffer);
           } catch (err) {
             await deleteStoredChunks(storageKey, totalChunks);
-            sendError(res, 400, err instanceof Error ? err.message : "Failed to parse AndroidManifest.xml from APK.");
+            sendError(
+              res,
+              400,
+              err instanceof Error ? err.message : "Failed to parse AndroidManifest.xml from APK."
+            );
             return true;
           }
           if (parsedApk2.packageName !== OFFICIAL_ZOYA_PACKAGE) {
@@ -6625,7 +7656,6 @@ async function handleApiRequest(req, res, explicitRoute) {
             );
             return true;
           }
-          const serverSha256 = crypto7.createHash("sha256").update(apkBuffer).digest("hex");
           const draftId2 = `rel_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
           const downloadUrl2 = `/api/releases/download?id=${draftId2}`;
           const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
@@ -6734,120 +7764,236 @@ async function handleApiRequest(req, res, explicitRoute) {
       }
       if (pathname === "/api/admin/publish" && method === "POST") {
         const body = await parseJsonBody(req);
-        if (!body.draftId) {
+        const draftId = typeof body.draftId === "string" ? body.draftId.trim() : "";
+        if (!draftId) {
           sendError(res, 400, "Draft ID is required.");
           return true;
         }
-        const draft = await getReleaseById(body.draftId);
-        if (!draft) {
-          sendError(res, 404, "Draft release record not found.");
-          return true;
-        }
-        if (draft.isPublished) {
-          sendError(res, 400, `Release ${draft.versionName} (versionCode ${draft.versionCode}) is already published.`);
-          return true;
-        }
-        const binaryExists = await hasApkBinary(draft);
-        if (!binaryExists) {
+        if (inFlightPublishDraftIds.has(draftId)) {
           sendError(
             res,
-            400,
-            "Cannot publish release: APK binary is missing from persistent cloud storage. Please re-upload the APK file."
+            409,
+            "Release publication is already in progress for this draft. Please wait for the active publish operation to finish.",
+            "PUBLISH_IN_PROGRESS"
           );
           return true;
         }
-        let versionName = (draft.versionName || "").trim();
-        let versionCode = Number(draft.versionCode);
-        let applicationId = (draft.applicationId || "").trim();
-        let minAndroidVersion = draft.minAndroidVersion;
-        let minSdkVersion = draft.minSdkVersion ?? null;
-        let targetSdkVersion = draft.targetSdkVersion ?? null;
-        let targetAndroidVersion = draft.targetAndroidVersion ?? null;
-        let fileSize = draft.fileSize;
-        let fileSizeFormatted = draft.fileSizeFormatted;
-        if (!versionName || !versionCode || !applicationId) {
-          const apkBuffer = await getApkBuffer(draft.storageKey, draft.storagePath, draft.chunkCount);
-          if (!apkBuffer) {
-            sendError(res, 400, "Cannot read APK binary to verify release metadata.");
+        inFlightPublishDraftIds.add(draftId);
+        try {
+          const draft = await getReleaseById(draftId);
+          if (!draft) {
+            sendError(res, 404, "Draft release record not found.");
             return true;
           }
-          try {
-            const parsed = parseApkBuffer(apkBuffer);
-            versionName = parsed.versionName;
-            versionCode = parsed.versionCode;
-            applicationId = parsed.packageName;
-            minAndroidVersion = parsed.minAndroidVersion;
-            minSdkVersion = parsed.minSdkVersion;
-            targetSdkVersion = parsed.targetSdkVersion;
-            targetAndroidVersion = parsed.targetAndroidVersion;
-            fileSize = parsed.fileSize;
-            fileSizeFormatted = parsed.fileSizeFormatted;
-          } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : "Invalid APK binary.");
-            return true;
-          }
-        }
-        if (applicationId !== OFFICIAL_ZOYA_PACKAGE) {
-          sendError(
-            res,
-            400,
-            `Cannot publish release: APK package name "${applicationId}" does not match official Zoya package "${OFFICIAL_ZOYA_PACKAGE}".`
-          );
-          return true;
-        }
-        if (!versionName) {
-          sendError(res, 400, "Cannot publish release: APK versionName is missing.");
-          return true;
-        }
-        if (!versionCode || isNaN(versionCode) || versionCode <= 0 || !Number.isInteger(versionCode)) {
-          sendError(res, 400, "Cannot publish release: APK versionCode must be a positive integer.");
-          return true;
-        }
-        const latestPublished = await getLatestPublishedRelease();
-        if (latestPublished && latestPublished.id !== draft.id) {
-          if (versionCode <= latestPublished.versionCode) {
+          if (draft.isPublished) {
             sendError(
               res,
               400,
-              `Cannot publish release: APK versionCode (${versionCode}) must be strictly greater than the currently published release (${latestPublished.versionName}, versionCode ${latestPublished.versionCode}) to prevent duplicate or downgrade releases.`
+              `Release ${draft.versionName} (versionCode ${draft.versionCode}) is already published.`
             );
             return true;
           }
+          const apkBuffer = await getApkBuffer(
+            draft.storageKey,
+            draft.storagePath,
+            draft.chunkCount
+          );
+          if (!apkBuffer || !isValidApkHeader(apkBuffer)) {
+            sendError(
+              res,
+              400,
+              "Cannot publish release: APK binary is missing or corrupted in persistent cloud storage. Please re-upload the APK file."
+            );
+            return true;
+          }
+          const actualSha256 = crypto7.createHash("sha256").update(apkBuffer).digest("hex");
+          if (draft.sha256 && actualSha256.toLowerCase() !== draft.sha256.trim().toLowerCase()) {
+            sendError(
+              res,
+              400,
+              "Cannot publish release: Assembled APK SHA-256 checksum does not match draft SHA-256."
+            );
+            return true;
+          }
+          let versionName = (draft.versionName || "").trim();
+          let versionCode = Number(draft.versionCode);
+          let applicationId = (draft.applicationId || "").trim();
+          let minAndroidVersion = draft.minAndroidVersion;
+          let minSdkVersion = draft.minSdkVersion ?? null;
+          let targetSdkVersion = draft.targetSdkVersion ?? null;
+          let targetAndroidVersion = draft.targetAndroidVersion ?? null;
+          const fileSize = apkBuffer.length;
+          const fileSizeFormatted = formatBytes(apkBuffer.length);
+          if (!versionName || !versionCode || !applicationId) {
+            try {
+              const parsed = parseApkBuffer(apkBuffer);
+              versionName = parsed.versionName;
+              versionCode = parsed.versionCode;
+              applicationId = parsed.packageName;
+              minAndroidVersion = parsed.minAndroidVersion;
+              minSdkVersion = parsed.minSdkVersion;
+              targetSdkVersion = parsed.targetSdkVersion;
+              targetAndroidVersion = parsed.targetAndroidVersion;
+            } catch (err) {
+              sendError(res, 400, err instanceof Error ? err.message : "Invalid APK binary.");
+              return true;
+            }
+          }
+          if (applicationId !== OFFICIAL_ZOYA_PACKAGE) {
+            sendError(
+              res,
+              400,
+              `Cannot publish release: APK package name "${applicationId}" does not match official Zoya package "${OFFICIAL_ZOYA_PACKAGE}".`
+            );
+            return true;
+          }
+          if (!versionName) {
+            sendError(res, 400, "Cannot publish release: APK versionName is missing.");
+            return true;
+          }
+          if (!versionCode || isNaN(versionCode) || versionCode <= 0 || !Number.isInteger(versionCode)) {
+            sendError(res, 400, "Cannot publish release: APK versionCode must be a positive integer.");
+            return true;
+          }
+          const latestPublished = await getLatestPublishedRelease();
+          if (latestPublished && latestPublished.id !== draft.id) {
+            if (versionCode <= latestPublished.versionCode) {
+              sendError(
+                res,
+                400,
+                `Cannot publish release: APK versionCode (${versionCode}) must be strictly greater than the currently published release (${latestPublished.versionName}, versionCode ${latestPublished.versionCode}) to prevent duplicate or downgrade releases.`
+              );
+              return true;
+            }
+          }
+          const cleanReleaseNotes = (body.releaseNotes || "").trim();
+          let githubUpload;
+          try {
+            githubUpload = await uploadAndVerifyGitHubDraftReleaseAsset({
+              draftId: draft.id,
+              versionName,
+              versionCode,
+              fileName: draft.fileName,
+              expectedFileSize: draft.fileSize > 0 ? draft.fileSize : fileSize,
+              sha256: actualSha256,
+              releaseNotes: cleanReleaseNotes,
+              apkBuffer,
+              existingGitHubReleaseId: draft.githubReleaseId ?? null
+            });
+          } catch (ghErr) {
+            if (ghErr instanceof GitHubReleasesError) {
+              sendError(res, ghErr.status, ghErr.message, ghErr.code);
+              return true;
+            }
+            sendError(
+              res,
+              502,
+              ghErr instanceof Error ? ghErr.message : "Failed to upload APK binary to GitHub Releases."
+            );
+            return true;
+          }
+          try {
+            await updateReleaseGitHubMetadata(draft.id, {
+              githubReleaseId: githubUpload.githubReleaseId,
+              githubAssetId: githubUpload.githubAssetId,
+              githubTagName: githubUpload.githubTagName,
+              githubDownloadUrl: githubUpload.githubDownloadUrl,
+              storageBackend: "github"
+            });
+          } catch {
+            sendError(
+              res,
+              503,
+              "Cloud Firestore is temporarily unavailable while recording GitHub release checkpoint. Please retry publishing.",
+              "STORAGE_UNAVAILABLE"
+            );
+            return true;
+          }
+          try {
+            await finalizeGitHubReleasePublication(githubUpload.githubReleaseId);
+          } catch (ghPubErr) {
+            if (ghPubErr instanceof GitHubReleasesError) {
+              sendError(res, ghPubErr.status, ghPubErr.message, ghPubErr.code);
+              return true;
+            }
+            sendError(
+              res,
+              502,
+              ghPubErr instanceof Error ? ghPubErr.message : "Failed to finalize release publication on GitHub Releases."
+            );
+            return true;
+          }
+          const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+          const serverReleaseDate = nowIso.split("T")[0];
+          const updatedRelease = {
+            ...draft,
+            versionName,
+            versionCode,
+            applicationId,
+            fileSize,
+            fileSizeFormatted,
+            sha256: actualSha256,
+            releaseNotes: cleanReleaseNotes,
+            minAndroidVersion,
+            minSdkVersion,
+            targetSdkVersion,
+            targetAndroidVersion,
+            releaseDate: serverReleaseDate,
+            isPublished: true,
+            binaryVerified: true,
+            githubReleaseId: githubUpload.githubReleaseId,
+            githubAssetId: githubUpload.githubAssetId,
+            githubTagName: githubUpload.githubTagName,
+            githubDownloadUrl: githubUpload.githubDownloadUrl,
+            storageBackend: "github",
+            publishedAt: nowIso,
+            updatedAt: nowIso
+          };
+          let firestoreCommitted = false;
+          let lastFirestoreErr = null;
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            try {
+              await saveRelease(updatedRelease);
+              firestoreCommitted = true;
+              break;
+            } catch (fsErr) {
+              lastFirestoreErr = fsErr;
+              if (attempt < 3) {
+                await new Promise((resolve) => setTimeout(resolve, 150 * attempt));
+              }
+            }
+          }
+          if (!firestoreCommitted) {
+            await revertGitHubReleaseToDraft(githubUpload.githubReleaseId);
+            console.error("Firestore commit failed after GitHub publish; reverted GitHub release to draft:", lastFirestoreErr);
+            sendError(
+              res,
+              503,
+              "Failed to commit published release state to Cloud Firestore. GitHub Release was safely reverted to draft state; please retry.",
+              "STORAGE_UNAVAILABLE"
+            );
+            return true;
+          }
+          const notificationResult = await sendReleasePushNotification(updatedRelease);
+          if (notificationResult.sent && notificationResult.sentAt) {
+            updatedRelease.notificationSentAt = notificationResult.sentAt;
+            updatedRelease.notificationMessageId = notificationResult.messageId;
+            await updateReleaseNotificationMetadata(
+              updatedRelease.id,
+              notificationResult.sentAt,
+              notificationResult.messageId
+            );
+          }
+          sendJson(res, 200, {
+            success: true,
+            message: "Release published successfully.",
+            release: updatedRelease,
+            notification: notificationResult
+          });
+          return true;
+        } finally {
+          inFlightPublishDraftIds.delete(draftId);
         }
-        const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-        const serverReleaseDate = nowIso.split("T")[0];
-        const updatedRelease = {
-          ...draft,
-          versionName,
-          versionCode,
-          applicationId,
-          fileSize,
-          fileSizeFormatted,
-          releaseNotes: (body.releaseNotes || "").trim(),
-          minAndroidVersion,
-          minSdkVersion,
-          targetSdkVersion,
-          targetAndroidVersion,
-          releaseDate: serverReleaseDate,
-          isPublished: true,
-          binaryVerified: true,
-          publishedAt: nowIso,
-          updatedAt: nowIso
-        };
-        await saveRelease(updatedRelease);
-        const notificationResult = await sendReleasePushNotification(updatedRelease);
-        if (notificationResult.sent && notificationResult.sentAt) {
-          updatedRelease.notificationSentAt = notificationResult.sentAt;
-          updatedRelease.notificationMessageId = notificationResult.messageId;
-          await saveRelease(updatedRelease);
-        }
-        sendJson(res, 200, {
-          success: true,
-          message: "Release published successfully.",
-          release: updatedRelease,
-          notification: notificationResult
-        });
-        return true;
       }
       if ((pathname.startsWith("/api/admin/releases/") || pathname === "/api/admin/releases") && method === "DELETE") {
         const anyReq = req;
@@ -7077,6 +8223,7 @@ async function handleApiRequest(req, res, explicitRoute) {
   }
 }
 export {
+  PUBLIC_RELEASE_CACHE_CONTROL,
   handleApiRequest,
   sendError,
   sendJson

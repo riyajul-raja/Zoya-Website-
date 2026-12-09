@@ -3,14 +3,16 @@ import {
   TARGET_FIREBASE_PROJECT_ID,
   getServerServiceAccountCredentials,
   serverGetCollectionDocs,
+  serverCountCollectionDocs,
   serverGetDocumentById,
   serverSetDocumentById,
   serverDeleteDocumentById,
 } from './firebase';
-import { ReleaseMetadata, hasApkBinary } from './storage';
+import { ReleaseMetadata, resolveReleaseBinaryVerified } from './storage';
 
 export const DEFAULT_FCM_TOPIC = 'zoya_releases';
 export const DEFAULT_PRODUCTION_SITE_URL = 'https://zoyalive.vercel.app';
+export const FCM_DEVICES_COUNT_CACHE_TTL_MS = 60_000;
 
 interface ServiceAccountCredentials {
   projectId: string;
@@ -37,6 +39,11 @@ export interface FcmSendResult {
 }
 
 let cachedAccessToken: { token: string; expiresAt: number } | null = null;
+let fcmDevicesCountCache: { count: number; cachedAt: number } | null = null;
+
+export function clearFcmDevicesCountCache(): void {
+  fcmDevicesCountCache = null;
+}
 
 export function getPublicSiteOrigin(): string {
   const envUrl = (
@@ -283,11 +290,14 @@ export async function registerFcmDeviceToken(params: {
     { merge: true }
   );
 
+  clearFcmDevicesCountCache();
   return { deviceId };
 }
 
 /**
  * Returns non-secret FCM configuration status for the Admin Portal.
+ * Uses Firestore aggregation `count()` with a 60-second in-memory cache
+ * instead of downloading all `fcm_devices` documents.
  */
 export async function getFcmStatus(): Promise<{
   configured: boolean;
@@ -301,11 +311,21 @@ export async function getFcmStatus(): Promise<{
   const topic = getFcmTopic();
   let registeredDevicesCount = 0;
 
-  try {
-    const docs = await serverGetCollectionDocs('fcm_devices');
-    registeredDevicesCount = docs.length;
-  } catch {
-    // Ignore
+  if (
+    fcmDevicesCountCache &&
+    Date.now() - fcmDevicesCountCache.cachedAt < FCM_DEVICES_COUNT_CACHE_TTL_MS
+  ) {
+    registeredDevicesCount = fcmDevicesCountCache.count;
+  } else {
+    try {
+      registeredDevicesCount = await serverCountCollectionDocs('fcm_devices');
+      fcmDevicesCountCache = {
+        count: registeredDevicesCount,
+        cachedAt: Date.now(),
+      };
+    } catch {
+      // Ignore
+    }
   }
 
   return {
@@ -348,7 +368,8 @@ export async function sendReleasePushNotification(
   }
 
   // 2. Guard: Never send if APK binary is missing or invalid in persistent storage
-  const binaryValid = await hasApkBinary(release);
+  // Safely verify binaryVerified metadata first to avoid duplicate 512 KB chunk_0 reads
+  const binaryValid = await resolveReleaseBinaryVerified(release);
   if (!binaryValid) {
     return {
       sent: false,
@@ -478,6 +499,7 @@ export async function sendReleasePushNotification(
         await Promise.allSettled(
           staleDeviceIds.map((id) => serverDeleteDocumentById('fcm_devices', id))
         );
+        clearFcmDevicesCountCache();
       }
     } catch (devErr) {
       console.warn('FCM registered devices broadcast notice:', devErr);
@@ -817,6 +839,7 @@ export async function sendManualPushNotification(params: {
         await Promise.allSettled(
           staleDeviceIds.map((id) => serverDeleteDocumentById('fcm_devices', id))
         );
+        clearFcmDevicesCountCache();
       }
     } catch {
       // Ignore device token broadcast warning
@@ -1043,6 +1066,7 @@ async function removeStaleTokenFromFcmDevices(fcmToken: string): Promise<boolean
       .digest('hex')
       .substring(0, 40);
     await serverDeleteDocumentById('fcm_devices', tokenDocId);
+    clearFcmDevicesCountCache();
     return true;
   } catch {
     return false;

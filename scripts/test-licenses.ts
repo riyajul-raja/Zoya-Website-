@@ -52,6 +52,7 @@ import {
 } from '../server/entitlementSigning';
 import {
   APK_CHUNK_SIZE,
+  CHUNK_READ_BATCH_SIZE,
   saveRelease,
   getAllReleases,
   getPublishedReleases,
@@ -69,6 +70,17 @@ import {
   type ReleaseMetadata,
 } from '../server/storage';
 import {
+  DEFAULT_GITHUB_RELEASES_OWNER,
+  DEFAULT_GITHUB_RELEASES_REPO,
+  getGitHubReleasesConfig,
+  buildGitHubReleaseTagName,
+  buildGitHubAssetFileName,
+  setGitHubReleasesTestAdapter,
+  type GitHubReleasesAdapter,
+  type GitHubReleaseRecord,
+  type GitHubAssetRecord,
+} from '../server/githubReleases';
+import {
   DEFAULT_PRODUCTION_SITE_URL,
   getPublicSiteOrigin,
   buildReleaseNotificationContent,
@@ -82,6 +94,7 @@ interface MockResponseResult {
   statusCode: number;
   headers: Record<string, string>;
   bodyText: string;
+  rawBody: Buffer;
   json: any;
 }
 
@@ -111,6 +124,7 @@ async function invokeHandler(options: {
   const resHeaders: Record<string, string> = {};
   let statusCode = 200;
   let bodyText = '';
+  let rawBody: Buffer = Buffer.alloc(0);
   let writableEnded = false;
 
   const res = {
@@ -132,7 +146,14 @@ async function invokeHandler(options: {
     end(chunk?: string | Buffer) {
       writableEnded = true;
       if (chunk !== undefined && chunk !== null) {
-        bodyText = Buffer.isBuffer(chunk) ? chunk.toString('utf-8') : String(chunk);
+        if (Buffer.isBuffer(chunk)) {
+          rawBody = Buffer.from(chunk);
+          bodyText = chunk.toString('utf-8');
+        } else {
+          const str = String(chunk);
+          rawBody = Buffer.from(str, 'utf-8');
+          bodyText = str;
+        }
       }
     },
   } as unknown as ServerResponse;
@@ -150,6 +171,7 @@ async function invokeHandler(options: {
     statusCode,
     headers: resHeaders,
     bodyText,
+    rawBody,
     json,
   };
 }
@@ -1986,14 +2008,50 @@ async function runTests() {
     assert.equal(compatValidate1.json?.code, 'LICENSE_VALID');
     assert.ok(typeof compatValidate1.json?.entitlementToken === 'string');
 
+    const metricsBeforeCompatRepeat = { ...firestoreMetrics };
     const compatValidate2 = await invokeHandler({
       method: 'POST',
       url: '/api/licenses/validate',
       body: { licenseKey: compatKey, deviceInfo: s2DeviceA },
     });
     assert.equal(compatValidate2.statusCode, 200);
-    const compatDoc = await zoyaUpdatesAdapter.getDocumentById('licenses', compatCreateRes.json.license.id);
-    assert.equal(compatDoc.data?.validationCount, 2, 'Legacy /api/licenses/validate keeps existing validationCount increment');
+    assert.ok(typeof compatValidate2.json?.entitlementToken === 'string');
+    assert.equal(
+      firestoreMetrics.transactionCalls,
+      metricsBeforeCompatRepeat.transactionCalls,
+      'Repeated /api/licenses/validate within 24h on same bound device must be write-throttled'
+    );
+    const compatDocThrottled = await zoyaUpdatesAdapter.getDocumentById('licenses', compatCreateRes.json.license.id);
+    assert.equal(
+      compatDocThrottled.data?.validationCount,
+      1,
+      'Throttled /api/licenses/validate within 24h must skip redundant Firestore write'
+    );
+
+    // Simulate >24h elapsed since lastSeenAt -> next validation performs write and increments validationCount to 2 without bloating auditLog
+    await zoyaUpdatesAdapter.setDocumentById('licenses', compatCreateRes.json.license.id, {
+      ...compatDocThrottled.data,
+      lastSeenAt: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString(),
+    });
+    clearLicenseInMemoryCache();
+
+    const compatValidateAfter24h = await invokeHandler({
+      method: 'POST',
+      url: '/api/licenses/validate',
+      body: { licenseKey: compatKey, deviceInfo: s2DeviceA },
+    });
+    assert.equal(compatValidateAfter24h.statusCode, 200);
+    const compatDocAfter24h = await zoyaUpdatesAdapter.getDocumentById('licenses', compatCreateRes.json.license.id);
+    assert.equal(
+      compatDocAfter24h.data?.validationCount,
+      2,
+      '/api/licenses/validate increments validationCount once 24-hour throttle window has elapsed'
+    );
+    assert.equal(
+      (compatDocAfter24h.data?.auditLog || []).some((entry: any) => entry.action === 'validated'),
+      false,
+      'Repeated /api/licenses/validate must not push routine validated entries to auditLog'
+    );
 
     console.log('  ✓ Passed Stage 2 Fast Active, Read-Only Verify, cache bypass & Vercel rewrite checks.');
 
@@ -2959,7 +3017,475 @@ async function runTests() {
     process.env.ENTITLEMENT_ES256_KEY_ID = TEST_ES256_KEY_ID;
 
     console.log('  ✓ Passed ES256 signing, offline JWK verification, tampering/HMAC rejection, key rotation & fail-closed checks.');
+
+    // ---------------------------------------------------------
+    // 16. GITHUB RELEASES APK STORAGE, 302 REDIRECT, IDEMPOTENT RETRY, REVERSE COMPENSATION & LEGACY v1.0.2 PRESERVATION
+    // ---------------------------------------------------------
+    console.log('Test 16: GitHub Releases APK storage, asset size verification, 302 redirect & recovery...');
+
+    assert.equal(CHUNK_READ_BATCH_SIZE, 15, 'CHUNK_READ_BATCH_SIZE must be set to safe concurrency limit 15');
+    assert.equal(DEFAULT_GITHUB_RELEASES_OWNER, 'riyajul-raja');
+    assert.equal(DEFAULT_GITHUB_RELEASES_REPO, 'Zoya-Releases');
+
+    // 16a. Legacy v1.0.2 release stored in Firestore chunks (no githubDownloadUrl) MUST continue downloading directly from Firestore chunks
+    const legacyV102Apk = Buffer.concat([localFileHeader, entryNameBuf, buildMinimalAxmlManifest('com.riyajul.zoya', '1.0.2', 102)]);
+    const storedV102 = await storeApkBuffer(legacyV102Apk, 'zoya-assistant-1.0.2.apk');
+    const v102ReleaseId = `rel_1.0.2_legacy_${Date.now()}`;
+    const v102Release: ReleaseMetadata = {
+      id: v102ReleaseId,
+      versionName: '1.0.2',
+      versionCode: 102,
+      applicationId: 'com.riyajul.zoya',
+      fileName: 'zoya-assistant-1.0.2.apk',
+      fileSize: storedV102.fileSize,
+      fileSizeFormatted: storedV102.fileSizeFormatted,
+      sha256: storedV102.sha256,
+      storageKey: storedV102.storageKey,
+      storagePath: storedV102.storagePath,
+      chunkCount: storedV102.chunkCount,
+      binaryVerified: true,
+      downloadUrl: `/api/releases/download?id=${v102ReleaseId}`,
+      releaseDate: '2026-10-15',
+      releaseNotes: 'Official v1.0.2 release in Firestore chunks',
+      minAndroidVersion: 'Android 8.0 (API 26)+',
+      minSdkVersion: 26,
+      targetSdkVersion: 34,
+      targetAndroidVersion: 'Android 14 (API 34)',
+      isPublished: true,
+      publishedAt: new Date().toISOString(),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    await saveRelease(v102Release);
+
+    const legacyDownloadRes = await invokeHandler({
+      method: 'GET',
+      url: `/api/releases/download?id=${v102ReleaseId}`,
+    });
+    assert.equal(legacyDownloadRes.statusCode, 200, 'Legacy v1.0.2 without githubDownloadUrl must return 200 OK from Firestore chunks');
+    assert.equal(legacyDownloadRes.headers['content-type'], 'application/vnd.android.package-archive');
+    assert.equal(legacyDownloadRes.rawBody.equals(legacyV102Apk), true, 'Legacy v1.0.2 downloaded binary must match byte-for-byte');
+    assert.equal(await verifyStoredChunks(storedV102.storageKey, storedV102.chunkCount), true, 'v1.0.2 Firestore chunks must never be deleted');
+
+    // 16b. Upload a new Draft release (v1.0.3, versionCode 103) and verify unpublished draft CANNOT be downloaded publicly
+    const v103Apk = Buffer.concat([
+      localFileHeader,
+      entryNameBuf,
+      buildMinimalAxmlManifest('com.riyajul.zoya', '1.0.3', 103),
+      crypto.randomBytes(65536),
+    ]);
+    const v103Sha256 = crypto.createHash('sha256').update(v103Apk).digest('hex');
+    const v103StorageKey = `${Date.now()}-zoya-assistant-1.0.3.apk`;
+    await storeApkChunk(v103StorageKey, 0, 1, v103Apk, v103Apk.length, v103Sha256);
+
+    const finalizeV103Res = await invokeHandler({
+      method: 'POST',
+      url: '/api/admin/upload?phase=finalize',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: {
+        storageKey: v103StorageKey,
+        fileName: 'zoya-assistant-1.0.3.apk',
+        fileSize: v103Apk.length,
+        totalChunks: 1,
+        sha256: v103Sha256,
+      },
+    });
+    assert.equal(finalizeV103Res.statusCode, 201);
+    const v103DraftId: string = finalizeV103Res.json.draft.id;
+    assert.equal(finalizeV103Res.json.draft.isPublished, false);
+
+    // Attempting public download of unpublished draft MUST return 404
+    const unpublishedDownloadRes = await invokeHandler({
+      method: 'GET',
+      url: `/api/releases/download?id=${v103DraftId}`,
+    });
+    assert.equal(unpublishedDownloadRes.statusCode, 404, 'Unpublished draft release must never be publicly downloadable');
+
+    // 16c. Publish without GITHUB_RELEASES_TOKEN (and without test adapter) must fail closed with 503
+    const savedGhToken = process.env.GITHUB_RELEASES_TOKEN;
+    delete process.env.GITHUB_RELEASES_TOKEN;
+    setGitHubReleasesTestAdapter(null);
+
+    const unconfPublishRes = await invokeHandler({
+      method: 'POST',
+      url: '/api/admin/publish',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { draftId: v103DraftId, releaseNotes: 'Attempt without token' },
+    });
+    assert.equal(unconfPublishRes.statusCode, 503);
+    assert.equal(unconfPublishRes.json?.code, 'GITHUB_STORAGE_NOT_CONFIGURED');
+    const draftAfterUnconf = await getReleaseById(v103DraftId);
+    assert.equal(draftAfterUnconf?.isPublished, false, 'Draft must remain unpublished when GitHub credentials are unconfigured');
+
+    // 16d. Mock GitHub Releases adapter: test partial/corrupted asset cleanup, size mismatch rejection, idempotent retry, Firestore failure reverse compensation, and 302 redirect
+    const mockGitHubReleases = new Map<number, GitHubReleaseRecord>();
+    let nextGhReleaseId = 5001;
+    let nextGhAssetId = 9001;
+    let assetUploadCallCount = 0;
+    let deletedAssetIds: number[] = [];
+    let simulateBadSizeOnNextUpload = false;
+    let simulateSlowUploadMs = 0;
+
+    const mockGitHubAdapter: GitHubReleasesAdapter = {
+      async findReleaseById(releaseId: number) {
+        return mockGitHubReleases.get(releaseId) || null;
+      },
+      async findReleaseByTag(tagName: string) {
+        for (const rel of mockGitHubReleases.values()) {
+          if (rel.tag_name === tagName) return rel;
+        }
+        return null;
+      },
+      async createDraftRelease(params) {
+        const rel: GitHubReleaseRecord = {
+          id: nextGhReleaseId++,
+          tag_name: params.tagName,
+          name: params.name,
+          draft: true,
+          prerelease: false,
+          assets: [],
+        };
+        mockGitHubReleases.set(rel.id, rel);
+        return rel;
+      },
+      async deleteReleaseAsset(assetId: number) {
+        deletedAssetIds.push(assetId);
+        for (const rel of mockGitHubReleases.values()) {
+          rel.assets = rel.assets.filter((a) => a.id !== assetId);
+        }
+      },
+      async uploadReleaseAsset(params) {
+        assetUploadCallCount++;
+        if (simulateSlowUploadMs > 0) {
+          await new Promise((r) => setTimeout(r, simulateSlowUploadMs));
+        }
+        const rel = mockGitHubReleases.get(params.releaseId);
+        if (!rel) throw new Error('Mock GitHub release not found');
+        const asset: GitHubAssetRecord = {
+          id: nextGhAssetId++,
+          name: params.assetName,
+          size: simulateBadSizeOnNextUpload ? params.apkBuffer.length - 100 : params.apkBuffer.length,
+          state: 'uploaded',
+          browser_download_url: `https://github.com/riyajul-raja/Zoya-Releases/releases/download/${rel.tag_name}/${params.assetName}`,
+        };
+        rel.assets.push(asset);
+        return asset;
+      },
+      async setReleaseDraftState(releaseId: number, draft: boolean) {
+        const rel = mockGitHubReleases.get(releaseId);
+        if (!rel) throw new Error('Mock GitHub release not found');
+        rel.draft = draft;
+        return rel;
+      },
+      async deleteRelease(releaseId: number) {
+        mockGitHubReleases.delete(releaseId);
+      },
+      async resolveDownloadRedirectUrl(githubDownloadUrl: string, method: 'GET' | 'HEAD') {
+        return `https://objects.githubusercontent.com/github-production-release-asset-zoya/${encodeURIComponent(githubDownloadUrl)}?method=${method}`;
+      },
+    };
+
+    setGitHubReleasesTestAdapter(mockGitHubAdapter);
+
+    // Pre-seed a partial/incomplete ("starter") asset on tag v1.0.3-b103 to simulate a previous timed-out upload
+    const expectedTag103 = buildGitHubReleaseTagName('1.0.3', 103);
+    const expectedAssetName103 = buildGitHubAssetFileName('1.0.3');
+    const preSeededDraft = await mockGitHubAdapter.createDraftRelease({
+      tagName: expectedTag103,
+      name: 'Zoya AI Assistant v1.0.3',
+      body: 'Pre-seeded draft from timed-out attempt',
+    });
+    const corruptedStarterAssetId = 8888;
+    preSeededDraft.assets.push({
+      id: corruptedStarterAssetId,
+      name: expectedAssetName103,
+      size: 1024, // incomplete size
+      state: 'starter',
+      browser_download_url: `https://github.com/riyajul-raja/Zoya-Releases/releases/download/${expectedTag103}/${expectedAssetName103}`,
+    });
+
+    // Test size verification failure: if GitHub returns wrong asset size, publish must fail and draft must stay unpublished
+    simulateBadSizeOnNextUpload = true;
+    const sizeMismatchPubRes = await invokeHandler({
+      method: 'POST',
+      url: '/api/admin/publish',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { draftId: v103DraftId, releaseNotes: 'Size mismatch test' },
+    });
+    simulateBadSizeOnNextUpload = false;
+    assert.equal(sizeMismatchPubRes.statusCode, 502);
+    assert.equal(sizeMismatchPubRes.json?.code, 'GITHUB_ASSET_VERIFICATION_FAILED');
+    assert.ok(deletedAssetIds.includes(corruptedStarterAssetId), 'Incomplete starter asset must be cleaned up before re-upload');
+    assert.equal((await getReleaseById(v103DraftId))?.isPublished, false, 'Release must stay unpublished on asset size verification failure');
+    assert.equal(preSeededDraft.draft, true, 'GitHub release must stay in draft state on asset verification failure');
+
+    // Test simultaneous publish lock (two concurrent publish requests for the same draftId)
+    simulateSlowUploadMs = 80;
+    const [concurrentPub1, concurrentPub2] = await Promise.all([
+      invokeHandler({
+        method: 'POST',
+        url: '/api/admin/publish',
+        headers: { Authorization: `Bearer ${adminToken}` },
+        body: { draftId: v103DraftId, releaseNotes: 'Official v1.0.3 release' },
+      }),
+      new Promise<any>((resolve) =>
+        setTimeout(async () => {
+          const secondRes = await invokeHandler({
+            method: 'POST',
+            url: '/api/admin/publish',
+            headers: { Authorization: `Bearer ${adminToken}` },
+            body: { draftId: v103DraftId, releaseNotes: 'Concurrent duplicate click' },
+          });
+          resolve(secondRes);
+        }, 15)
+      ),
+    ]);
+    simulateSlowUploadMs = 0;
+
+    assert.equal(concurrentPub1.statusCode, 200, 'Primary publish request must succeed with HTTP 200');
+    assert.equal(concurrentPub2.statusCode, 409, 'Simultaneous duplicate publish request must be rejected with HTTP 409');
+    assert.equal(concurrentPub2.json?.code, 'PUBLISH_IN_PROGRESS');
+
+    // Verify published release state in Firestore & GitHub
+    const publishedV103 = await getReleaseById(v103DraftId);
+    assert.ok(publishedV103);
+    assert.equal(publishedV103?.isPublished, true);
+    assert.equal(publishedV103?.storageBackend, 'github');
+    assert.equal(publishedV103?.githubReleaseId, preSeededDraft.id);
+    assert.equal(publishedV103?.githubTagName, 'v1.0.3-b103');
+    assert.equal(
+      publishedV103?.githubDownloadUrl,
+      `https://github.com/riyajul-raja/Zoya-Releases/releases/download/v1.0.3-b103/zoya-assistant-1.0.3.apk`
+    );
+    assert.equal(preSeededDraft.draft, false, 'GitHub release must be flipped to draft=false upon publish');
+    assert.equal(preSeededDraft.assets.length, 1, 'GitHub release must have exactly 1 verified APK asset');
+    assert.equal(preSeededDraft.assets[0].size, v103Apk.length);
+    assert.equal(await verifyStoredChunks(v103StorageKey, 1), true, 'Firestore chunks must NOT be deleted on publish');
+
+    // 16e. Verify GET /api/releases/download?id=... issues a 302 redirect to GitHub CDN without streaming bytes from Vercel
+    const ghDownloadGetRes = await invokeHandler({
+      method: 'GET',
+      url: `/api/releases/download?id=${v103DraftId}`,
+    });
+    assert.equal(ghDownloadGetRes.statusCode, 302, 'Published GitHub release download must return HTTP 302 redirect');
+    assert.ok(
+      typeof ghDownloadGetRes.headers['location'] === 'string' &&
+        ghDownloadGetRes.headers['location'].startsWith('https://objects.githubusercontent.com/'),
+      '302 Location header must point to resolved GitHub asset CDN URL'
+    );
+    assert.equal(ghDownloadGetRes.rawBody.length, 0, '302 redirect response must transfer 0 APK binary bytes from Vercel');
+
+    // Verify GET /api/releases/latest strips all internal GitHub fields & never exposes token
+    process.env.GITHUB_RELEASES_TOKEN = 'ghp_SUPER_SECRET_TEST_TOKEN_DO_NOT_LEAK_12345';
+    const publicLatestRes = await invokeHandler({
+      method: 'GET',
+      url: '/api/releases/latest',
+    });
+    assert.equal(publicLatestRes.statusCode, 200);
+    assert.equal(publicLatestRes.json?.published, true);
+    assert.equal(publicLatestRes.json?.release?.versionName, '1.0.3');
+    assert.equal(publicLatestRes.json?.release?.downloadUrl, `/api/releases/download?id=${v103DraftId}`);
+    assert.equal(publicLatestRes.json?.release?.githubReleaseId, undefined, 'githubReleaseId must be stripped from public response');
+    assert.equal(publicLatestRes.json?.release?.githubAssetId, undefined, 'githubAssetId must be stripped from public response');
+    assert.equal(publicLatestRes.json?.release?.githubTagName, undefined, 'githubTagName must be stripped from public response');
+    assert.equal(publicLatestRes.json?.release?.githubDownloadUrl, undefined, 'githubDownloadUrl must be stripped from public response');
+    assert.equal(publicLatestRes.json?.release?.storageBackend, undefined, 'storageBackend must be stripped from public response');
+    assert.equal(
+      JSON.stringify(publicLatestRes.json).includes('ghp_SUPER_SECRET_TEST_TOKEN_DO_NOT_LEAK_12345'),
+      false,
+      'GITHUB_RELEASES_TOKEN must never appear in public API response'
+    );
+
+    // 16f. Verify reverse compensation: if Firestore saveRelease(isPublished: true) fails after GitHub flip, GitHub release reverts to draft: true and retry reuses existing asset without duplicate upload
+    const v104Apk = Buffer.concat([
+      localFileHeader,
+      entryNameBuf,
+      buildMinimalAxmlManifest('com.riyajul.zoya', '1.0.4', 104),
+      crypto.randomBytes(32768),
+    ]);
+    const v104Sha256 = crypto.createHash('sha256').update(v104Apk).digest('hex');
+    const v104StorageKey = `${Date.now()}-zoya-assistant-1.0.4.apk`;
+    await storeApkChunk(v104StorageKey, 0, 1, v104Apk, v104Apk.length, v104Sha256);
+
+    const finalizeV104Res = await invokeHandler({
+      method: 'POST',
+      url: '/api/admin/upload?phase=finalize',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: {
+        storageKey: v104StorageKey,
+        fileName: 'zoya-assistant-1.0.4.apk',
+        fileSize: v104Apk.length,
+        totalChunks: 1,
+        sha256: v104Sha256,
+      },
+    });
+    assert.equal(finalizeV104Res.statusCode, 201);
+    const v104DraftId: string = finalizeV104Res.json.draft.id;
+
+    // Intercept zoyaUpdatesAdapter.setDocumentById to fail ONLY when saving isPublished: true on releases/{v104DraftId}
+    const origSetDoc = zoyaUpdatesAdapter.setDocumentById.bind(zoyaUpdatesAdapter);
+    let blockFinalPublishCommit = true;
+    zoyaUpdatesAdapter.setDocumentById = async (col, docId, data, options) => {
+      if (blockFinalPublishCommit && col === 'releases' && docId === v104DraftId && data.isPublished === true) {
+        throw new Error('Simulated Firestore outage during final isPublished=true commit');
+      }
+      return origSetDoc(col, docId, data, options);
+    };
+
+    const uploadsBeforeV104 = assetUploadCallCount;
+    const failedCommitPubRes = await invokeHandler({
+      method: 'POST',
+      url: '/api/admin/publish',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { draftId: v104DraftId, releaseNotes: 'Testing reverse compensation' },
+    });
+    assert.equal(failedCommitPubRes.statusCode, 503);
+    assert.equal(failedCommitPubRes.json?.code, 'STORAGE_UNAVAILABLE');
+    assert.equal(assetUploadCallCount, uploadsBeforeV104 + 1, 'Asset was uploaded once during first attempt');
+
+    const ghRel104 = await mockGitHubAdapter.findReleaseByTag('v1.0.4-b104');
+    assert.ok(ghRel104);
+    assert.equal(ghRel104?.draft, true, 'Reverse compensation MUST revert GitHub release back to draft=true when Firestore commit fails');
+    const v104AfterRollback = await getReleaseById(v104DraftId);
+    assert.equal(v104AfterRollback?.isPublished, false, 'Firestore record must remain unpublished after rollback');
+
+    // Now restore Firestore and retry publish: MUST reuse already-uploaded GitHub asset (0 new asset uploads!)
+    blockFinalPublishCommit = false;
+    zoyaUpdatesAdapter.setDocumentById = origSetDoc;
+
+    const retryV104PubRes = await invokeHandler({
+      method: 'POST',
+      url: '/api/admin/publish',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { draftId: v104DraftId, releaseNotes: 'Retry after Firestore recovery' },
+    });
+    assert.equal(retryV104PubRes.statusCode, 200, 'Retry publish after Firestore recovery must succeed');
+    assert.equal(assetUploadCallCount, uploadsBeforeV104 + 1, 'Retry publish MUST reuse existing verified GitHub asset without re-uploading');
+    assert.equal(ghRel104?.draft, false, 'GitHub release must now be draft=false');
+    assert.equal((await getReleaseById(v104DraftId))?.isPublished, true);
+
+    // 16g. Verify Admin-Protected READ-ONLY GitHub Connection Test Endpoint (/api/admin/github-test)
+    const unauthGhTestRes = await invokeHandler({
+      method: 'GET',
+      url: '/api/admin/github-test',
+    });
+    assert.equal(unauthGhTestRes.statusCode, 401, 'Unauthenticated request to /api/admin/github-test must return 401');
+
+    delete process.env.GITHUB_RELEASES_TOKEN;
+    const unconfGhTestRes = await invokeHandler({
+      method: 'GET',
+      url: '/api/admin/github-test',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(unconfGhTestRes.statusCode, 200);
+    assert.equal(unconfGhTestRes.json?.status, 'FAIL');
+    assert.equal(unconfGhTestRes.json?.pass, false);
+    assert.equal(unconfGhTestRes.json?.configured, false);
+    assert.equal(unconfGhTestRes.json?.owner, 'riyajul-raja');
+    assert.equal(unconfGhTestRes.json?.repo, 'Zoya-Releases');
+
+    // Mock global fetch for read-only GitHub API probe (first with read-only token, then with read/write token)
+    const origGlobalFetch = globalThis.fetch;
+    const testSecretToken = 'ghp_READONLY_CONN_TEST_SECRET_TOKEN_987654321';
+    process.env.GITHUB_RELEASES_TOKEN = testSecretToken;
+    let mockPushPermission = false;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const urlStr = String(input);
+      if (urlStr.endsWith('/repos/riyajul-raja/Zoya-Releases')) {
+        return new Response(
+          JSON.stringify({
+            full_name: 'riyajul-raja/Zoya-Releases',
+            private: false,
+            visibility: 'public',
+            permissions: {
+              admin: false,
+              maintain: false,
+              push: mockPushPermission,
+              triage: true,
+              pull: true,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('/repos/riyajul-raja/Zoya-Releases/releases')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return origGlobalFetch(input);
+    }) as typeof fetch;
+
+    try {
+      // Token with Contents Read-Only (push: false) must return FAIL
+      mockPushPermission = false;
+      const readOnlyTokenTestRes = await invokeHandler({
+        method: 'GET',
+        url: '/api/admin/github-test',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(readOnlyTokenTestRes.statusCode, 200);
+      assert.equal(readOnlyTokenTestRes.json?.status, 'FAIL');
+      assert.equal(readOnlyTokenTestRes.json?.pass, false);
+      assert.equal(readOnlyTokenTestRes.json?.repoAccessible, true);
+      assert.equal(readOnlyTokenTestRes.json?.contentsRead, true);
+      assert.equal(readOnlyTokenTestRes.json?.contentsWrite, false);
+      assert.equal(
+        JSON.stringify(readOnlyTokenTestRes.json).includes(testSecretToken),
+        false,
+        'Secret token must never be exposed in FAIL response'
+      );
+
+      // Token with Contents Read/Write (push: true) must return PASS across all route aliases
+      mockPushPermission = true;
+      const readWriteTokenTestRes = await invokeHandler({
+        method: 'GET',
+        url: '/api/admin/github-test',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(readWriteTokenTestRes.statusCode, 200);
+      assert.equal(readWriteTokenTestRes.json?.status, 'PASS');
+      assert.equal(readWriteTokenTestRes.json?.pass, true);
+      assert.equal(readWriteTokenTestRes.json?.configured, true);
+      assert.equal(readWriteTokenTestRes.json?.owner, 'riyajul-raja');
+      assert.equal(readWriteTokenTestRes.json?.repo, 'Zoya-Releases');
+      assert.equal(readWriteTokenTestRes.json?.repoAccessible, true);
+      assert.equal(readWriteTokenTestRes.json?.contentsRead, true);
+      assert.equal(readWriteTokenTestRes.json?.contentsWrite, true);
+      assert.equal(readWriteTokenTestRes.json?.releasesEndpointAccessible, true);
+      assert.equal(
+        JSON.stringify(readWriteTokenTestRes.json).includes(testSecretToken),
+        false,
+        'Secret token must never be exposed in PASS response'
+      );
+
+      const aliasQueryRes = await invokeHandler({
+        method: 'GET',
+        url: '/api/admin/releases?action=github-test',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(aliasQueryRes.statusCode, 200);
+      assert.equal(aliasQueryRes.json?.status, 'PASS');
+    } finally {
+      globalThis.fetch = origGlobalFetch;
+    }
+
+    // Cleanup Test 16 releases
+    setGitHubReleasesTestAdapter(null);
+    if (savedGhToken === undefined) {
+      delete process.env.GITHUB_RELEASES_TOKEN;
+    } else {
+      process.env.GITHUB_RELEASES_TOKEN = savedGhToken;
+    }
+    await deleteRelease(v102ReleaseId);
+    await deleteRelease(v103DraftId);
+    await deleteRelease(v104DraftId);
+
+    console.log('  ✓ Passed GitHub Releases APK upload, size verification, 302 redirect, retry idempotency, reverse compensation, legacy v1.0.2 preservation & read-only connection test endpoint checks.');
   } finally {
+    setGitHubReleasesTestAdapter(null);
     setLicenseFcmSenderForTesting(null);
     setSimulatedStorageFailureForTesting(false);
     for (const id of createdLicenseIds) {
@@ -2982,7 +3508,7 @@ async function runTests() {
     }
   }
 
-  console.log('\nALL 15 CLEAN ONE-PHONE LIFETIME LICENSE, STAGE 2, DEVICE UNBIND, FCM & ES256 ENTITLEMENT TESTS PASSED SUCCESSFULLY!');
+  console.log('\nALL 16 CLEAN ONE-PHONE LIFETIME LICENSE, STAGE 2, DEVICE UNBIND, FCM, ES256 ENTITLEMENT & GITHUB RELEASES STORAGE TESTS PASSED SUCCESSFULLY!');
   process.exit(0);
 }
 

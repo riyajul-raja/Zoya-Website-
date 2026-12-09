@@ -26,6 +26,10 @@
       "destination": "/api/admin/releases?__route=/api/admin/publish"
     },
     {
+      "source": "/api/admin/github-test",
+      "destination": "/api/admin/releases?__route=/api/admin/github-test"
+    },
+    {
       "source": "/api/admin/licenses",
       "destination": "/api/admin/licenses?__route=/api/admin/licenses"
     },

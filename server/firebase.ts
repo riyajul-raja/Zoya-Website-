@@ -42,6 +42,7 @@ export interface ServerFirestoreAdapter {
   projectId: string;
   databaseId: string;
   getCollectionDocs(collectionName: string): Promise<Array<{ id: string; data: Record<string, any> }>>;
+  countCollectionDocs?(collectionName: string): Promise<number>;
   getDocumentById(collectionName: string, docId: string): Promise<ServerDocSnapshot>;
   queryDocumentsEq(
     collectionName: string,
@@ -356,6 +357,12 @@ export async function getActiveServerFirestoreAdapter(): Promise<ServerFirestore
         }));
       });
     },
+    async countCollectionDocs(collectionName: string) {
+      return withFirestoreRetry(db, async (activeDb) => {
+        const snap = await activeDb.collection(collectionName).count().get();
+        return Number(snap.data().count) || 0;
+      });
+    },
     async getDocumentById(collectionName: string, docId: string) {
       return withFirestoreRetry(db, async (activeDb) => {
         const snap = await activeDb.collection(collectionName).doc(docId).get();
@@ -453,6 +460,17 @@ export async function serverGetCollectionDocs(
 ): Promise<Array<{ id: string; data: Record<string, any> }>> {
   const adapter = await getActiveServerFirestoreAdapter();
   return adapter.getCollectionDocs(collectionName);
+}
+
+export async function serverCountCollectionDocs(
+  collectionName: string
+): Promise<number> {
+  const adapter = await getActiveServerFirestoreAdapter();
+  if (typeof adapter.countCollectionDocs === 'function') {
+    return adapter.countCollectionDocs(collectionName);
+  }
+  const docs = await adapter.getCollectionDocs(collectionName);
+  return docs.length;
 }
 
 export async function serverGetDocumentById(
