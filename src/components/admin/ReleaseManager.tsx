@@ -85,7 +85,82 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  // Read-only GitHub Releases connection & Contents Read/Write permission verification state
+  const [ghTesting, setGhTesting] = useState(false);
+  const [ghTestResult, setGhTestResult] = useState<{
+    status: 'PASS' | 'FAIL';
+    pass: boolean;
+    configured: boolean;
+    owner: string;
+    repo: string;
+    repoAccessible: boolean;
+    visibility: string | null;
+    contentsRead: boolean;
+    contentsWrite: boolean;
+    releasesEndpointAccessible: boolean;
+    reason: string;
+  } | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleTestGitHubConnection = async () => {
+    if (ghTesting) return;
+    setGhTesting(true);
+    try {
+      const res = await fetch('/api/admin/github-test', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+        credentials: 'include',
+      });
+      if (res.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+      const rawText = await res.text();
+      let data: any = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        data = {};
+      }
+      setGhTestResult({
+        status: data.status === 'PASS' ? 'PASS' : 'FAIL',
+        pass: Boolean(data.pass),
+        configured: Boolean(data.configured),
+        owner: typeof data.owner === 'string' ? data.owner : 'riyajul-raja',
+        repo: typeof data.repo === 'string' ? data.repo : 'Zoya-Releases',
+        repoAccessible: Boolean(data.repoAccessible),
+        visibility: typeof data.visibility === 'string' ? data.visibility : null,
+        contentsRead: Boolean(data.contentsRead),
+        contentsWrite: Boolean(data.contentsWrite),
+        releasesEndpointAccessible: Boolean(data.releasesEndpointAccessible),
+        reason:
+          typeof data.reason === 'string' && data.reason.trim()
+            ? data.reason
+            : res.ok
+              ? 'Read-only check completed.'
+              : `HTTP ${res.status}: Failed to verify GitHub connection.`,
+      });
+    } catch (err: any) {
+      setGhTestResult({
+        status: 'FAIL',
+        pass: false,
+        configured: false,
+        owner: 'riyajul-raja',
+        repo: 'Zoya-Releases',
+        repoAccessible: false,
+        visibility: null,
+        contentsRead: false,
+        contentsWrite: false,
+        releasesEndpointAccessible: false,
+        reason: err?.message || 'Network error while calling /api/admin/github-test.',
+      });
+    } finally {
+      setGhTesting(false);
+    }
+  };
 
   const fetchReleases = async () => {
     setLoadingReleases(true);
@@ -1084,22 +1159,98 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
       {activeTab === 'upload' && (
         <div className="space-y-6">
           {/* Active Public Release Status Card */}
-          <div className="p-4 rounded-xl bg-[#040c10] border border-teal-950/80 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
-            <div className="flex items-center gap-2.5">
-              <div className="w-2.5 h-2.5 rounded-full bg-teal-400" />
-              <span className="text-slate-400">Current Live Release:</span>
-              <strong className="text-white font-mono">
-                {latestPublished
-                  ? `${latestPublished.versionName} (versionCode: ${latestPublished.versionCode})`
-                  : 'None published yet'}
-              </strong>
+          <div className="p-4 rounded-xl bg-[#040c10] border border-teal-950/80 flex flex-col gap-3 text-xs">
+            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-2.5 h-2.5 rounded-full bg-teal-400" />
+                <span className="text-slate-400">Current Live Release:</span>
+                <strong className="text-white font-mono">
+                  {latestPublished
+                    ? `${latestPublished.versionName} (versionCode: ${latestPublished.versionCode})`
+                    : 'None published yet'}
+                </strong>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                {latestPublished && (
+                  <div className="text-slate-400 flex flex-wrap items-center gap-2">
+                    <span>Size: {latestPublished.fileSizeFormatted}</span>
+                    <span>·</span>
+                    <span>Published: {latestPublished.releaseDate}</span>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={handleTestGitHubConnection}
+                  disabled={ghTesting}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-teal-500/30 text-teal-300 font-semibold text-[11px] transition-colors disabled:opacity-50"
+                >
+                  {ghTesting ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Testing GitHub...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Server className="w-3.5 h-3.5" />
+                      <span>Test GitHub (Read-Only)</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
 
-            {latestPublished && (
-              <div className="text-slate-400 flex flex-wrap items-center gap-2">
-                <span>Size: {latestPublished.fileSizeFormatted}</span>
-                <span>·</span>
-                <span>Published: {latestPublished.releaseDate}</span>
+            {ghTestResult && (
+              <div
+                className={`p-3 rounded-lg border text-[11px] space-y-1.5 ${
+                  ghTestResult.pass
+                    ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-200'
+                    : 'bg-rose-950/40 border-rose-500/40 text-rose-200'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-bold">
+                    {ghTestResult.pass ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                    )}
+                    <span>
+                      GitHub Releases Read-Only Test: {ghTestResult.status}
+                    </span>
+                  </div>
+                  <span className="font-mono text-[10px] opacity-80">
+                    {ghTestResult.owner}/{ghTestResult.repo}
+                    {ghTestResult.visibility ? ` (${ghTestResult.visibility})` : ''}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-3 font-mono text-[10px] pt-0.5">
+                  <span>
+                    Connection:{' '}
+                    <strong className={ghTestResult.repoAccessible ? 'text-emerald-300' : 'text-rose-300'}>
+                      {ghTestResult.repoAccessible ? 'PASS' : 'FAIL'}
+                    </strong>
+                  </span>
+                  <span>
+                    Contents Read:{' '}
+                    <strong className={ghTestResult.contentsRead ? 'text-emerald-300' : 'text-rose-300'}>
+                      {ghTestResult.contentsRead ? 'PASS' : 'FAIL'}
+                    </strong>
+                  </span>
+                  <span>
+                    Contents Write:{' '}
+                    <strong className={ghTestResult.contentsWrite ? 'text-emerald-300' : 'text-rose-300'}>
+                      {ghTestResult.contentsWrite ? 'PASS' : 'FAIL'}
+                    </strong>
+                  </span>
+                  <span>
+                    Releases API:{' '}
+                    <strong className={ghTestResult.releasesEndpointAccessible ? 'text-emerald-300' : 'text-rose-300'}>
+                      {ghTestResult.releasesEndpointAccessible ? 'PASS' : 'FAIL'}
+                    </strong>
+                  </span>
+                </div>
+                <p className="text-[11px] opacity-90 leading-relaxed">{ghTestResult.reason}</p>
               </div>
             )}
           </div>
@@ -1560,6 +1711,89 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
                 <ExternalLink className="w-3 h-3" />
               </a>
             </div>
+          </div>
+
+          <div className="pt-3 border-t border-slate-800/80 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h5 className="font-bold text-white text-xs">GitHub Releases Storage Verification (Read-Only)</h5>
+                <p className="text-slate-400 text-[11px]">
+                  Verify GitHub API access and Contents Read/Write permission using your authenticated Admin session. No release or APK is created.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleTestGitHubConnection}
+                disabled={ghTesting}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-500/15 hover:bg-teal-500/25 border border-teal-500/40 text-teal-300 font-semibold text-xs transition-colors disabled:opacity-50 shrink-0"
+              >
+                {ghTesting ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Verifying...</span>
+                  </>
+                ) : (
+                  <>
+                    <Server className="w-3.5 h-3.5" />
+                    <span>Verify GitHub Connection</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {ghTestResult && (
+              <div
+                className={`p-3.5 rounded-xl border text-xs space-y-2 ${
+                  ghTestResult.pass
+                    ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-200'
+                    : 'bg-rose-950/40 border-rose-500/40 text-rose-200'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-bold">
+                    {ghTestResult.pass ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                    )}
+                    <span>Status: {ghTestResult.status}</span>
+                  </div>
+                  <span className="font-mono text-[11px]">
+                    Repository: {ghTestResult.owner}/{ghTestResult.repo}
+                    {ghTestResult.visibility ? ` (${ghTestResult.visibility})` : ''}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 font-mono text-[11px]">
+                  <div className="p-2 rounded bg-black/30 border border-white/5">
+                    <span className="block text-[10px] text-slate-400">GitHub Connection</span>
+                    <strong className={ghTestResult.repoAccessible ? 'text-emerald-300' : 'text-rose-300'}>
+                      {ghTestResult.repoAccessible ? 'PASS' : 'FAIL'}
+                    </strong>
+                  </div>
+                  <div className="p-2 rounded bg-black/30 border border-white/5">
+                    <span className="block text-[10px] text-slate-400">Contents Read</span>
+                    <strong className={ghTestResult.contentsRead ? 'text-emerald-300' : 'text-rose-300'}>
+                      {ghTestResult.contentsRead ? 'PASS' : 'FAIL'}
+                    </strong>
+                  </div>
+                  <div className="p-2 rounded bg-black/30 border border-white/5">
+                    <span className="block text-[10px] text-slate-400">Contents Write</span>
+                    <strong className={ghTestResult.contentsWrite ? 'text-emerald-300' : 'text-rose-300'}>
+                      {ghTestResult.contentsWrite ? 'PASS' : 'FAIL'}
+                    </strong>
+                  </div>
+                  <div className="p-2 rounded bg-black/30 border border-white/5">
+                    <span className="block text-[10px] text-slate-400">Releases API</span>
+                    <strong className={ghTestResult.releasesEndpointAccessible ? 'text-emerald-300' : 'text-rose-300'}>
+                      {ghTestResult.releasesEndpointAccessible ? 'PASS' : 'FAIL'}
+                    </strong>
+                  </div>
+                </div>
+
+                <p className="text-[11px] leading-relaxed opacity-90">{ghTestResult.reason}</p>
+              </div>
+            )}
           </div>
         </div>
       )}
