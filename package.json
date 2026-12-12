@@ -7,8 +7,18 @@
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build && node scripts/build-api.js",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "clean": "rm -rf dist server.js .wrangler",
+    "lint": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
+    "cf:build": "vite build",
+    "cf:dev": "vite build && wrangler dev --port 8787",
+    "cf:typecheck": "tsc -p tsconfig.worker.json --noEmit",
+    "cf:dry-run": "vite build && wrangler deploy --dry-run --outdir .wrangler/dry-run",
+    "cf:dry-run:staging": "vite build && wrangler deploy --env staging --dry-run --outdir .wrangler/dry-run-staging",
+    "cf:test:firestore": "tsx scripts/test-firestore-rest.ts",
+    "cf:test:auth": "tsx scripts/test-worker-auth.ts",
+    "cf:test:licenses": "tsx scripts/test-worker-licenses.ts",
+    "cf:test:phase1e": "tsx scripts/test-worker-phase1e.ts",
+    "cf:test:free-tier": "tsx scripts/test-worker-free-tier.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
@@ -26,6 +36,8 @@
     "vite": "^8.3.0"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261209.1",
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -34,6 +46,6 @@
     "tailwindcss": "^4.3.3",
     "tsx": "^4.23.0",
     "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "wrangler": "^4.173.1"
   }
 }

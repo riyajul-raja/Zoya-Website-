@@ -8,4 +8,6 @@ coverage/
 !.env.example
 .data/
 .backups/
+.wrangler/
+.dev.vars*
 

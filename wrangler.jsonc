@@ -1,0 +1,55 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "zoyalive",
+  "main": "server/worker/index.ts",
+  "compatibility_date": "2026-12-09",
+  "workers_dev": true,
+  "observability": {
+    "enabled": false
+  },
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/api"]
+  },
+  "r2_buckets": [
+    {
+      "binding": "APK_BUCKET",
+      "bucket_name": "zoya-apks",
+      "preview_bucket_name": "zoya-apks-preview"
+    }
+  ],
+  "env": {
+    "staging": {
+      "name": "zoyalive-staging",
+      "workers_dev": true,
+      "observability": {
+        "enabled": true
+      },
+      "assets": {
+        "directory": "./dist",
+        "binding": "ASSETS",
+        "not_found_handling": "single-page-application",
+        "run_worker_first": ["/api/*", "/api"]
+      },
+      "vars": {
+        "ZOYA_ENVIRONMENT": "staging",
+        "FIREBASE_PROJECT_ID": "zoya-updates-staging",
+        "FIRESTORE_DATABASE_ID": "(default)",
+        "FCM_RELEASE_TOPIC": "zoya_releases_staging",
+        "GITHUB_RELEASES_OWNER": "riyajul-raja",
+        "GITHUB_RELEASES_REPO": "Zoya-Releases-Staging",
+        "R2_BUCKET_NAME": "zoya-apks-staging",
+        "ALLOW_STAGING_RELEASE_PUBLISH": "false"
+      },
+      "r2_buckets": [
+        {
+          "binding": "APK_BUCKET",
+          "bucket_name": "zoya-apks-staging",
+          "preview_bucket_name": "zoya-apks-staging-preview"
+        }
+      ]
+    }
+  }
+}

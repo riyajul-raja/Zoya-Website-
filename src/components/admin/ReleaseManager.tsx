@@ -59,12 +59,13 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
   const [uploadedChunkCount, setUploadedChunkCount] = useState<number>(0);
   const [totalChunkCount, setTotalChunkCount] = useState<number>(0);
 
-  // Resumable upload session ref so retrying a failed upload skips already-uploaded 512 KB chunks
+  // Resumable upload session ref so retrying a failed upload skips already-uploaded chunks/parts
   const uploadSessionRef = useRef<{
     fileFingerprint: string;
     storageKey: string;
     totalChunks: number;
     uploadedChunks: Set<number>;
+    r2UploadSessionId?: string;
   } | null>(null);
   const uploadingRef = useRef<boolean>(false);
 
@@ -328,6 +329,395 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
     const formatMb = (bytes: number) => (bytes / (1024 * 1024)).toFixed(2);
     const totalMbStr = formatMb(totalBytes);
 
+    // Helper: compute lowercase hex SHA-256 of a byte slice using WebCrypto
+    const sha256HexSlice = async (bytes: Uint8Array): Promise<string> => {
+      const ab =
+        bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+          ? (bytes.buffer as ArrayBuffer)
+          : (bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+      const digest = await crypto.subtle.digest('SHA-256', ab);
+      const arr = new Uint8Array(digest);
+      let hex = '';
+      for (let i = 0; i < arr.length; i++) {
+        hex += arr[i].toString(16).padStart(2, '0');
+      }
+      return hex;
+    };
+
+    // Transport negotiation: use direct-to-Cloudflare-R2 multipart upload when supported by Worker,
+    // otherwise transparently fall through to the existing Vercel 512 KB chunked upload flow.
+    const tryDirectR2MultipartUpload = async (): Promise<boolean> => {
+      let caps: { uploadMode?: string; maxPartSize?: number; defaultPartSize?: number } | null = null;
+      try {
+        const capRes = await fetch('/api/admin/upload?phase=capabilities', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+          credentials: 'include',
+        });
+        if (capRes.status === 401) {
+          onUnauthorized?.();
+          throw new Error(
+            'Unauthorized (HTTP 401): Your admin session expired. Please sign in again.'
+          );
+        }
+        if (capRes.ok) {
+          const capJson = await capRes.json();
+          if (capJson?.success && capJson.uploadMode === 'r2_multipart') {
+            caps = capJson;
+          }
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('HTTP 401')) {
+          throw err;
+        }
+        return false;
+      }
+
+      if (!caps) {
+        return false;
+      }
+
+      const initRes = await fetch('/api/admin/upload?phase=r2-init', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        credentials: 'include',
+        body: JSON.stringify({
+          fileName: selectedFile.name,
+          fileSize: totalBytes,
+          sha256: extractedApk.sha256,
+          uploadSessionId: session?.r2UploadSessionId,
+        }),
+      });
+      if (initRes.status === 401) {
+        onUnauthorized?.();
+        throw new Error(
+          'Unauthorized (HTTP 401): Your admin session expired. Please sign in again.'
+        );
+      }
+      const initText = await initRes.text();
+      let initData: any = {};
+      try {
+        initData = initText ? JSON.parse(initText) : {};
+      } catch {
+        // handled below
+      }
+      if (!initRes.ok || !initData?.success || !initData.session) {
+        throw new Error(
+          initData?.error || `Failed to initialize direct R2 upload (HTTP ${initRes.status}).`
+        );
+      }
+
+      const r2Session = initData.session as {
+        uploadSessionId: string;
+        partSize: number;
+        totalParts: number;
+        uploadedParts: Array<{ partNumber: number; etag: string; size: number; sha256: string }>;
+      };
+      if (session) {
+        session.r2UploadSessionId = r2Session.uploadSessionId;
+      }
+
+      const partSize = r2Session.partSize;
+      const totalParts = r2Session.totalParts;
+      const completedParts = new Map<
+        number,
+        { partNumber: number; etag: string; size: number; sha256: string }
+      >();
+      for (const p of r2Session.uploadedParts || []) {
+        completedParts.set(p.partNumber, p);
+      }
+
+      const inFlightBytes = new Map<number, number>();
+      const updateR2ProgressUi = (statusOverride?: string) => {
+        let doneBytes = 0;
+        completedParts.forEach((p) => {
+          doneBytes += p.size;
+        });
+        inFlightBytes.forEach((b) => {
+          doneBytes += b;
+        });
+        doneBytes = Math.min(totalBytes, doneBytes);
+        const logicalDone = Math.min(totalChunks, Math.floor(doneBytes / CHUNK_SIZE));
+        const pct = Math.min(95, Math.round((doneBytes / totalBytes) * 95));
+        setUploadedChunkCount(logicalDone);
+        setUploadProgress(pct);
+        if (statusOverride) {
+          setUploadStatusText(statusOverride);
+        } else {
+          setUploadStatusText(
+            `Uploading chunks (${logicalDone}/${totalChunks}) · ${formatMb(doneBytes)} MB / ${totalMbStr} MB`
+          );
+        }
+      };
+
+      updateR2ProgressUi(
+        completedParts.size > 0
+          ? `Resuming direct upload (${completedParts.size}/${totalParts} parts already saved)...`
+          : undefined
+      );
+
+      const putPartToR2 = (
+        uploadUrl: string,
+        slice: Uint8Array,
+        requiredHeaders: Record<string, string>,
+        partNumber: number
+      ): Promise<string> =>
+        new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open('PUT', uploadUrl, true);
+          xhr.timeout = 120000;
+          Object.entries(requiredHeaders || {}).forEach(([k, v]) => {
+            xhr.setRequestHeader(k, v);
+          });
+          xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable) {
+              inFlightBytes.set(partNumber, Math.min(slice.byteLength, ev.loaded));
+              updateR2ProgressUi();
+            }
+          };
+          xhr.onload = () => {
+            inFlightBytes.delete(partNumber);
+            if (xhr.status >= 200 && xhr.status < 300) {
+              const etag = (xhr.getResponseHeader('etag') || xhr.getResponseHeader('ETag') || '')
+                .trim()
+                .replace(/^"+|"+$/g, '');
+              if (!etag) {
+                reject(
+                  new Error(
+                    `R2 part ${partNumber} uploaded without an exposed ETag header. Verify R2 bucket CORS ExposeHeaders includes "ETag".`
+                  )
+                );
+                return;
+              }
+              resolve(etag);
+            } else {
+              reject(new Error(`Direct R2 part ${partNumber} upload failed (HTTP ${xhr.status}).`));
+            }
+          };
+          xhr.onerror = () => {
+            inFlightBytes.delete(partNumber);
+            reject(new Error(`Network error while uploading part ${partNumber} directly to R2.`));
+          };
+          xhr.ontimeout = () => {
+            inFlightBytes.delete(partNumber);
+            reject(new Error(`Timed out uploading part ${partNumber} directly to R2.`));
+          };
+          xhr.send(new Blob([slice as BlobPart]));
+        });
+
+      const uploadSingleR2Part = async (partNumber: number): Promise<void> => {
+        if (completedParts.has(partNumber)) return;
+        const start = (partNumber - 1) * partSize;
+        const end = Math.min(start + partSize, totalBytes);
+        const slice = uint8.subarray(start, end);
+        const partSha256 = await sha256HexSlice(slice);
+
+        let lastErr: unknown = null;
+        for (let attempt = 1; attempt <= MAX_CHUNK_RETRIES; attempt++) {
+          try {
+            if (attempt > 1) {
+              updateR2ProgressUi(
+                `Retrying upload part ${partNumber}/${totalParts} (attempt ${attempt}/${MAX_CHUNK_RETRIES})...`
+              );
+            }
+            const signRes = await fetch('/api/admin/upload?phase=r2-part-url', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              credentials: 'include',
+              body: JSON.stringify({
+                uploadSessionId: r2Session.uploadSessionId,
+                partNumber,
+                partSize: slice.byteLength,
+                partSha256,
+              }),
+            });
+            if (signRes.status === 401) {
+              onUnauthorized?.();
+              const authErr = new Error(
+                'Unauthorized (HTTP 401): Your admin session expired during upload. Please sign in again.'
+              );
+              (authErr as any).nonRetryable = true;
+              throw authErr;
+            }
+            const signData = await signRes.json();
+            if (!signRes.ok || !signData?.success || !signData.uploadUrl) {
+              const err = new Error(
+                signData?.error || `Failed to authorize R2 part ${partNumber} (HTTP ${signRes.status}).`
+              );
+              if (signRes.status === 401 || signRes.status === 403 || signRes.status === 400) {
+                (err as any).nonRetryable = true;
+              }
+              throw err;
+            }
+
+            const etag = await putPartToR2(
+              signData.uploadUrl,
+              slice,
+              signData.requiredHeaders || {},
+              partNumber
+            );
+
+            const recRes = await fetch('/api/admin/upload?phase=r2-part-complete', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              credentials: 'include',
+              body: JSON.stringify({
+                uploadSessionId: r2Session.uploadSessionId,
+                partNumber,
+                etag,
+                size: slice.byteLength,
+                partSha256,
+              }),
+            });
+            const recData = await recRes.json();
+            if (!recRes.ok || !recData?.success) {
+              throw new Error(
+                recData?.error || `Failed to record uploaded part ${partNumber} (HTTP ${recRes.status}).`
+              );
+            }
+
+            completedParts.set(partNumber, {
+              partNumber,
+              etag,
+              size: slice.byteLength,
+              sha256: partSha256,
+            });
+            updateR2ProgressUi();
+            return;
+          } catch (err) {
+            lastErr = err;
+            if ((err as any)?.nonRetryable) break;
+            if (attempt < MAX_CHUNK_RETRIES) {
+              const backoffMs = Math.round(700 * Math.pow(2, attempt - 1) + Math.random() * 250);
+              await new Promise((r) => setTimeout(r, backoffMs));
+            }
+          }
+        }
+
+        throw new Error(
+          describeUploadFailure(
+            lastErr,
+            `Direct R2 Part ${partNumber}/${totalParts}`,
+            Math.min(totalChunks, Math.floor((completedParts.size * partSize) / CHUNK_SIZE)),
+            totalChunks
+          )
+        );
+      };
+
+      const uploadPartList = async (partNumbers: number[]) => {
+        let cursor = 0;
+        let firstError: Error | null = null;
+        const workerCount = Math.min(2, partNumbers.length);
+        const workers = Array.from({ length: workerCount }, async () => {
+          while (cursor < partNumbers.length && !firstError) {
+            const pn = partNumbers[cursor++];
+            try {
+              await uploadSingleR2Part(pn);
+            } catch (err) {
+              if (!firstError) {
+                firstError = err instanceof Error ? err : new Error(String(err));
+              }
+              return;
+            }
+          }
+        });
+        await Promise.all(workers);
+        if (firstError) throw firstError;
+      };
+
+      const allPartNumbers = Array.from({ length: totalParts }, (_, i) => i + 1);
+      await uploadPartList(allPartNumbers.filter((pn) => !completedParts.has(pn)));
+
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        setUploadProgress(96);
+        setUploadStatusText(
+          `All ${totalChunks}/${totalChunks} chunks uploaded (${totalMbStr} MB). Verifying SHA-256 & AndroidManifest.xml on server...`
+        );
+
+        const orderedParts = allPartNumbers.map((pn) => completedParts.get(pn)!);
+        const descriptor = orderedParts
+          .map((p) => `${p.partNumber}:${p.size}:${p.sha256.toLowerCase()}`)
+          .join('|');
+        const compositeSha256 = await sha256HexSlice(
+          new TextEncoder().encode(`zoya_r2_parts_v1:${descriptor}`)
+        );
+
+        const completeRes = await fetch('/api/admin/upload?phase=r2-complete', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          credentials: 'include',
+          body: JSON.stringify({
+            uploadSessionId: r2Session.uploadSessionId,
+            sha256: extractedApk.sha256,
+            compositeSha256,
+            parts: orderedParts,
+          }),
+        });
+        if (completeRes.status === 401) {
+          onUnauthorized?.();
+          throw new Error(
+            'Unauthorized (HTTP 401): Your admin session expired. Please sign in again.'
+          );
+        }
+
+        const completeText = await completeRes.text();
+        let completeData: any = {};
+        try {
+          completeData = completeText ? JSON.parse(completeText) : {};
+        } catch {
+          throw new Error(
+            `Unexpected response while finalizing R2 APK upload (HTTP ${completeRes.status}).`
+          );
+        }
+
+        if (
+          !completeRes.ok &&
+          completeData?.code === 'INCOMPLETE_OR_CORRUPTED_PARTS' &&
+          attempt === 1 &&
+          Array.isArray(completeData.missingParts) &&
+          completeData.missingParts.length > 0
+        ) {
+          const missing = completeData.missingParts.filter(
+            (pn: unknown): pn is number =>
+              typeof pn === 'number' && Number.isInteger(pn) && pn >= 1 && pn <= totalParts
+          );
+          missing.forEach((pn: number) => completedParts.delete(pn));
+          await uploadPartList(missing);
+          continue;
+        }
+
+        if (!completeRes.ok || !completeData?.success) {
+          throw new Error(
+            completeData?.error || `Failed to finalize R2 APK upload (HTTP ${completeRes.status}).`
+          );
+        }
+
+        setUploadProgress(100);
+        setUploadedChunkCount(totalChunks);
+        setUploadStatusText(
+          `Verified ${totalChunks}/${totalChunks} chunks (${totalMbStr} MB) · SHA-256 matches.`
+        );
+        setUploadedDraft(completeData.draft);
+        uploadSessionRef.current = null;
+        fetchReleases();
+        return true;
+      }
+
+      return true;
+    };
+
     const computeCompletedBytes = (completedSet: Set<number>): number => {
       let bytes = 0;
       completedSet.forEach((idx) => {
@@ -492,6 +882,12 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
     };
 
     try {
+      // Attempt direct-to-R2 multipart upload when running on Cloudflare Workers
+      const handledByR2 = await tryDirectR2MultipartUpload();
+      if (handledByR2) {
+        return;
+      }
+
       // If resuming a previous session with partially uploaded chunks, sync with server status first
       if (uploadedChunks.size > 0) {
         refreshProgressUi(

@@ -1,0 +1,1029 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import * as nodeEntitlement from '../server/entitlementSigning';
+import * as nodeLicenses from '../server/licenses';
+import { hashSessionId, signSessionCookieValue } from '../server/worker/auth/crypto';
+import { USER_SESSION_COOKIE_NAME } from '../server/worker/auth/userAuth';
+import type { WorkerFirestoreAdapter } from '../server/worker/firestore/adapter';
+import {
+  decryptLicenseKey as workerDecryptLicenseKey,
+  encryptLicenseKey as workerEncryptLicenseKey,
+  generateCryptographicLicenseKey as workerGenerateLicenseKey,
+  hashLicenseKey as workerHashLicenseKey,
+} from '../server/worker/licenses/crypto';
+import {
+  ENTITLEMENT_AUDIENCE,
+  ENTITLEMENT_GRACE_TTL_SECONDS,
+  ENTITLEMENT_ISSUER,
+  clearEntitlementSigningMaterialCache,
+  getEntitlementPublicJwks as workerGetPublicJwks,
+  signEs256EntitlementToken as workerSignEs256,
+  verifyEs256EntitlementToken as workerVerifyEs256,
+} from '../server/worker/licenses/entitlementSigning';
+import { resetWorkerRateLimits } from '../server/worker/rateLimit';
+import { handleWorkerApiRequest } from '../server/worker/router';
+import type { WorkerEnv, WorkerExecutionContext } from '../server/worker/types';
+
+interface FirestoreOpCounters {
+  gets: number;
+  queries: number;
+  writes: number;
+  transactions: number;
+}
+
+function createInstrumentedMockFirestoreAdapter(): {
+  adapter: WorkerFirestoreAdapter;
+  collections: Map<string, Map<string, Record<string, any>>>;
+  counters: FirestoreOpCounters;
+  resetCounters: () => void;
+} {
+  const collections = new Map<string, Map<string, Record<string, any>>>();
+  const counters: FirestoreOpCounters = {
+    gets: 0,
+    queries: 0,
+    writes: 0,
+    transactions: 0,
+  };
+
+  const getCol = (name: string) => {
+    let col = collections.get(name);
+    if (!col) {
+      col = new Map();
+      collections.set(name, col);
+    }
+    return col;
+  };
+
+  const adapter: WorkerFirestoreAdapter = {
+    kind: 'firestore-rest',
+    configured: true,
+    backendType: 'test-mock',
+    projectId: 'zoya-updates',
+    databaseId: '(default)',
+    client: null as any,
+    async getCollectionDocs(collectionName) {
+      return Array.from(getCol(collectionName).entries()).map(([id, data]) => ({
+        id,
+        data: structuredClone(data),
+      }));
+    },
+    async countCollectionDocs(collectionName) {
+      return getCol(collectionName).size;
+    },
+    async getDocumentById(collectionName, docId) {
+      counters.gets += 1;
+      const data = getCol(collectionName).get(docId);
+      return {
+        exists: Boolean(data),
+        id: docId,
+        data: data ? structuredClone(data) : undefined,
+      };
+    },
+    async batchGetDocuments(refs) {
+      return Promise.all(
+        refs.map((r) => adapter.getDocumentById(r.collectionName, r.docId))
+      );
+    },
+    async queryDocumentsEq(collectionName, field, value, maxResults = 1) {
+      counters.queries += 1;
+      const out: Array<{ id: string; data: Record<string, any> }> = [];
+      for (const [id, data] of getCol(collectionName).entries()) {
+        if (data[field] === value) {
+          out.push({ id, data: structuredClone(data) });
+          if (out.length >= maxResults) break;
+        }
+      }
+      return out;
+    },
+    async setDocumentById(collectionName, docId, data, options) {
+      counters.writes += 1;
+      const col = getCol(collectionName);
+      if (options?.merge) {
+        const prev = col.get(docId) || {};
+        col.set(docId, { ...prev, ...structuredClone(data) });
+      } else {
+        col.set(docId, structuredClone(data));
+      }
+    },
+    async deleteDocumentById(collectionName, docId) {
+      getCol(collectionName).delete(docId);
+    },
+    async runTransaction(fn) {
+      counters.transactions += 1;
+      const stagedWrites: Array<() => void> = [];
+      const result = await fn({
+        async get(collectionName, docId) {
+          counters.gets += 1;
+          const data = getCol(collectionName).get(docId);
+          return {
+            exists: Boolean(data),
+            id: docId,
+            data: data ? structuredClone(data) : undefined,
+          };
+        },
+        set(collectionName, docId, data, options) {
+          stagedWrites.push(() => {
+            counters.writes += 1;
+            const col = getCol(collectionName);
+            if (options?.merge) {
+              const prev = col.get(docId) || {};
+              col.set(docId, { ...prev, ...structuredClone(data) });
+            } else {
+              col.set(docId, structuredClone(data));
+            }
+          });
+        },
+        delete(collectionName, docId) {
+          stagedWrites.push(() => {
+            getCol(collectionName).delete(docId);
+          });
+        },
+      });
+      for (const commit of stagedWrites) {
+        commit();
+      }
+      return result;
+    },
+  };
+
+  return {
+    adapter,
+    collections,
+    counters,
+    resetCounters() {
+      counters.gets = 0;
+      counters.queries = 0;
+      counters.writes = 0;
+      counters.transactions = 0;
+    },
+  };
+}
+
+async function seedAuthenticatedUserSession(params: {
+  collections: Map<string, Map<string, Record<string, any>>>;
+  sessionSecret: string;
+  userSub: string;
+  email: string;
+  emailVerified: boolean;
+  name: string;
+  nowMs: number;
+}): Promise<string> {
+  const users = params.collections.get('users') || new Map();
+  params.collections.set('users', users);
+  users.set(params.userSub, {
+    id: params.userSub,
+    googleSub: params.userSub,
+    email: params.email,
+    emailVerified: params.emailVerified,
+    name: params.name,
+    picture: 'https://lh3.googleusercontent.com/a/test-avatar',
+    provider: 'google',
+    createdAt: new Date(params.nowMs - 86_400_000).toISOString(),
+    updatedAt: new Date(params.nowMs).toISOString(),
+    lastLoginAt: new Date(params.nowMs).toISOString(),
+  });
+
+  const rawSessionId = `sess_${crypto.randomBytes(24).toString('hex')}`;
+  const sessionIdHash = await hashSessionId(rawSessionId);
+  const sessions = params.collections.get('user_sessions') || new Map();
+  params.collections.set('user_sessions', sessions);
+  sessions.set(sessionIdHash, {
+    sessionIdHash,
+    userSub: params.userSub,
+    email: params.email,
+    createdAt: new Date(params.nowMs).toISOString(),
+    expiresAt: new Date(params.nowMs + 7 * 86_400_000).toISOString(),
+    lastSeenAt: new Date(params.nowMs).toISOString(),
+    revoked: false,
+    userAgentHash: null,
+  });
+
+  const signedCookie = await signSessionCookieValue(rawSessionId, params.sessionSecret);
+  return `${USER_SESSION_COOKIE_NAME}=${signedCookie}`;
+}
+
+function decodeJwtParts(token: string): {
+  header: Record<string, any>;
+  payload: Record<string, any>;
+  sigBytes: Buffer;
+} {
+  const [h, p, s] = token.split('.');
+  return {
+    header: JSON.parse(Buffer.from(h, 'base64url').toString('utf-8')),
+    payload: JSON.parse(Buffer.from(p, 'base64url').toString('utf-8')),
+    sigBytes: Buffer.from(s, 'base64url'),
+  };
+}
+
+async function runTests(): Promise<void> {
+  console.log('Running Phase 1D Cloudflare Worker Account & License Tests...\n');
+
+  resetWorkerRateLimits();
+  clearEntitlementSigningMaterialCache();
+
+  const ecPair1 = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const ecPair1Pkcs8Pem = ecPair1.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const ecPair1Sec1Pem = ecPair1.privateKey.export({ type: 'sec1', format: 'pem' }).toString();
+
+  const ecPair2 = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const ecPair2Pkcs8Pem = ecPair2.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+
+  const encryptionSecret = 'zoya_phase1d_aes256gcm_secret_key_material_0123456789abcdef';
+  const sessionSecret = crypto.randomBytes(32).toString('hex');
+
+  const baseEnv: WorkerEnv = {
+    PUBLIC_SITE_URL: 'https://zoyalive.vercel.app',
+    SESSION_SECRET: sessionSecret,
+    LICENSE_KEY_ENCRYPTION_SECRET: encryptionSecret,
+    ENTITLEMENT_ES256_PRIVATE_KEY: ecPair1Pkcs8Pem,
+    ENTITLEMENT_ES256_KEY_ID: 'zoya-es256-test-v1',
+  };
+
+  let fakeNowMs = 1798000000 * 1000;
+  const mockCtx: WorkerExecutionContext = {
+    waitUntil() {
+      // no-op
+    },
+  };
+
+  const { adapter, collections, counters, resetCounters } = createInstrumentedMockFirestoreAdapter();
+
+  // Save/restore Node env vars touched for cross-runtime parity checks
+  const savedNodeEncSecret = process.env.LICENSE_KEY_ENCRYPTION_SECRET;
+  const savedNodeEs256Key = process.env.ENTITLEMENT_ES256_PRIVATE_KEY;
+  const savedNodeEs256Kid = process.env.ENTITLEMENT_ES256_KEY_ID;
+  const savedNodeEs256Add = process.env.ENTITLEMENT_ES256_ADDITIONAL_PUBLIC_JWKS;
+
+  process.env.LICENSE_KEY_ENCRYPTION_SECRET = encryptionSecret;
+  process.env.ENTITLEMENT_ES256_PRIVATE_KEY = ecPair1Pkcs8Pem;
+  process.env.ENTITLEMENT_ES256_KEY_ID = 'zoya-es256-test-v1';
+  delete process.env.ENTITLEMENT_ES256_ADDITIONAL_PUBLIC_JWKS;
+
+  try {
+    // -------------------------------------------------------------------------
+    // TEST 1: Node <-> Worker License Key Hashing & AES-256-GCM Interoperability
+    // -------------------------------------------------------------------------
+    {
+      const sampleKey = workerGenerateLicenseKey();
+      assert.equal(nodeLicenses.isValidLicenseKeyFormat(sampleKey), true);
+
+      const nodeHash = nodeLicenses.hashLicenseKey(`  ${sampleKey.toLowerCase()}  `);
+      const workerHash = await workerHashLicenseKey(sampleKey);
+      assert.equal(workerHash, nodeHash, 'Key hash must match byte-for-byte with Node');
+
+      const licenseId = 'lic_interop_test_001';
+      const nodeCipher = nodeLicenses.encryptLicenseKey(sampleKey, licenseId);
+      const workerPlain = await workerDecryptLicenseKey(nodeCipher, licenseId, baseEnv);
+      assert.equal(workerPlain, sampleKey, 'Worker must decrypt Node-encrypted license keys');
+
+      const workerCipher = await workerEncryptLicenseKey(sampleKey, licenseId, baseEnv);
+      assert.match(workerCipher, /^[0-9a-f]{24}:[0-9a-f]{32}:[0-9a-f]+$/);
+      const nodePlain = nodeLicenses.decryptLicenseKey(workerCipher, licenseId);
+      assert.equal(nodePlain, sampleKey, 'Node must decrypt Worker-encrypted license keys');
+
+      // AAD binding + fail-closed checks
+      await assert.rejects(
+        () => workerDecryptLicenseKey(workerCipher, 'lic_wrong_id', baseEnv),
+        /authenticate data/i
+      );
+      await assert.rejects(
+        () => workerEncryptLicenseKey(sampleKey, licenseId, { LICENSE_KEY_ENCRYPTION_SECRET: 'short' }),
+        /too short|ENCRYPTION_NOT_CONFIGURED/i
+      );
+      console.log('  ✓ Test 1: Byte-for-byte SHA-256 & AES-256-GCM interoperability verified.');
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 2: ES256 Signing (PKCS#8 + SEC1), P1363 64-byte Format, JWKS & Rotation
+    // -------------------------------------------------------------------------
+    {
+      assert.equal(ENTITLEMENT_ISSUER, 'https://zoyalive.vercel.app');
+      assert.equal(ENTITLEMENT_AUDIENCE, 'com.riyajul.zoya');
+      assert.equal(ENTITLEMENT_GRACE_TTL_SECONDS, 30 * 24 * 60 * 60);
+
+      const nodeJwks = nodeEntitlement.getEntitlementPublicJwks();
+      const workerJwks = await workerGetPublicJwks(baseEnv);
+      assert.deepEqual(workerJwks, nodeJwks, 'Worker JWKS must match Node JWKS identically');
+      assert.deepEqual(Object.keys(workerJwks.keys[0]).sort(), ['crv', 'kid', 'kty', 'x', 'y']);
+
+      // SEC1 ("BEGIN EC PRIVATE KEY") PEM equivalence (without explicit kid -> deterministic RFC 7638 kid)
+      const sec1Env: WorkerEnv = {
+        ...baseEnv,
+        ENTITLEMENT_ES256_KEY_ID: undefined,
+        ENTITLEMENT_ES256_PRIVATE_KEY: ecPair1Sec1Pem,
+      };
+      const pkcs8AutoKidEnv: WorkerEnv = {
+        ...baseEnv,
+        ENTITLEMENT_ES256_KEY_ID: undefined,
+        ENTITLEMENT_ES256_PRIVATE_KEY: ecPair1Pkcs8Pem,
+      };
+      const jwksFromSec1 = await workerGetPublicJwks(sec1Env);
+      const jwksFromPkcs8Auto = await workerGetPublicJwks(pkcs8AutoKidEnv);
+      assert.deepEqual(
+        jwksFromSec1,
+        jwksFromPkcs8Auto,
+        'SEC1 EC PRIVATE KEY PEM must derive identical public JWK and RFC 7638 kid'
+      );
+
+      // Cross-sign & verify Node <-> Worker + IEEE P1363 64-byte check
+      const nowSec = Math.floor(fakeNowMs / 1000);
+      const sampleKey = workerGenerateLicenseKey();
+      const sampleHash = await workerHashLicenseKey(sampleKey);
+      const workerToken = await workerSignEs256(
+        {
+          licenseId: 'lic_es256_001',
+          keyHash: sampleHash,
+          maskedKey: 'ZOYA-••••-••••-ABCD',
+          activatedAt: new Date(fakeNowMs).toISOString(),
+          deviceId: 'android_es256_pixel9_001',
+          bindingVersion: 2,
+        },
+        baseEnv,
+        nowSec
+      );
+
+      const { header, payload, sigBytes } = decodeJwtParts(workerToken);
+      assert.deepEqual(header, { alg: 'ES256', typ: 'JWT', kid: 'zoya-es256-test-v1' });
+      assert.equal(sigBytes.byteLength, 64, 'ES256 signature must be 64-byte IEEE P1363');
+      assert.equal(payload.iss, 'https://zoyalive.vercel.app');
+      assert.equal(payload.aud, 'com.riyajul.zoya');
+      assert.equal(payload.exp, nowSec + ENTITLEMENT_GRACE_TTL_SECONDS);
+
+      // Verify Worker-signed token with Node verifier & Node-signed token with Worker verifier
+      const nodeVerified = nodeEntitlement.verifyEs256EntitlementToken(workerToken, {
+        expectedKeyHash: sampleHash,
+        expectedDeviceId: 'android_es256_pixel9_001',
+        expectedBindingVersion: 2,
+        nowSec: nowSec + 100,
+      });
+      assert.equal(nodeVerified.valid, true, `Node failed to verify Worker ES256 token: ${nodeVerified.reason}`);
+
+      const nodeToken = nodeEntitlement.signEs256EntitlementToken(
+        {
+          licenseId: 'lic_es256_001',
+          keyHash: sampleHash,
+          maskedKey: 'ZOYA-••••-••••-ABCD',
+          activatedAt: new Date(fakeNowMs).toISOString(),
+          deviceId: 'android_es256_pixel9_001',
+          bindingVersion: 2,
+        },
+        nowSec
+      );
+      const workerVerified = await workerVerifyEs256(nodeToken, baseEnv, {
+        expectedKeyHash: sampleHash,
+        expectedDeviceId: 'android_es256_pixel9_001',
+        expectedBindingVersion: 2,
+        nowSec: nowSec + 100,
+      });
+      assert.equal(workerVerified.valid, true, `Worker failed to verify Node ES256 token: ${workerVerified.reason}`);
+
+      // Key rotation + HS256 / tampering / expiry rejections
+      const rotatedEnv: WorkerEnv = {
+        ...baseEnv,
+        ENTITLEMENT_ES256_PRIVATE_KEY: ecPair2Pkcs8Pem,
+        ENTITLEMENT_ES256_KEY_ID: 'zoya-es256-test-v2',
+        ENTITLEMENT_ES256_ADDITIONAL_PUBLIC_JWKS: JSON.stringify([
+          { ...workerJwks.keys[0], d: 'MUST_BE_STRIPPED' },
+        ]),
+      };
+      const rotatedJwksRes = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/jwks'),
+        rotatedEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(rotatedJwksRes.status, 200);
+      assert.ok(rotatedJwksRes.headers.get('cache-control')?.includes('public'));
+      const rotatedJwksJson = (await rotatedJwksRes.json()) as any;
+      assert.equal(rotatedJwksJson.keys.length, 2);
+      assert.equal(rotatedJwksJson.keys[1].d, undefined);
+
+      const oldTokenDuringRotation = await workerVerifyEs256(workerToken, rotatedEnv, { nowSec });
+      assert.equal(oldTokenDuringRotation.valid, true, 'Retired key in ADDITIONAL_PUBLIC_JWKS must verify older token');
+
+      const expiredCheck = await workerVerifyEs256(workerToken, baseEnv, {
+        nowSec: nowSec + ENTITLEMENT_GRACE_TTL_SECONDS + 1,
+      });
+      assert.equal(expiredCheck.valid, false);
+
+      const hs256Fake = `${Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT', kid: 'zoya-es256-test-v1' })).toString('base64url')}.${workerToken.split('.')[1]}.${workerToken.split('.')[2]}`;
+      assert.equal((await workerVerifyEs256(hs256Fake, baseEnv, { nowSec })).valid, false);
+
+      console.log('  ✓ Test 2: ES256 IEEE P1363 signing, SEC1/PKCS#8 parity, JWKS, and key rotation verified.');
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 3: GET /api/licenses/jwks & Unconfigured Fail-Closed Behavior
+    // -------------------------------------------------------------------------
+    {
+      const jwksMethodErr = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/jwks', { method: 'POST' }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter }
+      );
+      assert.equal(jwksMethodErr.status, 405);
+
+      // Path alias normalization (/licenses/jwks and ?__route=/api/licenses/jwks)
+      const aliasRes = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/licenses/jwks'),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter }
+      );
+      assert.equal(aliasRes.status, 200);
+      assert.equal(aliasRes.headers.get('access-control-allow-origin'), '*');
+
+      const rewriteRes = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/devices/register?__route=/api/licenses/jwks'),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter }
+      );
+      assert.equal(rewriteRes.status, 200);
+
+      // Missing signing key fails closed with 503
+      const unconfJwks = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/jwks'),
+        { ...baseEnv, ENTITLEMENT_ES256_PRIVATE_KEY: '' },
+        mockCtx,
+        { firestore: adapter }
+      );
+      assert.equal(unconfJwks.status, 503);
+      assert.equal(((await unconfJwks.json()) as any).code, 'ENTITLEMENT_SIGNING_NOT_CONFIGURED');
+
+      // OPTIONS preflight
+      const opts = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/activate', { method: 'OPTIONS' }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter }
+      );
+      assert.equal(opts.status, 204);
+      assert.equal(opts.headers.get('access-control-allow-origin'), '*');
+
+      console.log('  ✓ Test 3: JWKS aliases, public CORS preflight, and fail-closed signing checks verified.');
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 4: Android License Flow (/activate, /verify, /validate + Offline Grace)
+    // -------------------------------------------------------------------------
+    const ownerSub = 'google_sub_owner_1001';
+    const ownerEmail = 'owner@zoyalive.example';
+    const ownerLicId = 'lic_stage2_flow_001';
+    const ownerRawKey = 'ZOYA-K9M2-P4Q7-R8W3';
+    const ownerKeyHash = await workerHashLicenseKey(ownerRawKey);
+    const ownerEncryptedKey = await workerEncryptLicenseKey(ownerRawKey, ownerLicId, baseEnv);
+
+    const licensesCol = collections.get('licenses') || new Map();
+    collections.set('licenses', licensesCol);
+    licensesCol.set(ownerLicId, {
+      id: ownerLicId,
+      keyHash: ownerKeyHash,
+      maskedKey: 'ZOYA-••••-••••-R8W3',
+      keyLastFour: 'R8W3',
+      encryptedKey: ownerEncryptedKey,
+      customerName: 'Riyajul',
+      customerEmail: ownerEmail,
+      userSub: null,
+      licenseType: 'Lifetime',
+      status: 'unactivated',
+      createdBy: { email: 'admin@zoya.ai', name: 'Admin' },
+      createdAt: new Date(fakeNowMs - 10_000).toISOString(),
+      updatedAt: new Date(fakeNowMs - 10_000).toISOString(),
+      activatedAt: null,
+      revokedAt: null,
+      revokedBy: null,
+      revokeReason: null,
+      linkedDevice: null,
+      lastSeenAt: null,
+      validationCount: 0,
+      bindingVersion: 1,
+      lastUnboundAt: null,
+      lastUserUnboundAt: null,
+      unbindCount: 0,
+      lastUnboundDeviceId: null,
+      deviceFcmToken: null,
+      deviceFcmTokenUpdatedAt: null,
+      auditLog: [],
+    });
+
+    const phone1 = {
+      deviceId: 'android_realme_p1_0001',
+      deviceModel: 'Realme P1 5G',
+      androidVersion: 'Android 15',
+      appVersion: '2.9.0',
+    };
+    const phone2 = {
+      deviceId: 'android_pixel_9_pro_0002',
+      deviceModel: 'Google Pixel 9 Pro',
+      androidVersion: 'Android 15',
+      appVersion: '2.9.0',
+    };
+
+    let phone1EntitlementToken = '';
+    {
+      // 4a. verify before activation -> 403 LICENSE_NOT_ACTIVATED (strict read-only)
+      resetCounters();
+      const verifyUnact = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ licenseKey: ownerRawKey, deviceInfo: phone1 }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(verifyUnact.status, 403);
+      assert.equal(((await verifyUnact.json()) as any).code, 'LICENSE_NOT_ACTIVATED');
+      assert.equal(counters.writes, 0);
+
+      // 4b. activate when signing key unconfigured -> 503 and MUST NOT mutate Firestore
+      const unconfAct = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/activate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ licenseKey: ownerRawKey, deviceInfo: phone1 }),
+        }),
+        { ...baseEnv, ENTITLEMENT_ES256_PRIVATE_KEY: '' },
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(unconfAct.status, 503);
+      assert.equal(licensesCol.get(ownerLicId)?.status, 'unactivated');
+
+      // 4c. First activation on Phone 1 -> 200, binds device, writes once
+      resetCounters();
+      const act1 = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/activate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ licenseKey: ownerRawKey, deviceInfo: phone1 }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(act1.status, 200);
+      const act1Json = (await act1.json()) as any;
+      assert.equal(act1Json.valid, true);
+      assert.equal(act1Json.license.bindingVersion, 1);
+      assert.equal(act1Json.license.linkedDevice.deviceId, phone1.deviceId);
+      assert.equal(counters.writes, 1);
+      phone1EntitlementToken = act1Json.entitlementToken;
+      assert.ok(phone1EntitlementToken.split('.').length === 3);
+
+      // 4d. Duplicate activation on SAME device -> 200 with ZERO writes or transactions
+      resetCounters();
+      const actAgain = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/activate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ licenseKey: ownerRawKey, deviceInfo: phone1 }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(actAgain.status, 200);
+      assert.equal(counters.writes, 0, 'Duplicate same-device activation must not write to Firestore');
+      assert.equal(counters.transactions, 0);
+
+      // 4e. Verify on Phone 1 -> 200 read-only; Phone 2 -> 403 DEVICE_MISMATCH
+      resetCounters();
+      const verifyOk = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/licenses/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ licenseKey: ownerRawKey, deviceInfo: phone1 }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(verifyOk.status, 200);
+      assert.equal(counters.writes, 0);
+
+      const verifyMismatch = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ licenseKey: ownerRawKey, deviceInfo: phone2 }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(verifyMismatch.status, 403);
+      assert.equal(((await verifyMismatch.json()) as any).code, 'DEVICE_MISMATCH');
+
+      // 4f. Validate within 24h throttle -> 0 writes; after 24h -> 1 write updating validationCount
+      resetCounters();
+      fakeNowMs += 3600 * 1000; // +1 hour
+      const valThrottled = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/validate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ licenseKey: ownerRawKey, deviceInfo: phone1 }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(valThrottled.status, 200);
+      assert.equal(counters.writes, 0, '24-hour validate throttle must skip redundant Firestore writes');
+
+      fakeNowMs += 25 * 3600 * 1000; // >24 hours past lastSeenAt
+      resetCounters();
+      const valRefreshed = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/validate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ licenseKey: ownerRawKey, deviceInfo: phone1 }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(valRefreshed.status, 200);
+      assert.equal(counters.writes, 1);
+      assert.equal(licensesCol.get(ownerLicId)?.validationCount, 2);
+
+      // 4g. Offline grace during Firestore outage (firestore: null)
+      const offlineOk = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/validate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            licenseKey: ownerRawKey,
+            entitlementToken: phone1EntitlementToken,
+            deviceInfo: phone1,
+          }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: null, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(offlineOk.status, 200);
+      const offlineOkJson = (await offlineOk.json()) as any;
+      assert.equal(offlineOkJson.isOfflineGrace, true);
+
+      const offlineWrongPhone = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/activate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            licenseKey: ownerRawKey,
+            entitlementToken: phone1EntitlementToken,
+            deviceInfo: phone2,
+          }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: null, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(offlineWrongPhone.status, 403);
+      assert.equal(((await offlineWrongPhone.json()) as any).code, 'DEVICE_MISMATCH');
+
+      console.log('  ✓ Test 4: Android activate, verify, validate 24h throttle, and ES256 offline grace verified.');
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 5: Account Dashboard, Reveal, Self-Service Unbind & Cooldown, Logout
+    // -------------------------------------------------------------------------
+    {
+      const ownerCookie = await seedAuthenticatedUserSession({
+        collections,
+        sessionSecret,
+        userSub: ownerSub,
+        email: ownerEmail,
+        emailVerified: true,
+        name: 'Riyajul',
+        nowMs: fakeNowMs,
+      });
+
+      const otherCookie = await seedAuthenticatedUserSession({
+        collections,
+        sessionSecret,
+        userSub: 'google_sub_other_9999',
+        email: 'other@example.com',
+        emailVerified: true,
+        name: 'Other User',
+        nowMs: fakeNowMs,
+      });
+
+      // Seed deviceFcmToken to confirm unbind clears it & never exposes it
+      licensesCol.get(ownerLicId)!.deviceFcmToken = 'fcm_secret_token_phone1_xyz123456789';
+
+      // 5a. Unauthenticated dashboard -> 401; Account OPTIONS does NOT expose wildcard '*'
+      const unauthDash = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/account/dashboard'),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(unauthDash.status, 401);
+
+      const accountOpts = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/account/dashboard', {
+          method: 'OPTIONS',
+          headers: { Origin: 'https://evil.example.com' },
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter }
+      );
+      assert.equal(accountOpts.status, 204);
+      assert.equal(accountOpts.headers.get('access-control-allow-origin'), null);
+
+      // 5b. Owner dashboard -> 200 with sanitized licenseSummary (no secrets/deviceId/fcmToken)
+      const ownerDashRes = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/account/dashboard', {
+          headers: { Cookie: ownerCookie },
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(ownerDashRes.status, 200);
+      const dashText = await ownerDashRes.text();
+      assert.equal(dashText.includes(ownerRawKey), false);
+      assert.equal(dashText.includes('fcm_secret_token'), false);
+      assert.equal(dashText.includes(phone1.deviceId), false, 'Account dashboard must not expose raw hardware deviceId');
+      const dashJson = JSON.parse(dashText);
+      assert.equal(dashJson.licenseSummary.status, 'active');
+      assert.equal(dashJson.licenseSummary.license.canRevealKey, true);
+      assert.equal(dashJson.licenseSummary.license.canUnbindDevice, true);
+
+      // 5c. Reveal key: GET -> 405, Cross-origin POST -> 403 CSRF, Other user -> 403, Owner -> 200 key
+      const revealGet = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/account/license/reveal', {
+          method: 'GET',
+          headers: { Cookie: ownerCookie },
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(revealGet.status, 405);
+
+      const revealCsrf = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/account/license/reveal', {
+          method: 'POST',
+          headers: {
+            Cookie: ownerCookie,
+            Origin: 'https://attacker.example',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ licenseId: ownerLicId }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(revealCsrf.status, 403);
+      assert.equal(((await revealCsrf.json()) as any).code, 'CSRF_ORIGIN_MISMATCH');
+
+      const revealNonOwner = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/account/license/reveal', {
+          method: 'POST',
+          headers: {
+            Cookie: otherCookie,
+            Origin: 'https://zoyalive.workers.dev',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ licenseId: ownerLicId }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(revealNonOwner.status, 403);
+
+      const revealOwner = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/account/license/reveal', {
+          method: 'POST',
+          headers: {
+            Cookie: ownerCookie,
+            Origin: 'https://zoyalive.workers.dev',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ licenseId: ownerLicId }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(revealOwner.status, 200);
+      assert.equal(((await revealOwner.json()) as any).licenseKey, ownerRawKey);
+
+      // 5d. Unbind rejects client-supplied deviceId (400 INVALID_REQUEST)
+      const unbindClientDevice = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/account/license/unbind', {
+          method: 'POST',
+          headers: {
+            Cookie: ownerCookie,
+            Origin: 'https://zoyalive.workers.dev',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ deviceId: 'spoofed_device_id' }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(unbindClientDevice.status, 400);
+      assert.equal(((await unbindClientDevice.json()) as any).code, 'INVALID_REQUEST');
+
+      // 5e. Concurrent unbind race -> exactly 1 succeeds, 1 gets 400 LICENSE_NOT_BOUND
+      const [unbindA, unbindB] = await Promise.all([
+        handleWorkerApiRequest(
+          new Request('https://zoyalive.workers.dev/api/account/license/unbind', {
+            method: 'POST',
+            headers: {
+              Cookie: ownerCookie,
+              Origin: 'https://zoyalive.workers.dev',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({}),
+          }),
+          baseEnv,
+          mockCtx,
+          { firestore: adapter, nowMsFn: () => fakeNowMs }
+        ),
+        handleWorkerApiRequest(
+          new Request('https://zoyalive.workers.dev/api/account/license/unbind', {
+            method: 'POST',
+            headers: {
+              Cookie: ownerCookie,
+              Origin: 'https://zoyalive.workers.dev',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({}),
+          }),
+          baseEnv,
+          mockCtx,
+          { firestore: adapter, nowMsFn: () => fakeNowMs }
+        ),
+      ]);
+
+      const unbindStatuses = [unbindA.status, unbindB.status].sort((a, b) => a - b);
+      assert.deepEqual(unbindStatuses, [200, 400], 'Concurrent unbinds must allow strictly one atomic unbind');
+
+      const docAfterUnbind = licensesCol.get(ownerLicId)!;
+      assert.equal(docAfterUnbind.status, 'unactivated');
+      assert.equal(docAfterUnbind.bindingVersion, 2);
+      assert.equal(docAfterUnbind.unbindCount, 1);
+      assert.equal(docAfterUnbind.linkedDevice, null);
+      assert.equal(docAfterUnbind.lastUnboundDeviceId, phone1.deviceId);
+      assert.equal(docAfterUnbind.deviceFcmToken, null);
+      assert.equal(docAfterUnbind.userSub, ownerSub);
+
+      // Previous unbound Phone 1 cannot reclaim silently
+      const prevPhoneReclaim = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/activate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ licenseKey: ownerRawKey, deviceInfo: phone1 }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(prevPhoneReclaim.status, 403);
+      assert.equal(((await prevPhoneReclaim.json()) as any).code, 'DEVICE_MISMATCH');
+
+      // New Phone 2 activates -> bindingVersion 2
+      const actPhone2 = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/activate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ licenseKey: ownerRawKey, deviceInfo: phone2 }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(actPhone2.status, 200);
+      assert.equal(((await actPhone2.json()) as any).license.bindingVersion, 2);
+
+      // Immediate second self-service unbind hits 24h cooldown -> 429 UNBIND_COOLDOWN_ACTIVE
+      const cooldownRes = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/account/license/unbind', {
+          method: 'POST',
+          headers: {
+            Cookie: ownerCookie,
+            Origin: 'https://zoyalive.workers.dev',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({}),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(cooldownRes.status, 429);
+      const cooldownJson = (await cooldownRes.json()) as any;
+      assert.equal(cooldownJson.code, 'UNBIND_COOLDOWN_ACTIVE');
+      assert.ok(cooldownJson.nextUnbindAvailableAt);
+
+      // 5f. /api/account/license/logout preserves active device binding & invalidates web session
+      const logoutRes = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/account/license/logout', {
+          method: 'POST',
+          headers: {
+            Cookie: ownerCookie,
+            Origin: 'https://zoyalive.workers.dev',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ licenseId: ownerLicId }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(logoutRes.status, 200);
+      const logoutJson = (await logoutRes.json()) as any;
+      assert.equal(logoutJson.loggedOut, true);
+      assert.equal(logoutJson.deviceBindingPreserved, true);
+      assert.equal(licensesCol.get(ownerLicId)?.status, 'active');
+      assert.equal(licensesCol.get(ownerLicId)?.linkedDevice?.deviceId, phone2.deviceId);
+      assert.equal(licensesCol.get(ownerLicId)?.bindingVersion, 2);
+
+      const postLogoutDash = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/account/dashboard', {
+          headers: { Cookie: ownerCookie },
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(postLogoutDash.status, 401, 'Session must be invalidated after /api/account/license/logout');
+
+      console.log('  ✓ Test 5: Account dashboard, CSRF, key reveal, atomic unbind, 24h cooldown & license logout verified.');
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 6: Phase 1E Routes Are Active & Unknown Routes Return 404
+    // -------------------------------------------------------------------------
+    {
+      const notFoundRes = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/unknown-endpoint', { method: 'GET' }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter }
+      );
+      assert.equal(notFoundRes.status, 404);
+
+      const fcmRegInvalidRes = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/fcm/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter }
+      );
+      assert.equal(fcmRegInvalidRes.status, 400);
+
+      const unauthAdminRes = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/admin/licenses', { method: 'GET' }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter }
+      );
+      assert.equal(unauthAdminRes.status, 401);
+
+      const latestRes = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/releases/latest', { method: 'GET' }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter }
+      );
+      assert.equal(latestRes.status, 200);
+
+      console.log('  ✓ Test 6: Phase 1E routes are active and unknown routes stay 404.');
+    }
+
+    console.log('\nAll Phase 1D Account & License Worker tests passed!');
+  } finally {
+    if (savedNodeEncSecret === undefined) delete process.env.LICENSE_KEY_ENCRYPTION_SECRET;
+    else process.env.LICENSE_KEY_ENCRYPTION_SECRET = savedNodeEncSecret;
+
+    if (savedNodeEs256Key === undefined) delete process.env.ENTITLEMENT_ES256_PRIVATE_KEY;
+    else process.env.ENTITLEMENT_ES256_PRIVATE_KEY = savedNodeEs256Key;
+
+    if (savedNodeEs256Kid === undefined) delete process.env.ENTITLEMENT_ES256_KEY_ID;
+    else process.env.ENTITLEMENT_ES256_KEY_ID = savedNodeEs256Kid;
+
+    if (savedNodeEs256Add === undefined) delete process.env.ENTITLEMENT_ES256_ADDITIONAL_PUBLIC_JWKS;
+    else process.env.ENTITLEMENT_ES256_ADDITIONAL_PUBLIC_JWKS = savedNodeEs256Add;
+  }
+}
+
+runTests().catch((err) => {
+  console.error('Phase 1D Worker License Tests FAILED:', err);
+  process.exit(1);
+});
