@@ -19,7 +19,8 @@
     "FIRESTORE_DATABASE_ID": "(default)",
     "FCM_RELEASE_TOPIC": "zoya_releases",
     "GITHUB_RELEASES_OWNER": "riyajul-raja",
-    "GITHUB_RELEASES_REPO": "Zoya-Releases"
+    "GITHUB_RELEASES_REPO": "Zoya-Releases",
+    "PUBLIC_SITE_URL": "https://zoya.voicehq.workers.dev"
   },
   "env": {
     "staging": {
