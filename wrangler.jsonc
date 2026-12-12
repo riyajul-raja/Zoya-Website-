@@ -4,6 +4,7 @@
   "main": "server/worker/index.ts",
   "compatibility_date": "2026-12-09",
   "workers_dev": true,
+  "keep_vars": true,
   "observability": {
     "enabled": false
   },
@@ -22,5 +23,19 @@
     "GITHUB_RELEASES_REPO": "Zoya-Releases",
     "PUBLIC_SITE_URL": "https://zoya.voicehq.workers.dev",
     "ALLOW_STAGING_RELEASE_PUBLISH": "false"
+  },
+  "secrets": {
+    "required": [
+      "FIREBASE_SERVICE_ACCOUNT_JSON",
+      "GITHUB_RELEASES_TOKEN",
+      "ZOYA_ADMIN_PIN",
+      "ADMIN_JWT_SECRET",
+      "GOOGLE_CLIENT_ID",
+      "GOOGLE_CLIENT_SECRET",
+      "SESSION_SECRET",
+      "ENTITLEMENT_ES256_PRIVATE_KEY",
+      "LICENSE_KEY_ENCRYPTION_SECRET",
+      "TRIAL_DEVICE_HMAC_SECRET"
+    ]
   }
 }

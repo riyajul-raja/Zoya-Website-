@@ -466,6 +466,148 @@ async function runTests(): Promise<void> {
     }
 
     // -------------------------------------------------------------------------
+    // TEST 3b: Fresh Single-Key Production Setup (Auto-Derived kid, Optional Additional JWKS)
+    // -------------------------------------------------------------------------
+    {
+      const freshBaseEnv: WorkerEnv = {
+        PUBLIC_SITE_URL: 'https://zoya.voicehq.workers.dev',
+        ENTITLEMENT_ES256_PRIVATE_KEY: ecPair1Pkcs8Pem,
+        // ENTITLEMENT_ES256_KEY_ID intentionally omitted -> auto-derived RFC 7638 kid
+        // ENTITLEMENT_ES256_ADDITIONAL_PUBLIC_JWKS intentionally omitted -> optional
+      };
+
+      const expectedPubJwk = crypto
+        .createPublicKey(ecPair1.privateKey)
+        .export({ format: 'jwk' }) as { kty: string; crv: string; x: string; y: string };
+      const expectedCanonical = JSON.stringify({
+        crv: expectedPubJwk.crv,
+        kty: expectedPubJwk.kty,
+        x: expectedPubJwk.x,
+        y: expectedPubJwk.y,
+      });
+      const expectedDerivedKid = `zoya-es256-${crypto
+        .createHash('sha256')
+        .update(expectedCanonical, 'utf-8')
+        .digest('hex')
+        .slice(0, 16)}`;
+
+      // Optional ENTITLEMENT_ES256_ADDITIONAL_PUBLIC_JWKS variants (omitted, "", "[]", '{"keys":[]}')
+      for (const optionalAdditional of [undefined, '', '   ', '[]', '{"keys":[]}']) {
+        const variantEnv: WorkerEnv = {
+          ...freshBaseEnv,
+          ...(optionalAdditional !== undefined
+            ? { ENTITLEMENT_ES256_ADDITIONAL_PUBLIC_JWKS: optionalAdditional }
+            : {}),
+        };
+        const res = await handleWorkerApiRequest(
+          new Request('https://zoya.voicehq.workers.dev/api/licenses/jwks'),
+          variantEnv,
+          mockCtx,
+          { firestore: adapter, nowMsFn: () => fakeNowMs }
+        );
+        assert.equal(res.status, 200, 'GET /api/licenses/jwks must return HTTP 200 for fresh single-key setup');
+        assert.equal(res.headers.get('access-control-allow-origin'), '*');
+        assert.ok(res.headers.get('cache-control')?.includes('public'));
+        const body = (await res.json()) as { keys: Array<Record<string, unknown>> };
+        assert.equal(body.keys.length, 1);
+        assert.deepEqual(Object.keys(body.keys[0]).sort(), ['crv', 'kid', 'kty', 'x', 'y']);
+        assert.equal(body.keys[0].kid, expectedDerivedKid);
+        assert.equal(body.keys[0].x, expectedPubJwk.x);
+        assert.equal(body.keys[0].y, expectedPubJwk.y);
+        assert.equal(body.keys[0].d, undefined);
+      }
+
+      // Explicit ENTITLEMENT_ES256_KEY_ID matching the derived kid produces identical JWKS & JWT header
+      const pinnedKidEnv: WorkerEnv = {
+        ...freshBaseEnv,
+        ENTITLEMENT_ES256_KEY_ID: expectedDerivedKid,
+      };
+      const pinnedJwksRes = await handleWorkerApiRequest(
+        new Request('https://zoya.voicehq.workers.dev/api/licenses/jwks'),
+        pinnedKidEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(pinnedJwksRes.status, 200);
+      const pinnedJwks = (await pinnedJwksRes.json()) as { keys: Array<{ kid: string; kty: 'EC'; crv: 'P-256'; x: string; y: string }> };
+      assert.equal(pinnedJwks.keys[0].kid, expectedDerivedKid);
+
+      // Sign & verify end-to-end (including standalone offline WebCrypto verification using ONLY /api/licenses/jwks)
+      const nowSec = Math.floor(fakeNowMs / 1000);
+      const freshKey = workerGenerateLicenseKey();
+      const freshKeyHash = await workerHashLicenseKey(freshKey);
+      const freshToken = await workerSignEs256(
+        {
+          licenseId: 'lic_fresh_es256_001',
+          keyHash: freshKeyHash,
+          maskedKey: 'ZOYA-••••-••••-FRSH',
+          activatedAt: new Date(fakeNowMs).toISOString(),
+          deviceId: 'android_fresh_pixel9_001',
+          bindingVersion: 1,
+        },
+        pinnedKidEnv,
+        nowSec
+      );
+
+      const decoded = decodeJwtParts(freshToken);
+      assert.deepEqual(decoded.header, { alg: 'ES256', typ: 'JWT', kid: expectedDerivedKid });
+      assert.equal(decoded.sigBytes.byteLength, 64);
+
+      const verified = await workerVerifyEs256(freshToken, freshBaseEnv, {
+        expectedKeyHash: freshKeyHash,
+        expectedDeviceId: 'android_fresh_pixel9_001',
+        expectedLicenseId: 'lic_fresh_es256_001',
+        expectedBindingVersion: 1,
+        nowSec: nowSec + 30,
+      });
+      assert.equal(verified.valid, true, `Fresh ES256 token verification failed: ${verified.reason}`);
+
+      const standalonePubKey = await crypto.webcrypto.subtle.importKey(
+        'jwk',
+        {
+          kty: pinnedJwks.keys[0].kty,
+          crv: pinnedJwks.keys[0].crv,
+          x: pinnedJwks.keys[0].x,
+          y: pinnedJwks.keys[0].y,
+          ext: true,
+        },
+        { name: 'ECDSA', namedCurve: 'P-256' },
+        false,
+        ['verify']
+      );
+      const signingInput = freshToken.split('.').slice(0, 2).join('.');
+      const standaloneOk = await crypto.webcrypto.subtle.verify(
+        { name: 'ECDSA', hash: 'SHA-256' },
+        standalonePubKey,
+        decoded.sigBytes,
+        new TextEncoder().encode(signingInput)
+      );
+      assert.equal(standaloneOk, true, 'Standalone offline verification using GET /api/licenses/jwks must succeed');
+
+      // Legacy token signed by an old unavailable key (e.g. zoya-es256-prod-2) fails cleanly when not in additional JWKS
+      const legacyToken = await workerSignEs256(
+        {
+          licenseId: 'lic_legacy_v102_001',
+          keyHash: freshKeyHash,
+          maskedKey: 'ZOYA-••••-••••-OLD2',
+          activatedAt: new Date(fakeNowMs).toISOString(),
+          deviceId: 'android_legacy_v102_001',
+          bindingVersion: 1,
+        },
+        {
+          ENTITLEMENT_ES256_PRIVATE_KEY: ecPair2Pkcs8Pem,
+          ENTITLEMENT_ES256_KEY_ID: 'zoya-es256-prod-2',
+        },
+        nowSec
+      );
+      const legacyVerifyOnFresh = await workerVerifyEs256(legacyToken, pinnedKidEnv, { nowSec });
+      assert.equal(legacyVerifyOnFresh.valid, false);
+      assert.match(legacyVerifyOnFresh.reason || '', /unknown/i);
+
+      console.log('  ✓ Test 3b: Fresh single-key ES256 setup (derived kid, optional additional JWKS, standalone JWKS verify, legacy unknown-kid rejection) verified.');
+    }
+
+    // -------------------------------------------------------------------------
     // TEST 4: Android License Flow (/activate, /verify, /validate + Offline Grace)
     // -------------------------------------------------------------------------
     const ownerSub = 'google_sub_owner_1001';
