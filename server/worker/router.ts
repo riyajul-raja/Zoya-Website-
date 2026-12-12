@@ -1,6 +1,10 @@
 import { handleWorkerAdminRoutes } from './admin/routes';
 import { handleWorkerAuthRoutes } from './auth/routes';
 import { createWorkerFirestoreAdapterFromEnv } from './firestore/adapter';
+import {
+  PRODUCTION_ENVIRONMENT,
+  isNonProductionEnvironment,
+} from './firestore/auth';
 import { handleWorkerAccountRoutes, handleWorkerLicenseRoutes } from './licenses/routes';
 import { handleWorkerReleaseRoutes } from './releases/routes';
 import { errorResponse, jsonResponse } from './response';
@@ -51,7 +55,7 @@ function handleHealthCheck(context: WorkerRequestContext): Response {
     service: 'zoyalive-worker',
     status: 'healthy',
     runtime: 'cloudflare-workers',
-    environment: (context.env.ZOYA_ENVIRONMENT || 'production').trim(),
+    environment: PRODUCTION_ENVIRONMENT,
     phase: 'free-tier-github-stream',
     timestamp: new Date(context.nowMsFn()).toISOString(),
     capabilities: {
@@ -91,6 +95,14 @@ export async function handleWorkerApiRequest(
   ctx: WorkerExecutionContext,
   overrides?: WorkerRuntimeOverrides
 ): Promise<Response> {
+  if (isNonProductionEnvironment(env)) {
+    return errorResponse(
+      503,
+      'This Worker is production-only and refuses to run in a non-production environment.',
+      'NON_PRODUCTION_ENVIRONMENT_BLOCKED'
+    );
+  }
+
   const url = new URL(request.url);
   const rewrittenRoute = (url.searchParams.get('__route') || '').trim();
   const rawReqPath = (url.pathname.replace(/\/+$/, '') || '/');

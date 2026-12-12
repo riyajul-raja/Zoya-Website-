@@ -14,7 +14,6 @@ import {
 } from '../server/worker/firestore/values';
 import {
   TARGET_FIREBASE_PROJECT_ID,
-  STAGING_FIREBASE_PROJECT_ID,
   TARGET_FIRESTORE_DATABASE_ID,
   resolveWorkerServiceAccountCredentials,
   createServiceAccountJwtAssertion,
@@ -1340,168 +1339,120 @@ async function runTests(): Promise<void> {
   }
 
   // -----------------------------------------------------------------------
-  // TEST 12: Strict Staging Firebase Project Isolation (ZOYA_ENVIRONMENT === "staging")
+  // TEST 12: Production-Only Firebase Project Enforcement
   // -----------------------------------------------------------------------
-  console.log('Test 12: Strict staging Firebase project isolation (JSON & split credential paths)...');
+  console.log('Test 12: Production-only Firebase project enforcement (JSON & split credential paths)...');
   {
-    const stagingEmail = 'firebase-adminsdk-stg@zoya-updates-staging.iam.gserviceaccount.com';
     const prodEmail = 'firebase-adminsdk-prod@zoya-updates.iam.gserviceaccount.com';
     const otherEmail = 'firebase-adminsdk-other@other-firebase-proj.iam.gserviceaccount.com';
 
-    const validStagingJson = JSON.stringify({
-      project_id: STAGING_FIREBASE_PROJECT_ID,
-      client_email: stagingEmail,
-      private_key: privateKeyPem,
-    });
-    const validStagingB64 = Buffer.from(validStagingJson, 'utf-8').toString('base64');
     const prodJson = JSON.stringify({
       project_id: TARGET_FIREBASE_PROJECT_ID,
       client_email: prodEmail,
       private_key: privateKeyPem,
     });
+    const prodB64 = Buffer.from(prodJson, 'utf-8').toString('base64');
     const otherJson = JSON.stringify({
       project_id: 'other-firebase-proj',
       client_email: otherEmail,
       private_key: privateKeyPem,
     });
-    const missingProjectJson = JSON.stringify({
-      client_email: stagingEmail,
-      private_key: privateKeyPem,
-    });
     const legacyStudioJson = JSON.stringify({
       project_id: 'distinguished-arena-4wr9b',
-      client_email: stagingEmail,
-      private_key: privateKeyPem,
-    });
-    const spoofedEmailJson = JSON.stringify({
-      project_id: STAGING_FIREBASE_PROJECT_ID,
       client_email: prodEmail,
       private_key: privateKeyPem,
     });
-
-    // 1. Correct staging credentials accepted (raw JSON, base64 JSON, and split vars)
-    const stgRaw = resolveWorkerServiceAccountCredentials({
-      ZOYA_ENVIRONMENT: 'staging',
-      FIREBASE_PROJECT_ID: STAGING_FIREBASE_PROJECT_ID,
-      FIREBASE_SERVICE_ACCOUNT_JSON: validStagingJson,
+    const spoofedEmailJson = JSON.stringify({
+      project_id: TARGET_FIREBASE_PROJECT_ID,
+      client_email: otherEmail,
+      private_key: privateKeyPem,
     });
-    assert.ok(stgRaw);
-    assert.equal(stgRaw.projectId, STAGING_FIREBASE_PROJECT_ID);
-    assert.equal(stgRaw.databaseId, TARGET_FIRESTORE_DATABASE_ID);
-    assert.equal(stgRaw.clientEmail, stagingEmail);
 
-    const stgB64 = resolveWorkerServiceAccountCredentials({
-      ZOYA_ENVIRONMENT: 'STAGING',
-      FIREBASE_PROJECT_ID: STAGING_FIREBASE_PROJECT_ID,
-      FIREBASE_SERVICE_ACCOUNT_JSON: validStagingB64,
+    // 1. Valid production credentials accepted (raw JSON, base64 JSON, split vars, omitted or explicit production)
+    const prodResolvedExplicit = resolveWorkerServiceAccountCredentials({
+      ZOYA_ENVIRONMENT: 'production',
+      FIREBASE_PROJECT_ID: TARGET_FIREBASE_PROJECT_ID,
+      FIREBASE_SERVICE_ACCOUNT_JSON: prodJson,
     });
-    assert.ok(stgB64);
-    assert.equal(stgB64.projectId, STAGING_FIREBASE_PROJECT_ID);
+    assert.ok(prodResolvedExplicit);
+    assert.equal(prodResolvedExplicit.projectId, TARGET_FIREBASE_PROJECT_ID);
+    assert.equal(prodResolvedExplicit.databaseId, TARGET_FIRESTORE_DATABASE_ID);
+    assert.equal(prodResolvedExplicit.clientEmail, prodEmail);
 
-    const stgSplit = resolveWorkerServiceAccountCredentials({
-      ZOYA_ENVIRONMENT: 'staging',
-      FIREBASE_PROJECT_ID: STAGING_FIREBASE_PROJECT_ID,
-      FIREBASE_CLIENT_EMAIL: stagingEmail,
+    const prodResolvedB64 = resolveWorkerServiceAccountCredentials({
+      ZOYA_ENVIRONMENT: 'PRODUCTION',
+      FIREBASE_PROJECT_ID: TARGET_FIREBASE_PROJECT_ID,
+      FIREBASE_SERVICE_ACCOUNT_JSON: prodB64,
+    });
+    assert.ok(prodResolvedB64);
+    assert.equal(prodResolvedB64.projectId, TARGET_FIREBASE_PROJECT_ID);
+
+    const prodResolvedDefault = resolveWorkerServiceAccountCredentials({
+      FIREBASE_SERVICE_ACCOUNT_JSON: legacyStudioJson,
+    });
+    assert.ok(prodResolvedDefault);
+    assert.equal(prodResolvedDefault.projectId, TARGET_FIREBASE_PROJECT_ID);
+
+    const prodResolvedSplit = resolveWorkerServiceAccountCredentials({
+      ZOYA_ENVIRONMENT: 'production',
+      FIREBASE_PROJECT_ID: TARGET_FIREBASE_PROJECT_ID,
+      FIREBASE_CLIENT_EMAIL: prodEmail,
       FIREBASE_PRIVATE_KEY: privateKeyPem.replace(/\n/g, '\\n'),
     });
-    assert.ok(stgSplit);
-    assert.equal(stgSplit.projectId, STAGING_FIREBASE_PROJECT_ID);
-    assert.equal(stgSplit.clientEmail, stagingEmail);
+    assert.ok(prodResolvedSplit);
+    assert.equal(prodResolvedSplit.projectId, TARGET_FIREBASE_PROJECT_ID);
+    assert.equal(prodResolvedSplit.clientEmail, prodEmail);
 
-    // 2. Production credentials explicitly rejected in staging (JSON & split paths)
+    // 2. Any non-production ZOYA_ENVIRONMENT fails closed immediately (even with valid production creds)
+    for (const nonProdEnv of ['staging', 'STAGING', 'preview', 'development']) {
+      assert.equal(
+        resolveWorkerServiceAccountCredentials({
+          ZOYA_ENVIRONMENT: nonProdEnv,
+          FIREBASE_PROJECT_ID: TARGET_FIREBASE_PROJECT_ID,
+          FIREBASE_SERVICE_ACCOUNT_JSON: prodJson,
+        }),
+        null
+      );
+      assert.equal(
+        resolveWorkerServiceAccountCredentials({
+          ZOYA_ENVIRONMENT: nonProdEnv,
+          FIREBASE_PROJECT_ID: TARGET_FIREBASE_PROJECT_ID,
+          FIREBASE_CLIENT_EMAIL: prodEmail,
+          FIREBASE_PRIVATE_KEY: privateKeyPem,
+        }),
+        null
+      );
+    }
+
+    // 3. Non-production Firebase project IDs & spoofed service-account emails rejected fail-closed
     assert.equal(
       resolveWorkerServiceAccountCredentials({
-        ZOYA_ENVIRONMENT: 'staging',
-        FIREBASE_PROJECT_ID: STAGING_FIREBASE_PROJECT_ID,
+        ZOYA_ENVIRONMENT: 'production',
+        FIREBASE_PROJECT_ID: 'other-firebase-proj',
         FIREBASE_SERVICE_ACCOUNT_JSON: prodJson,
       }),
       null
     );
     assert.equal(
       resolveWorkerServiceAccountCredentials({
-        ZOYA_ENVIRONMENT: 'staging',
+        ZOYA_ENVIRONMENT: 'production',
         FIREBASE_PROJECT_ID: TARGET_FIREBASE_PROJECT_ID,
-        FIREBASE_SERVICE_ACCOUNT_JSON: prodJson,
+        FIREBASE_SERVICE_ACCOUNT_JSON: otherJson,
       }),
       null
     );
     assert.equal(
       resolveWorkerServiceAccountCredentials({
-        ZOYA_ENVIRONMENT: 'staging',
+        ZOYA_ENVIRONMENT: 'production',
         FIREBASE_PROJECT_ID: TARGET_FIREBASE_PROJECT_ID,
-        FIREBASE_CLIENT_EMAIL: prodEmail,
-        FIREBASE_PRIVATE_KEY: privateKeyPem,
-      }),
-      null
-    );
-    assert.equal(
-      resolveWorkerServiceAccountCredentials({
-        ZOYA_ENVIRONMENT: 'staging',
-        FIREBASE_PROJECT_ID: STAGING_FIREBASE_PROJECT_ID,
-        FIREBASE_CLIENT_EMAIL: prodEmail,
-        FIREBASE_PRIVATE_KEY: privateKeyPem,
-      }),
-      null
-    );
-    assert.equal(
-      resolveWorkerServiceAccountCredentials({
-        ZOYA_ENVIRONMENT: 'staging',
-        FIREBASE_PROJECT_ID: STAGING_FIREBASE_PROJECT_ID,
-        FIREBASE_CLIENT_EMAIL: 'zoya-updates@appspot.gserviceaccount.com',
-        FIREBASE_PRIVATE_KEY: privateKeyPem,
-      }),
-      null
-    );
-    assert.equal(
-      resolveWorkerServiceAccountCredentials({
-        ZOYA_ENVIRONMENT: 'staging',
-        FIREBASE_PROJECT_ID: STAGING_FIREBASE_PROJECT_ID,
         FIREBASE_SERVICE_ACCOUNT_JSON: spoofedEmailJson,
       }),
       null
     );
-
-    // Bad staging JSON must NOT silently fall through to split vars
     assert.equal(
       resolveWorkerServiceAccountCredentials({
-        ZOYA_ENVIRONMENT: 'staging',
-        FIREBASE_PROJECT_ID: STAGING_FIREBASE_PROJECT_ID,
-        FIREBASE_SERVICE_ACCOUNT_JSON: prodJson,
-        FIREBASE_CLIENT_EMAIL: stagingEmail,
-        FIREBASE_PRIVATE_KEY: privateKeyPem,
-      }),
-      null
-    );
-
-    // 3. Mismatched or non-staging project IDs rejected (JSON & split paths)
-    assert.equal(
-      resolveWorkerServiceAccountCredentials({
-        ZOYA_ENVIRONMENT: 'staging',
-        FIREBASE_PROJECT_ID: 'other-firebase-proj',
-        FIREBASE_SERVICE_ACCOUNT_JSON: validStagingJson,
-      }),
-      null
-    );
-    assert.equal(
-      resolveWorkerServiceAccountCredentials({
-        ZOYA_ENVIRONMENT: 'staging',
-        FIREBASE_PROJECT_ID: STAGING_FIREBASE_PROJECT_ID,
-        FIREBASE_SERVICE_ACCOUNT_JSON: otherJson,
-      }),
-      null
-    );
-    assert.equal(
-      resolveWorkerServiceAccountCredentials({
-        ZOYA_ENVIRONMENT: 'staging',
-        FIREBASE_PROJECT_ID: 'other-firebase-proj',
-        FIREBASE_SERVICE_ACCOUNT_JSON: otherJson,
-      }),
-      null
-    );
-    assert.equal(
-      resolveWorkerServiceAccountCredentials({
-        ZOYA_ENVIRONMENT: 'staging',
-        FIREBASE_PROJECT_ID: 'other-firebase-proj',
+        ZOYA_ENVIRONMENT: 'production',
+        FIREBASE_PROJECT_ID: TARGET_FIREBASE_PROJECT_ID,
         FIREBASE_CLIENT_EMAIL: otherEmail,
         FIREBASE_PRIVATE_KEY: privateKeyPem,
       }),
@@ -1509,61 +1460,31 @@ async function runTests(): Promise<void> {
     );
     assert.equal(
       resolveWorkerServiceAccountCredentials({
-        ZOYA_ENVIRONMENT: 'staging',
-        FIREBASE_PROJECT_ID: STAGING_FIREBASE_PROJECT_ID,
-        FIREBASE_CLIENT_EMAIL: otherEmail,
+        ZOYA_ENVIRONMENT: 'production',
+        FIREBASE_PROJECT_ID: TARGET_FIREBASE_PROJECT_ID,
+        FIREBASE_CLIENT_EMAIL: 'other-firebase-proj@appspot.gserviceaccount.com',
         FIREBASE_PRIVATE_KEY: privateKeyPem,
       }),
       null
     );
+    // Malformed JSON must fail closed rather than falling back to split vars
     assert.equal(
       resolveWorkerServiceAccountCredentials({
-        ZOYA_ENVIRONMENT: 'staging',
-        FIREBASE_PROJECT_ID: STAGING_FIREBASE_PROJECT_ID,
-        FIREBASE_SERVICE_ACCOUNT_JSON: legacyStudioJson,
-      }),
-      null
-    );
-
-    // 4. Missing project ID rejected (never defaults or silently overrides)
-    assert.equal(
-      resolveWorkerServiceAccountCredentials({
-        ZOYA_ENVIRONMENT: 'staging',
-        FIREBASE_SERVICE_ACCOUNT_JSON: validStagingJson,
-      }),
-      null
-    );
-    assert.equal(
-      resolveWorkerServiceAccountCredentials({
-        ZOYA_ENVIRONMENT: 'staging',
-        FIREBASE_PROJECT_ID: '',
-        FIREBASE_SERVICE_ACCOUNT_JSON: validStagingJson,
-      }),
-      null
-    );
-    assert.equal(
-      resolveWorkerServiceAccountCredentials({
-        ZOYA_ENVIRONMENT: 'staging',
-        FIREBASE_PROJECT_ID: STAGING_FIREBASE_PROJECT_ID,
-        FIREBASE_SERVICE_ACCOUNT_JSON: missingProjectJson,
-      }),
-      null
-    );
-    assert.equal(
-      resolveWorkerServiceAccountCredentials({
-        ZOYA_ENVIRONMENT: 'staging',
-        FIREBASE_CLIENT_EMAIL: stagingEmail,
+        ZOYA_ENVIRONMENT: 'production',
+        FIREBASE_PROJECT_ID: TARGET_FIREBASE_PROJECT_ID,
+        FIREBASE_SERVICE_ACCOUNT_JSON: '{invalid-json',
+        FIREBASE_CLIENT_EMAIL: prodEmail,
         FIREBASE_PRIVATE_KEY: privateKeyPem,
       }),
       null
     );
 
-    // Fail closed before adapter creation or any OAuth/network call
+    // 4. Fail closed before adapter creation or any OAuth/network call
     let unexpectedFetchCalls = 0;
     const blockedAdapter = createWorkerFirestoreAdapterFromEnv(
       {
         ZOYA_ENVIRONMENT: 'staging',
-        FIREBASE_PROJECT_ID: STAGING_FIREBASE_PROJECT_ID,
+        FIREBASE_PROJECT_ID: TARGET_FIREBASE_PROJECT_ID,
         FIREBASE_SERVICE_ACCOUNT_JSON: prodJson,
       },
       {
@@ -1576,29 +1497,7 @@ async function runTests(): Promise<void> {
     assert.equal(blockedAdapter, null);
     assert.equal(unexpectedFetchCalls, 0);
 
-    // 5. Production environment behavior unchanged (explicit 'production' & omitted)
-    const prodResolvedExplicit = resolveWorkerServiceAccountCredentials({
-      ZOYA_ENVIRONMENT: 'production',
-      FIREBASE_SERVICE_ACCOUNT_JSON: prodJson,
-    });
-    assert.ok(prodResolvedExplicit);
-    assert.equal(prodResolvedExplicit.projectId, TARGET_FIREBASE_PROJECT_ID);
-
-    const prodResolvedDefault = resolveWorkerServiceAccountCredentials({
-      FIREBASE_SERVICE_ACCOUNT_JSON: legacyStudioJson,
-    });
-    assert.ok(prodResolvedDefault);
-    assert.equal(prodResolvedDefault.projectId, TARGET_FIREBASE_PROJECT_ID);
-
-    const prodResolvedSplit = resolveWorkerServiceAccountCredentials({
-      ZOYA_ENVIRONMENT: 'production',
-      FIREBASE_CLIENT_EMAIL: prodEmail,
-      FIREBASE_PRIVATE_KEY: privateKeyPem,
-    });
-    assert.ok(prodResolvedSplit);
-    assert.equal(prodResolvedSplit.projectId, TARGET_FIREBASE_PROJECT_ID);
-
-    console.log('  ✓ Passed strict staging Firebase project isolation & production preservation checks.');
+    console.log('  ✓ Passed production-only Firebase project enforcement & fail-closed checks.');
   }
 
   console.log('\nALL CLOUDFLARE FIRESTORE REST ADAPTER TESTS PASSED SUCCESSFULLY!');

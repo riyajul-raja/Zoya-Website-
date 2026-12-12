@@ -13,7 +13,6 @@
     "cf:dev": "vite build && wrangler dev --port 8787",
     "cf:typecheck": "tsc -p tsconfig.worker.json --noEmit",
     "cf:dry-run": "vite build && wrangler deploy --dry-run --outdir .wrangler/dry-run",
-    "cf:dry-run:staging": "vite build && wrangler deploy --env staging --dry-run --outdir .wrangler/dry-run-staging",
     "cf:test:firestore": "tsx scripts/test-firestore-rest.ts",
     "cf:test:auth": "tsx scripts/test-worker-auth.ts",
     "cf:test:licenses": "tsx scripts/test-worker-licenses.ts",

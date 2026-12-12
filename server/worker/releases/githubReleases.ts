@@ -5,7 +5,7 @@
  * direct download redirect resolution, read-only GitHub token check, and strict token redaction.
  */
 
-import type { FetchLike } from '../firestore/auth';
+import { type FetchLike, isNonProductionEnvironment } from '../firestore/auth';
 import type { WorkerEnv } from '../types';
 import {
   OFFICIAL_ZOYA_PACKAGE,
@@ -227,51 +227,31 @@ export function isAllowedGitHubAssetUrl(rawUrl: string): boolean {
 }
 
 /**
- * Staging repository isolation guard: ALWAYS prevents a Cloudflare staging Worker
- * (`ZOYA_ENVIRONMENT=staging`) from mutating the production GitHub Releases repository
- * (`riyajul-raja/Zoya-Releases`), even for draft uploads or deletions.
+ * Production-only GitHub Releases safety guard:
+ * 1. Fails closed if `ZOYA_ENVIRONMENT` is set to any non-production value.
+ * 2. Ensures all release uploads, publications, and deletions strictly target
+ *    the canonical production repository (`riyajul-raja/Zoya-Releases`).
  */
-export function assertStagingGitHubRepoSafe(env: Partial<WorkerEnv>): void {
-  const zoyaEnv = stripSurroundingQuotes(String(env.ZOYA_ENVIRONMENT || '')).toLowerCase();
-  if (zoyaEnv !== 'staging') {
-    return;
+export function assertProductionGitHubTargetSafe(env: Partial<WorkerEnv>): void {
+  if (isNonProductionEnvironment(env)) {
+    throw new GitHubReleasesError(
+      'Production-only safety guard: GitHub Releases operations are disabled in non-production environments.',
+      403,
+      'NON_PRODUCTION_ENVIRONMENT_BLOCKED'
+    );
   }
 
   const cfg = getGitHubReleasesConfig(env);
   if (
-    cfg.owner.toLowerCase() === DEFAULT_GITHUB_RELEASES_OWNER.toLowerCase() &&
-    cfg.repo.toLowerCase() === DEFAULT_GITHUB_RELEASES_REPO.toLowerCase()
+    cfg.owner.toLowerCase() !== DEFAULT_GITHUB_RELEASES_OWNER.toLowerCase() ||
+    cfg.repo.toLowerCase() !== DEFAULT_GITHUB_RELEASES_REPO.toLowerCase()
   ) {
     throw new GitHubReleasesError(
-      `Staging safety guard: refusing to write from staging to production GitHub repository ${DEFAULT_GITHUB_RELEASES_OWNER}/${DEFAULT_GITHUB_RELEASES_REPO}. Configure an isolated GITHUB_RELEASES_REPO for staging.`,
+      `Production-only safety guard: refusing to access non-production GitHub repository ${cfg.owner}/${cfg.repo}. Expected ${DEFAULT_GITHUB_RELEASES_OWNER}/${DEFAULT_GITHUB_RELEASES_REPO}.`,
       403,
-      'STAGING_PRODUCTION_REPO_BLOCKED'
+      'NON_PRODUCTION_GITHUB_REPO_BLOCKED'
     );
   }
-}
-
-/**
- * Staging publish safety guard: prevents a Cloudflare staging Worker (`ZOYA_ENVIRONMENT=staging`)
- * from publishing releases unless `ALLOW_STAGING_RELEASE_PUBLISH=true` AND the target repo is isolated.
- */
-export function assertStagingGitHubTargetAllowed(env: Partial<WorkerEnv>): void {
-  const zoyaEnv = stripSurroundingQuotes(String(env.ZOYA_ENVIRONMENT || '')).toLowerCase();
-  if (zoyaEnv !== 'staging') {
-    return;
-  }
-
-  const allowPublish = stripSurroundingQuotes(
-    String(env.ALLOW_STAGING_RELEASE_PUBLISH || '')
-  ).toLowerCase();
-  if (allowPublish !== 'true') {
-    throw new GitHubReleasesError(
-      'Staging safety guard: release publishing is disabled in staging (set ALLOW_STAGING_RELEASE_PUBLISH=true only against an isolated staging repo).',
-      403,
-      'STAGING_RELEASE_PUBLISH_BLOCKED'
-    );
-  }
-
-  assertStagingGitHubRepoSafe(env);
 }
 
 export function buildGitHubReleaseTagName(versionName: string, versionCode: number): string {
@@ -750,7 +730,7 @@ async function readStreamIntoBytes(stream: ReadableStream<Uint8Array>): Promise<
 
 /**
  * Zero-copy Cloudflare Free-tier APK upload & verification pipeline:
- * 1. Enforces staging repository isolation (`assertStagingGitHubRepoSafe`).
+ * 1. Enforces production-only repository guard (`assertProductionGitHubTargetSafe`).
  * 2. Creates/reuses a GitHub Draft Release (`draft: true`) for `v{versionName}-b{versionCode}`.
  * 3. Pipes browser `request.body` (`ReadableStream`) directly to `uploads.github.com`
  *    without buffering the 27.49 MB APK in Worker memory.
@@ -764,7 +744,7 @@ export async function streamAndVerifyGitHubDraftApk(
   input: GitHubStreamUploadInput,
   deps: GitHubReleasesServiceDeps
 ): Promise<GitHubStreamUploadResult> {
-  assertStagingGitHubRepoSafe(deps.env);
+  assertProductionGitHubTargetSafe(deps.env);
   const adapter = getActiveGitHubReleasesAdapter(deps);
 
   if (
@@ -1096,7 +1076,7 @@ export async function deleteGitHubReleaseForDraft(
 ): Promise<void> {
   if (!Number.isInteger(githubReleaseId) || githubReleaseId <= 0) return;
   try {
-    assertStagingGitHubRepoSafe(deps.env);
+    assertProductionGitHubTargetSafe(deps.env);
     const config = getGitHubReleasesConfig(deps.env);
     if (!deps.adapterOverride && !config.configured) return;
     const adapter = getActiveGitHubReleasesAdapter(deps);
@@ -1114,6 +1094,7 @@ export async function finalizeGitHubReleasePublication(
   githubReleaseId: number,
   deps: GitHubReleasesServiceDeps
 ): Promise<GitHubReleaseRecord> {
+  assertProductionGitHubTargetSafe(deps.env);
   const adapter = getActiveGitHubReleasesAdapter(deps);
   const updated = await adapter.setReleaseDraftState(githubReleaseId, false);
   if (!updated || updated.draft !== false) {

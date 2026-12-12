@@ -17,7 +17,7 @@ import { verifySameOriginRequest } from '../auth/userAuth';
 import {
   getFcmStatus,
   getFcmTopic,
-  isStagingProductionTopicBlocked,
+  getProductionFcmGuardError,
   sendManualPushNotification,
   sendReleasePushNotification,
   validateAndSanitizeManualNotification,
@@ -43,8 +43,7 @@ import {
   GITHUB_STREAM_MAX_APK_FILE_SIZE,
   GITHUB_STREAM_MIN_APK_FILE_SIZE,
   GitHubReleasesError,
-  assertStagingGitHubRepoSafe,
-  assertStagingGitHubTargetAllowed,
+  assertProductionGitHubTargetSafe,
   deleteGitHubReleaseForDraft,
   finalizeGitHubReleasePublication,
   getGitHubReleasesConfig,
@@ -395,8 +394,8 @@ export async function handleWorkerAdminRoutes(
           );
         }
 
-        // Always enforce staging repository isolation before touching GitHub
-        assertStagingGitHubRepoSafe(env);
+        // Enforce production-only GitHub repository guard before touching GitHub
+        assertProductionGitHubTargetSafe(env);
 
         const rawFilename = (request.headers.get('x-filename') || '').trim();
         const rawBase = rawFilename.split(/[/\\]/).pop() || '';
@@ -579,19 +578,12 @@ export async function handleWorkerAdminRoutes(
         return writeError(headers, 400, 'Draft ID is required.');
       }
 
-      // Staging safety guard: never allow staging to publish to production GitHub repo or FCM topic
-      const zoyaEnv = String(env.ZOYA_ENVIRONMENT || '').trim().toLowerCase();
-      if (zoyaEnv === 'staging') {
-        assertStagingGitHubTargetAllowed(env);
-        const targetTopic = getFcmTopic(env);
-        if (isStagingProductionTopicBlocked(env, targetTopic)) {
-          return writeError(
-            headers,
-            403,
-            'Staging safety guard: refusing to publish with production FCM topic "zoya_releases". Set FCM_RELEASE_TOPIC=zoya_releases_staging.',
-            'STAGING_PRODUCTION_TOPIC_BLOCKED'
-          );
-        }
+      // Production-only safety guard: enforce canonical GitHub repo and FCM topic before publishing
+      assertProductionGitHubTargetSafe(env);
+      const targetTopic = getFcmTopic(env);
+      const fcmGuardError = getProductionFcmGuardError(env, targetTopic);
+      if (fcmGuardError) {
+        return writeError(headers, 403, fcmGuardError, 'NON_PRODUCTION_TOPIC_BLOCKED');
       }
 
       // Atomic Firestore-backed distributed publish lock (safe across multiple Worker isolates)
@@ -887,8 +879,8 @@ export async function handleWorkerAdminRoutes(
       if (result.skipped && result.configured) {
         return writeJson(headers, 403, {
           success: false,
-          code: 'STAGING_PRODUCTION_TOPIC_BLOCKED',
-          error: result.reason || 'Notification blocked by staging safety guard.',
+          code: 'NON_PRODUCTION_TOPIC_BLOCKED',
+          error: result.reason || 'Notification blocked by production-only safety guard.',
           notification: result,
         });
       }

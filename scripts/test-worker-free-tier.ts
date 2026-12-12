@@ -863,27 +863,24 @@ async function runTests() {
   }
 
   // =========================================================================
-  // SUITE 3: Distributed Publish Lock + Staging Production-Write Safety Guard
+  // SUITE 3: Distributed Publish Lock + Production-Only Safety Guards
   // =========================================================================
   {
     const { adapter, collections } = createMockFirestore();
-    const ghMock = createInMemoryGitHubAdapter('Zoya-Releases-Staging');
+    const ghMock = createInMemoryGitHubAdapter('Zoya-Releases');
     const adminPin = '667788';
-    const stagingServiceAccountJson = JSON.stringify({
-      project_id: 'zoya-updates-staging',
-      client_email: 'firebase-adminsdk-test@zoya-updates-staging.iam.gserviceaccount.com',
-      private_key: rsaPem,
-    });
-    const baseEnv: WorkerEnv = {
-      PUBLIC_SITE_URL: 'https://zoyalive-staging.workers.dev',
-      ZOYA_ENVIRONMENT: 'staging',
+    const prodOrigin = 'https://zoya.voicehq.workers.dev';
+    const prodBaseEnv: WorkerEnv = {
+      PUBLIC_SITE_URL: prodOrigin,
+      ZOYA_ENVIRONMENT: 'production',
       ALLOW_STAGING_RELEASE_PUBLISH: 'false',
       ZOYA_ADMIN_PIN: adminPin,
-      ADMIN_JWT_SECRET: 'zoya_staging_jwt_secret_0123456789abcdef',
-      FIREBASE_SERVICE_ACCOUNT_JSON: stagingServiceAccountJson,
-      FIREBASE_PROJECT_ID: 'zoya-updates-staging',
+      ADMIN_JWT_SECRET: 'zoya_prod_lock_jwt_secret_0123456789abcdef',
+      FIREBASE_SERVICE_ACCOUNT_JSON: serviceAccountJson,
+      FIREBASE_PROJECT_ID: 'zoya-updates',
+      FIRESTORE_DATABASE_ID: '(default)',
       FCM_RELEASE_TOPIC: 'zoya_releases',
-      GITHUB_RELEASES_TOKEN: 'ghp_staging_test_token',
+      GITHUB_RELEASES_TOKEN: 'ghp_prod_test_token',
       GITHUB_RELEASES_OWNER: 'riyajul-raja',
       GITHUB_RELEASES_REPO: 'Zoya-Releases',
     };
@@ -892,15 +889,16 @@ async function runTests() {
     clearWorkerFcmCachesForTests();
 
     const loginRes = await handleWorkerApiRequest(
-      new Request('https://zoyalive-staging.workers.dev/api/admin/login', {
+      new Request(`${prodOrigin}/api/admin/login`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Origin: 'https://zoyalive-staging.workers.dev' },
+        headers: { 'Content-Type': 'application/json', Origin: prodOrigin },
         body: JSON.stringify({ pin: adminPin }),
       }),
-      baseEnv,
+      prodBaseEnv,
       mockCtx,
       { firestore: adapter, nowMsFn: () => fakeNowMs }
     );
+    assert.equal(loginRes.status, 200);
     const adminToken = ((await loginRes.json()) as any).token;
 
     const apk = buildMinimalSyntheticApk({
@@ -911,116 +909,150 @@ async function runTests() {
     });
     const apkSha = crypto.createHash('sha256').update(apk).digest('hex');
 
-    // 3a. Staging blocks draft upload to production repo `riyajul-raja/Zoya-Releases`!
-    const blockedProdUpload = await handleWorkerApiRequest(
-      new Request('https://zoyalive-staging.workers.dev/api/admin/upload?phase=github-stream', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${adminToken}`,
-          'Content-Type': 'application/vnd.android.package-archive',
-          'Content-Length': String(apk.byteLength),
-          'x-filename': 'zoya-1.0.6.apk',
-          'x-file-size': String(apk.byteLength),
-          'x-file-sha256': apkSha,
-          'x-version-name': '1.0.6',
-          'x-version-code': '106',
-        },
-        body: new Uint8Array(apk),
-      }),
-      baseEnv,
-      mockCtx,
-      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
-    );
-    assert.equal(blockedProdUpload.status, 403);
-    assert.equal(((await blockedProdUpload.json()) as any).code, 'STAGING_PRODUCTION_REPO_BLOCKED');
-
-    // 3b. Staging ALLOWS draft upload to isolated `Zoya-Releases-Staging` even while ALLOW_STAGING_RELEASE_PUBLISH=false
-    const stagingUploadEnv: WorkerEnv = {
-      ...baseEnv,
-      GITHUB_RELEASES_REPO: 'Zoya-Releases-Staging',
+    // 3a. Any non-production ZOYA_ENVIRONMENT fails closed (503) BEFORE any OAuth/Firestore/GitHub/FCM call!
+    let leakedNetworkCalls = 0;
+    const failOnFetch = async () => {
+      leakedNetworkCalls += 1;
+      throw new Error('Network call must not occur when non-production environment is blocked');
     };
-    const stagingUpload = await handleWorkerApiRequest(
-      new Request('https://zoyalive-staging.workers.dev/api/admin/upload?phase=github-stream', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${adminToken}`,
-          'Content-Type': 'application/vnd.android.package-archive',
-          'Content-Length': String(apk.byteLength),
-          'x-filename': 'zoya-1.0.6.apk',
-          'x-file-size': String(apk.byteLength),
-          'x-file-sha256': apkSha,
-          'x-version-name': '1.0.6',
-          'x-version-code': '106',
-        },
-        body: new Uint8Array(apk),
-      }),
-      stagingUploadEnv,
+    const nonProdEnv: WorkerEnv = {
+      ...prodBaseEnv,
+      ZOYA_ENVIRONMENT: 'staging',
+    };
+    const blockedHealth = await handleWorkerApiRequest(
+      new Request(`${prodOrigin}/api/health`, { method: 'GET' }),
+      nonProdEnv,
       mockCtx,
-      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
+      { fetchFn: failOnFetch, nowMsFn: () => fakeNowMs }
     );
-    assert.equal(stagingUpload.status, 201);
-    const draftId = ((await stagingUpload.json()) as any).draft.id;
+    assert.equal(blockedHealth.status, 503);
+    assert.equal(((await blockedHealth.json()) as any).code, 'NON_PRODUCTION_ENVIRONMENT_BLOCKED');
 
-    // 3c. Staging blocks publish by default when ALLOW_STAGING_RELEASE_PUBLISH !== 'true'
-    const blockedDefault = await handleWorkerApiRequest(
-      new Request('https://zoyalive-staging.workers.dev/api/admin/publish', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ draftId }),
-      }),
-      stagingUploadEnv,
-      mockCtx,
-      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
-    );
-    assert.equal(blockedDefault.status, 403);
-    assert.equal(((await blockedDefault.json()) as any).code, 'STAGING_RELEASE_PUBLISH_BLOCKED');
-
-    // 3d. Staging blocks writing to production GitHub repo even if ALLOW_STAGING_RELEASE_PUBLISH='true'
-    const blockedProdRepo = await handleWorkerApiRequest(
-      new Request('https://zoyalive-staging.workers.dev/api/admin/publish', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ draftId }),
-      }),
-      { ...baseEnv, ALLOW_STAGING_RELEASE_PUBLISH: 'true' },
-      mockCtx,
-      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
-    );
-    assert.equal(blockedProdRepo.status, 403);
-    assert.equal(((await blockedProdRepo.json()) as any).code, 'STAGING_PRODUCTION_REPO_BLOCKED');
-
-    // 3e. Staging blocks FCM push to production topic `zoya_releases`
-    const blockedTopic = await sendManualPushNotification(
+    const blockedFcmNonProd = await sendManualPushNotification(
       {
-        title: 'Staging test',
-        message: 'Must not reach production users',
+        title: 'Blocked non-prod push',
+        message: 'Must fail closed before OAuth token exchange',
       },
       {
-        env: baseEnv,
+        env: nonProdEnv,
         firestore: adapter,
+        fetchFn: failOnFetch,
         nowMsFn: () => fakeNowMs,
       }
     );
-    assert.equal(blockedTopic.sent, false);
-    assert.equal(blockedTopic.skipped, true);
-    assert.match(blockedTopic.reason || '', /staging safety guard.*zoya_releases/i);
+    assert.equal(blockedFcmNonProd.sent, false);
+    assert.equal(blockedFcmNonProd.configured, false);
+    assert.equal(leakedNetworkCalls, 0);
 
-    // 3f. Concurrent publish lock test (with isolated staging repo + topic): strictly 1 succeeds, 1 gets 409!
-    const stagingAllowedEnv: WorkerEnv = {
-      ...baseEnv,
-      ALLOW_STAGING_RELEASE_PUBLISH: 'true',
-      GITHUB_RELEASES_REPO: 'Zoya-Releases-Staging',
-      FCM_RELEASE_TOPIC: 'zoya_releases_staging',
-    };
+    // 3b. Production guard blocks draft upload to any non-production GitHub repository
+    const blockedNonProdRepoUpload = await handleWorkerApiRequest(
+      new Request(`${prodOrigin}/api/admin/upload?phase=github-stream`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/vnd.android.package-archive',
+          'Content-Length': String(apk.byteLength),
+          'x-filename': 'zoya-1.0.6.apk',
+          'x-file-size': String(apk.byteLength),
+          'x-file-sha256': apkSha,
+          'x-version-name': '1.0.6',
+          'x-version-code': '106',
+        },
+        body: new Uint8Array(apk),
+      }),
+      { ...prodBaseEnv, GITHUB_RELEASES_REPO: 'Other-Test-Repo' },
+      mockCtx,
+      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
+    );
+    assert.equal(blockedNonProdRepoUpload.status, 403);
+    assert.equal(
+      ((await blockedNonProdRepoUpload.json()) as any).code,
+      'NON_PRODUCTION_GITHUB_REPO_BLOCKED'
+    );
+
+    // 3c. Production upload to canonical riyajul-raja/Zoya-Releases succeeds (201)
+    const prodUpload = await handleWorkerApiRequest(
+      new Request(`${prodOrigin}/api/admin/upload?phase=github-stream`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/vnd.android.package-archive',
+          'Content-Length': String(apk.byteLength),
+          'x-filename': 'zoya-1.0.6.apk',
+          'x-file-size': String(apk.byteLength),
+          'x-file-sha256': apkSha,
+          'x-version-name': '1.0.6',
+          'x-version-code': '106',
+        },
+        body: new Uint8Array(apk),
+      }),
+      prodBaseEnv,
+      mockCtx,
+      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
+    );
+    assert.equal(prodUpload.status, 201);
+    const draftId = ((await prodUpload.json()) as any).draft.id;
+
+    // 3d. Production guard blocks publishing with a non-production GitHub repo or FCM topic
+    const blockedNonProdRepoPublish = await handleWorkerApiRequest(
+      new Request(`${prodOrigin}/api/admin/publish`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ draftId }),
+      }),
+      { ...prodBaseEnv, GITHUB_RELEASES_REPO: 'Other-Test-Repo' },
+      mockCtx,
+      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
+    );
+    assert.equal(blockedNonProdRepoPublish.status, 403);
+    assert.equal(
+      ((await blockedNonProdRepoPublish.json()) as any).code,
+      'NON_PRODUCTION_GITHUB_REPO_BLOCKED'
+    );
+
+    const blockedNonProdTopicPublish = await handleWorkerApiRequest(
+      new Request(`${prodOrigin}/api/admin/publish`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ draftId }),
+      }),
+      { ...prodBaseEnv, FCM_RELEASE_TOPIC: 'other_test_topic' },
+      mockCtx,
+      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
+    );
+    assert.equal(blockedNonProdTopicPublish.status, 403);
+    assert.equal(
+      ((await blockedNonProdTopicPublish.json()) as any).code,
+      'NON_PRODUCTION_TOPIC_BLOCKED'
+    );
+
+    const blockedTopicPush = await sendManualPushNotification(
+      {
+        title: 'Topic guard test',
+        message: 'Must refuse non-production topic',
+      },
+      {
+        env: { ...prodBaseEnv, FCM_RELEASE_TOPIC: 'other_test_topic' },
+        firestore: adapter,
+        fetchFn: failOnFetch,
+        nowMsFn: () => fakeNowMs,
+      }
+    );
+    assert.equal(blockedTopicPush.sent, false);
+    assert.equal(blockedTopicPush.skipped, true);
+    assert.match(blockedTopicPush.reason || '', /production-only safety guard/i);
+    assert.equal(leakedNetworkCalls, 0);
+
+    // 3e. Concurrent production publish lock test: strictly 1 succeeds (200), 1 gets 409!
     const fcmFetch = async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === 'https://oauth2.googleapis.com/token') {
-        return new Response(JSON.stringify({ access_token: 'tok_stg', expires_in: 3600 }), {
+        return new Response(JSON.stringify({ access_token: 'tok_prod_lock', expires_in: 3600 }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
       }
-      return new Response(JSON.stringify({ name: 'projects/zoya-updates-staging/messages/stg_1' }), {
+      return new Response(JSON.stringify({ name: 'projects/zoya-updates/messages/prod_1' }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -1028,12 +1060,12 @@ async function runTests() {
 
     const [p1, p2] = await Promise.all([
       handleWorkerApiRequest(
-        new Request('https://zoyalive-staging.workers.dev/api/admin/publish', {
+        new Request(`${prodOrigin}/api/admin/publish`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ draftId, releaseNotes: 'Staging release' }),
+          body: JSON.stringify({ draftId, releaseNotes: 'Production release' }),
         }),
-        stagingAllowedEnv,
+        prodBaseEnv,
         mockCtx,
         {
           firestore: adapter,
@@ -1043,12 +1075,12 @@ async function runTests() {
         }
       ),
       handleWorkerApiRequest(
-        new Request('https://zoyalive-staging.workers.dev/api/admin/publish', {
+        new Request(`${prodOrigin}/api/admin/publish`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ draftId, releaseNotes: 'Staging release concurrent' }),
+          body: JSON.stringify({ draftId, releaseNotes: 'Production release concurrent' }),
         }),
-        stagingAllowedEnv,
+        prodBaseEnv,
         mockCtx,
         {
           firestore: adapter,
@@ -1064,43 +1096,8 @@ async function runTests() {
     // Lock cleaned up after publish completion
     assert.equal(collections.get('release_locks')?.has(draftId) ?? false, false);
 
-    // 3g. Production Firebase credentials in staging fail closed BEFORE any OAuth/Firestore/FCM call!
-    let leakedNetworkCalls = 0;
-    const failOnFetch = async () => {
-      leakedNetworkCalls += 1;
-      throw new Error('Network call must not occur when staging Firebase credentials are rejected');
-    };
-    const prodCredsInStagingEnv: WorkerEnv = {
-      ...stagingAllowedEnv,
-      FIREBASE_SERVICE_ACCOUNT_JSON: serviceAccountJson, // project_id: "zoya-updates" (production!)
-    };
-    const healthBadStaging = await handleWorkerApiRequest(
-      new Request('https://zoyalive-staging.workers.dev/api/health', { method: 'GET' }),
-      prodCredsInStagingEnv,
-      mockCtx,
-      { fetchFn: failOnFetch, nowMsFn: () => fakeNowMs }
-    );
-    assert.equal(healthBadStaging.status, 200);
-    assert.equal(((await healthBadStaging.json()) as any).capabilities.firestoreRest, false);
-
-    const blockedFcmWithProdCreds = await sendManualPushNotification(
-      {
-        title: 'Staging safety check',
-        message: 'Must fail closed before OAuth token exchange',
-      },
-      {
-        env: prodCredsInStagingEnv,
-        firestore: adapter,
-        fetchFn: failOnFetch,
-        nowMsFn: () => fakeNowMs,
-      }
-    );
-    assert.equal(blockedFcmWithProdCreds.sent, false);
-    assert.equal(blockedFcmWithProdCreds.configured, false);
-    assert.equal(leakedNetworkCalls, 0);
-
     console.log(
-      '  ✓ Suite 3: Distributed Firestore publish lock + staging isolation (Firebase project, GitHub repo & FCM topic) verified.'
+      '  ✓ Suite 3: Distributed Firestore publish lock + production-only safety guards (environment, Firebase project, GitHub repo & FCM topic) verified.'
     );
   }
 
@@ -1523,13 +1520,13 @@ async function runTests() {
     };
     const workerEnv: WorkerEnv = {
       ...secEnv,
-      ZOYA_ENVIRONMENT: 'staging',
+      ZOYA_ENVIRONMENT: 'production',
       ASSETS: mockAssets,
     };
 
     for (const spaPath of ['/', '/account', '/dashboard', '/ploecy']) {
       const spaRes = await workerDefault.fetch(
-        new Request(`https://zoyalive-staging.workers.dev${spaPath}`),
+        new Request(`https://zoya.voicehq.workers.dev${spaPath}`),
         workerEnv,
         mockCtx
       );
@@ -1538,7 +1535,7 @@ async function runTests() {
     assert.deepEqual(servedAssetPaths, ['/', '/account', '/dashboard', '/ploecy']);
 
     const healthRes = await workerDefault.fetch(
-      new Request('https://zoyalive-staging.workers.dev/api/health'),
+      new Request('https://zoya.voicehq.workers.dev/api/health'),
       workerEnv,
       mockCtx
     );
@@ -1546,8 +1543,17 @@ async function runTests() {
     const healthJson = (await healthRes.json()) as any;
     assert.equal(healthJson.status, 'healthy');
     assert.equal(healthJson.phase, 'free-tier-github-stream');
-    assert.equal(healthJson.environment, 'staging');
+    assert.equal(healthJson.environment, 'production');
     assert.equal(typeof healthJson.capabilities.githubDirectStream, 'boolean');
+
+    // Non-production entry point fetch is rejected fail-closed before touching ASSETS or API routes
+    const nonProdSpaRes = await workerDefault.fetch(
+      new Request('https://zoya.voicehq.workers.dev/'),
+      { ...workerEnv, ZOYA_ENVIRONMENT: 'staging' },
+      mockCtx
+    );
+    assert.equal(nonProdSpaRes.status, 503);
+    assert.equal(((await nonProdSpaRes.json()) as any).code, 'NON_PRODUCTION_ENVIRONMENT_BLOCKED');
 
     console.log(
       '  ✓ Suite 6: SEC1/PKCS#8 ES256 keys, strict CSRF, scoped ?action=notify & Worker SPA fallback verified.'

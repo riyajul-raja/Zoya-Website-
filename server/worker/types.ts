@@ -43,7 +43,7 @@ export interface FirestoreWorkerEnv {
   GITHUB_RELEASES_OWNER?: string;
   GITHUB_RELEASES_REPO?: string;
 
-  // Deployment environment & staging safety controls
+  // Production-only deployment environment safety controls
   ZOYA_ENVIRONMENT?: string;
   ALLOW_STAGING_RELEASE_PUBLISH?: string;
   LEGACY_VERCEL_DOWNLOAD_ORIGIN?: string;

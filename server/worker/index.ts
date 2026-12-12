@@ -1,3 +1,4 @@
+import { isNonProductionEnvironment } from './firestore/auth';
 import { errorResponse } from './response';
 import { handleWorkerApiRequest } from './router';
 import type { WorkerEnv, WorkerExecutionContext } from './types';
@@ -8,6 +9,14 @@ export default {
     env: WorkerEnv,
     ctx: WorkerExecutionContext
   ): Promise<Response> {
+    if (isNonProductionEnvironment(env)) {
+      return errorResponse(
+        503,
+        'This Worker is production-only and refuses to run in a non-production environment.',
+        'NON_PRODUCTION_ENVIRONMENT_BLOCKED'
+      );
+    }
+
     const url = new URL(request.url);
 
     if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {

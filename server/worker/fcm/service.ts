@@ -11,6 +11,7 @@ import {
   GoogleOAuthTokenProvider,
   TARGET_FIREBASE_PROJECT_ID,
   getSharedGoogleOAuthTokenProvider,
+  isNonProductionEnvironment,
   resolveWorkerServiceAccountCredentials,
 } from '../firestore/auth';
 import type { WorkerEnv } from '../types';
@@ -118,15 +119,19 @@ export function getFcmTopic(env: Partial<WorkerEnv>): string {
 }
 
 /**
- * Staging safety guard: prevents a Cloudflare staging Worker (`ZOYA_ENVIRONMENT=staging`)
- * from ever broadcasting notifications to the production topic (`zoya_releases`).
+ * Production-only FCM safety guard:
+ * 1. Fails closed if `ZOYA_ENVIRONMENT` is set to any non-production value.
+ * 2. Ensures notifications strictly target the canonical production topic (`zoya_releases`).
  */
-export function isStagingProductionTopicBlocked(env: Partial<WorkerEnv>, topic: string): boolean {
-  const zoyaEnv = String(env.ZOYA_ENVIRONMENT || '').trim().toLowerCase();
-  if (zoyaEnv !== 'staging') {
-    return false;
+export function getProductionFcmGuardError(env: Partial<WorkerEnv>, topic: string): string | null {
+  if (isNonProductionEnvironment(env)) {
+    return 'Production-only safety guard: FCM notifications are disabled in non-production environments.';
   }
-  return topic.trim().toLowerCase() === DEFAULT_FCM_TOPIC.toLowerCase();
+  const normalizedTopic = topic.trim();
+  if (normalizedTopic.toLowerCase() !== DEFAULT_FCM_TOPIC.toLowerCase()) {
+    return `Production-only safety guard: refusing to send FCM notification to non-production topic "${normalizedTopic}". Expected "${DEFAULT_FCM_TOPIC}".`;
+  }
+  return null;
 }
 
 async function getFcmAccessToken(deps: WorkerFcmServiceDeps): Promise<{
@@ -634,7 +639,8 @@ export async function sendReleasePushNotification(
     };
   }
 
-  if (isStagingProductionTopicBlocked(deps.env, topic)) {
+  const guardError = getProductionFcmGuardError(deps.env, topic);
+  if (guardError) {
     return {
       sent: false,
       skipped: true,
@@ -642,8 +648,7 @@ export async function sendReleasePushNotification(
       idempotencyKey,
       topic,
       projectId,
-      reason:
-        'Staging safety guard: refusing to send FCM notification to production topic "zoya_releases". Configure FCM_RELEASE_TOPIC=zoya_releases_staging.',
+      reason: guardError,
       title,
       body,
       data,
@@ -918,7 +923,8 @@ export async function sendManualPushNotification(
     sentAt: sentAtIso,
   };
 
-  if (isStagingProductionTopicBlocked(deps.env, topic)) {
+  const guardError = getProductionFcmGuardError(deps.env, topic);
+  if (guardError) {
     return {
       sent: false,
       skipped: true,
@@ -926,8 +932,7 @@ export async function sendManualPushNotification(
       idempotencyKey,
       topic,
       projectId,
-      reason:
-        'Staging safety guard: refusing to broadcast manual notification to production topic "zoya_releases". Configure FCM_RELEASE_TOPIC=zoya_releases_staging.',
+      reason: guardError,
       title,
       body: message,
       data,
