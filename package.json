@@ -16,6 +16,7 @@
     "cf:test:firestore": "tsx scripts/test-firestore-rest.ts",
     "cf:test:auth": "tsx scripts/test-worker-auth.ts",
     "cf:test:licenses": "tsx scripts/test-worker-licenses.ts",
+    "cf:test:trial": "tsx scripts/test-worker-trial.ts",
     "cf:test:phase1e": "tsx scripts/test-worker-phase1e.ts",
     "cf:test:free-tier": "tsx scripts/test-worker-free-tier.ts"
   },

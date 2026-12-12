@@ -8,6 +8,7 @@ import {
 import { handleWorkerAccountRoutes, handleWorkerLicenseRoutes } from './licenses/routes';
 import { handleWorkerReleaseRoutes } from './releases/routes';
 import { errorResponse, jsonResponse } from './response';
+import { handleWorkerTrialRoutes } from './trial/routes';
 import type {
   WorkerEnv,
   WorkerExecutionContext,
@@ -75,6 +76,7 @@ function handleHealthCheck(context: WorkerRequestContext): Response {
       fcmNotifications: true,
       deviceRegistration: true,
       adminLicenses: true,
+      trialSync: true,
     },
   };
 
@@ -168,6 +170,11 @@ export async function handleWorkerApiRequest(
   const releaseResponse = await handleWorkerReleaseRoutes(context);
   if (releaseResponse) {
     return releaseResponse;
+  }
+
+  const trialResponse = await handleWorkerTrialRoutes(context);
+  if (trialResponse) {
+    return trialResponse;
   }
 
   const adminResponse = await handleWorkerAdminRoutes(context);
