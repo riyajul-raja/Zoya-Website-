@@ -15,7 +15,7 @@
   },
   "env": {
     "staging": {
-      "name": "zoyalive-staging",
+      "name": "ai",
       "workers_dev": true,
       "observability": {
         "enabled": true
@@ -27,6 +27,7 @@
         "run_worker_first": ["/api/*", "/api"]
       },
       "vars": {
+        "PUBLIC_SITE_URL": "https://ai.zoyalive.workers.dev",
         "ZOYA_ENVIRONMENT": "staging",
         "FIREBASE_PROJECT_ID": "zoya-updates-staging",
         "FIRESTORE_DATABASE_ID": "(default)",
