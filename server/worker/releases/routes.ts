@@ -11,7 +11,6 @@ import { registerFcmDeviceToken } from '../fcm/service';
 import type { WorkerRequestContext } from '../types';
 import { OFFICIAL_ZOYA_PACKAGE } from './apkParser';
 import { GitHubReleasesError, resolveGitHubAssetRedirectUrl } from './githubReleases';
-import { WorkerR2StorageError, resolveR2DownloadResponse } from './r2Storage';
 import {
   type ReleaseManifest,
   type ReleaseMetadata,
@@ -130,11 +129,7 @@ export async function handleWorkerReleaseRoutes(
         );
       }
 
-      const binaryVerified = await resolveReleaseBinaryVerified(
-        services.firestore,
-        latest,
-        context.r2Bucket
-      );
+      const binaryVerified = await resolveReleaseBinaryVerified(services.firestore, latest);
       return writeJson(
         headers,
         200,
@@ -202,21 +197,7 @@ export async function handleWorkerReleaseRoutes(
         return writeError(headers, 404, 'Release not found.');
       }
 
-      // 1. Primary Cloudflare Free-tier path: R2-backed release (302 redirect or zero-copy stream)
-      const r2ObjectKey =
-        typeof targetRelease.r2ObjectKey === 'string' ? targetRelease.r2ObjectKey.trim() : '';
-      if (targetRelease.storageBackend === 'r2' || r2ObjectKey) {
-        return await resolveR2DownloadResponse({
-          release: targetRelease,
-          method: method === 'HEAD' ? 'HEAD' : 'GET',
-          env,
-          bucket: context.r2Bucket,
-          headers,
-          nowMs: nowMsFn(),
-        });
-      }
-
-      // 2. Preserved existing GitHub Releases path (302 redirect to GitHub CDN asset)
+      // 1. Primary path: GitHub Releases CDN 302 redirect (zero bytes proxied through Worker)
       const githubDownloadUrl =
         typeof targetRelease.githubDownloadUrl === 'string'
           ? targetRelease.githubDownloadUrl.trim()
@@ -238,9 +219,14 @@ export async function handleWorkerReleaseRoutes(
         return new Response(null, { status: 302, headers });
       }
 
-      // 3. Safe non-crashing legacy Firestore apk_chunks fallback:
+      // 2. Safe non-crashing legacy Firestore apk_chunks fallback:
       // Never reassemble 55+ Firestore chunks in Cloudflare Worker Free-tier RAM/CPU.
       // Existing v1.0.2 APK clients remain served by https://zoyalive.vercel.app.
+      const legacyOrigin = String(
+        env.LEGACY_VERCEL_DOWNLOAD_ORIGIN || 'https://zoyalive.vercel.app'
+      )
+        .trim()
+        .replace(/\/+$/, '');
       return writeJson(
         headers,
         410,
@@ -248,8 +234,8 @@ export async function handleWorkerReleaseRoutes(
           success: false,
           code: 'LEGACY_FIRESTORE_CHUNK_DOWNLOAD_UNSUPPORTED_ON_WORKER',
           error:
-            'This legacy release binary is stored only in Firestore apk_chunks and is not reassembled on Cloudflare Workers Free tier. Re-upload via R2 or download from the legacy Vercel origin.',
-          legacyDownloadUrl: `https://zoyalive.vercel.app/api/releases/download?id=${encodeURIComponent(
+            'This legacy release binary is stored only in Firestore apk_chunks and is not reassembled on Cloudflare Workers Free tier. Re-upload via GitHub Releases streaming or download from the legacy Vercel origin.',
+          legacyDownloadUrl: `${legacyOrigin}/api/releases/download?id=${encodeURIComponent(
             targetRelease.id
           )}`,
         },
@@ -304,9 +290,6 @@ export async function handleWorkerReleaseRoutes(
   } catch (err) {
     if (err instanceof WorkerReleaseStorageError) {
       return writeError(headers, 503, err.message, err.code);
-    }
-    if (err instanceof WorkerR2StorageError) {
-      return writeError(headers, err.status, err.message, err.code);
     }
     if (err instanceof GitHubReleasesError) {
       return writeError(headers, err.status, err.message, err.code);

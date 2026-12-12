@@ -7,9 +7,16 @@
 
 import type { FetchLike } from '../firestore/auth';
 import type { WorkerEnv } from '../types';
+import {
+  OFFICIAL_ZOYA_PACKAGE,
+  type ExtractedApkMetadata,
+  parseApkFromRangeReader,
+} from './apkParser';
 
 export const DEFAULT_GITHUB_RELEASES_OWNER = 'riyajul-raja';
 export const DEFAULT_GITHUB_RELEASES_REPO = 'Zoya-Releases';
+export const GITHUB_STREAM_MIN_APK_FILE_SIZE = 64;
+export const GITHUB_STREAM_MAX_APK_FILE_SIZE = 100 * 1024 * 1024; // 100 MiB hard cap
 
 export interface GitHubReleasesConfig {
   configured: boolean;
@@ -60,6 +67,39 @@ export interface GitHubPublishUploadResult {
   reusedExistingAsset: boolean;
 }
 
+export interface GitHubStreamUploadInput {
+  fileName: string;
+  expectedFileSize: number;
+  sha256: string;
+  versionNameHint: string;
+  versionCodeHint: number;
+  releaseNotes?: string;
+  bodyStream: ReadableStream<Uint8Array>;
+  latestPublishedVersionCode?: number;
+  latestPublishedVersionName?: string;
+}
+
+export interface GitHubStreamUploadResult {
+  apkMeta: ExtractedApkMetadata;
+  githubReleaseId: number;
+  githubAssetId: number;
+  githubTagName: string;
+  githubAssetName: string;
+  githubDownloadUrl: string;
+  verifiedSize: number;
+  totalBytesReadForInspection: number;
+}
+
+export interface GitHubDraftAssetVerificationResult {
+  valid: boolean;
+  githubReleaseId: number;
+  githubAssetId: number;
+  githubTagName: string;
+  githubDownloadUrl: string;
+  verifiedSize: number;
+  reason?: string;
+}
+
 export interface GitHubReleasesAdapter {
   findReleaseById(releaseId: number): Promise<GitHubReleaseRecord | null>;
   findReleaseByTag(tagName: string): Promise<GitHubReleaseRecord | null>;
@@ -74,6 +114,14 @@ export interface GitHubReleasesAdapter {
     assetName: string;
     apkBytes: Uint8Array;
   }): Promise<GitHubAssetRecord>;
+  uploadReleaseAssetStream?(params: {
+    releaseId: number;
+    assetName: string;
+    bodyStream: ReadableStream<Uint8Array>;
+    contentLength: number;
+  }): Promise<GitHubAssetRecord>;
+  resolveDraftAssetRangeUrl?(assetId: number): Promise<string>;
+  readAssetByteRange?(rangeUrl: string, offset: number, length: number): Promise<Uint8Array>;
   setReleaseDraftState(releaseId: number, draft: boolean): Promise<GitHubReleaseRecord>;
   deleteRelease(releaseId: number, tagName?: string): Promise<void>;
   resolveDownloadRedirectUrl?(
@@ -146,8 +194,65 @@ export function getGitHubReleasesConfig(env: Partial<WorkerEnv>): GitHubReleases
 }
 
 /**
- * Staging safety guard: prevents a Cloudflare staging Worker (`ZOYA_ENVIRONMENT=staging`)
- * from ever mutating the production GitHub Releases repository (`riyajul-raja/Zoya-Releases`).
+ * Validates that a resolved GitHub asset or CDN redirect URL uses HTTPS and points
+ * strictly to an allowlisted GitHub / GitHub CDN host (prevents SSRF / open redirects).
+ */
+export function isAllowedGitHubAssetUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    if (parsed.port && parsed.port !== '443') return false;
+
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host === 'localhost' || /^[0-9.]+$/.test(host) || host.includes(':')) {
+      return false;
+    }
+
+    if (
+      host === 'github.com' ||
+      host === 'api.github.com' ||
+      host === 'uploads.github.com' ||
+      host.endsWith('.github.com') ||
+      host.endsWith('.githubusercontent.com') ||
+      host.endsWith('.blob.core.windows.net') ||
+      (host.startsWith('github-production-release-asset-') && host.endsWith('.s3.amazonaws.com'))
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Staging repository isolation guard: ALWAYS prevents a Cloudflare staging Worker
+ * (`ZOYA_ENVIRONMENT=staging`) from mutating the production GitHub Releases repository
+ * (`riyajul-raja/Zoya-Releases`), even for draft uploads or deletions.
+ */
+export function assertStagingGitHubRepoSafe(env: Partial<WorkerEnv>): void {
+  const zoyaEnv = stripSurroundingQuotes(String(env.ZOYA_ENVIRONMENT || '')).toLowerCase();
+  if (zoyaEnv !== 'staging') {
+    return;
+  }
+
+  const cfg = getGitHubReleasesConfig(env);
+  if (
+    cfg.owner.toLowerCase() === DEFAULT_GITHUB_RELEASES_OWNER.toLowerCase() &&
+    cfg.repo.toLowerCase() === DEFAULT_GITHUB_RELEASES_REPO.toLowerCase()
+  ) {
+    throw new GitHubReleasesError(
+      `Staging safety guard: refusing to write from staging to production GitHub repository ${DEFAULT_GITHUB_RELEASES_OWNER}/${DEFAULT_GITHUB_RELEASES_REPO}. Configure an isolated GITHUB_RELEASES_REPO for staging.`,
+      403,
+      'STAGING_PRODUCTION_REPO_BLOCKED'
+    );
+  }
+}
+
+/**
+ * Staging publish safety guard: prevents a Cloudflare staging Worker (`ZOYA_ENVIRONMENT=staging`)
+ * from publishing releases unless `ALLOW_STAGING_RELEASE_PUBLISH=true` AND the target repo is isolated.
  */
 export function assertStagingGitHubTargetAllowed(env: Partial<WorkerEnv>): void {
   const zoyaEnv = stripSurroundingQuotes(String(env.ZOYA_ENVIRONMENT || '')).toLowerCase();
@@ -166,17 +271,7 @@ export function assertStagingGitHubTargetAllowed(env: Partial<WorkerEnv>): void 
     );
   }
 
-  const cfg = getGitHubReleasesConfig(env);
-  if (
-    cfg.owner.toLowerCase() === DEFAULT_GITHUB_RELEASES_OWNER.toLowerCase() &&
-    cfg.repo.toLowerCase() === DEFAULT_GITHUB_RELEASES_REPO.toLowerCase()
-  ) {
-    throw new GitHubReleasesError(
-      `Staging safety guard: refusing to write from staging to production GitHub repository ${DEFAULT_GITHUB_RELEASES_OWNER}/${DEFAULT_GITHUB_RELEASES_REPO}. Configure an isolated GITHUB_RELEASES_REPO for staging.`,
-      403,
-      'STAGING_PRODUCTION_REPO_BLOCKED'
-    );
-  }
+  assertStagingGitHubRepoSafe(env);
 }
 
 export function buildGitHubReleaseTagName(versionName: string, versionCode: number): string {
@@ -323,6 +418,98 @@ function createLiveGitHubReleasesAdapter(
       return (await parseGitHubJson(res, 'GitHub uploadReleaseAsset')) as GitHubAssetRecord;
     },
 
+    async uploadReleaseAssetStream(params: {
+      releaseId: number;
+      assetName: string;
+      bodyStream: ReadableStream<Uint8Array>;
+      contentLength: number;
+    }): Promise<GitHubAssetRecord> {
+      const url = `${uploadBase}/releases/${params.releaseId}/assets?name=${encodeURIComponent(params.assetName)}`;
+      const init: RequestInit & { duplex?: 'half' } = {
+        method: 'POST',
+        headers: buildGitHubHeaders(config.token, {
+          'Content-Type': 'application/vnd.android.package-archive',
+          'Content-Length': String(params.contentLength),
+        }),
+        body: params.bodyStream,
+        duplex: 'half',
+      };
+      const res = await fetchFn(url, init);
+      return (await parseGitHubJson(res, 'GitHub uploadReleaseAssetStream')) as GitHubAssetRecord;
+    },
+
+    async resolveDraftAssetRangeUrl(assetId: number): Promise<string> {
+      if (!Number.isInteger(assetId) || assetId <= 0) {
+        throw new GitHubReleasesError(
+          'Invalid GitHub asset ID for range inspection.',
+          400,
+          'INVALID_GITHUB_ASSET_ID'
+        );
+      }
+      const res = await fetchFn(`${apiBase}/releases/assets/${assetId}`, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: buildGitHubHeaders(config.token, {
+          Accept: 'application/octet-stream',
+        }),
+      });
+      const location = (res.headers.get('location') || '').trim();
+      if (
+        (res.status === 301 || res.status === 302 || res.status === 307 || res.status === 308) &&
+        location &&
+        isAllowedGitHubAssetUrl(location)
+      ) {
+        return location;
+      }
+      throw new GitHubReleasesError(
+        redactGitHubSecrets(
+          `Failed to resolve signed GitHub CDN URL for draft asset ${assetId} (HTTP ${res.status}).`,
+          config.token
+        ),
+        502,
+        'GITHUB_RANGE_URL_RESOLUTION_FAILED'
+      );
+    },
+
+    async readAssetByteRange(
+      rangeUrl: string,
+      offset: number,
+      length: number
+    ): Promise<Uint8Array> {
+      if (!isAllowedGitHubAssetUrl(rangeUrl)) {
+        throw new GitHubReleasesError(
+          'Refused to perform HTTP Range read against a non-allowlisted asset host.',
+          502,
+          'GITHUB_RANGE_HOST_BLOCKED'
+        );
+      }
+      const safeOffset = Math.max(0, Math.floor(offset));
+      const safeLength = Math.max(1, Math.floor(length));
+      const endByte = safeOffset + safeLength - 1;
+
+      const res = await fetchFn(rangeUrl, {
+        method: 'GET',
+        headers: {
+          Range: `bytes=${safeOffset}-${endByte}`,
+          'User-Agent': 'Zoya-Release-Verifier/1.0',
+        },
+      });
+
+      if (res.status !== 206 && res.status !== 200) {
+        throw new GitHubReleasesError(
+          `GitHub asset HTTP Range read failed (HTTP ${res.status}) for bytes ${safeOffset}-${endByte}.`,
+          502,
+          'GITHUB_RANGE_READ_FAILED'
+        );
+      }
+
+      const fullBuf = new Uint8Array(await res.arrayBuffer());
+      if (res.status === 200) {
+        return fullBuf.subarray(safeOffset, Math.min(fullBuf.byteLength, safeOffset + safeLength));
+      }
+      return fullBuf;
+    },
+
     async setReleaseDraftState(releaseId: number, draft: boolean): Promise<GitHubReleaseRecord> {
       const res = await fetchFn(`${apiBase}/releases/${releaseId}`, {
         method: 'PATCH',
@@ -377,11 +564,11 @@ function createLiveGitHubReleasesAdapter(
           },
           signal: controller.signal,
         });
-        const location = res.headers.get('location');
+        const location = (res.headers.get('location') || '').trim();
         if (
           (res.status === 301 || res.status === 302 || res.status === 307 || res.status === 308) &&
           location &&
-          location.startsWith('https://')
+          isAllowedGitHubAssetUrl(location)
         ) {
           return location;
         }
@@ -536,50 +723,87 @@ export async function uploadAndVerifyGitHubDraftReleaseAsset(
   };
 }
 
-export interface GitHubMetadataSyncInput {
-  versionName: string;
-  versionCode: number;
-  expectedFileSize: number;
-  sha256: string;
-  releaseNotes?: string;
-  existingGitHubReleaseId?: number | null;
-}
-
-export interface GitHubMetadataSyncResult {
-  githubReleaseId: number;
-  githubTagName: string;
-  reusedExistingRelease: boolean;
+async function readStreamIntoBytes(stream: ReadableStream<Uint8Array>): Promise<Uint8Array> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return merged;
 }
 
 /**
- * Metadata-only GitHub Draft Release sync for R2-backed releases.
- * Creates/reuses the tag & release notes on GitHub Releases WITHOUT transferring the 27.49 MB
- * APK binary through the Cloudflare Worker (0 MB RAM, <= 2 lightweight JSON subrequests).
+ * Zero-copy Cloudflare Free-tier APK upload & verification pipeline:
+ * 1. Enforces staging repository isolation (`assertStagingGitHubRepoSafe`).
+ * 2. Creates/reuses a GitHub Draft Release (`draft: true`) for `v{versionName}-b{versionCode}`.
+ * 3. Pipes browser `request.body` (`ReadableStream`) directly to `uploads.github.com`
+ *    without buffering the 27.49 MB APK in Worker memory.
+ * 4. Verifies GitHub's returned asset (`state === 'uploaded' && size === expectedFileSize`).
+ * 5. Resolves the signed draft asset CDN URL and inspects `AndroidManifest.xml` via
+ *    minimal HTTP `Range` requests (~65 KB total) using `parseApkFromRangeReader`.
+ * 6. Enforces `packageName === 'com.riyajul.zoya'` and strict monotonic `versionCode`.
+ * 7. Immediately deletes the uploaded draft asset on ANY verification failure.
  */
-export async function syncMetadataOnlyGitHubDraftRelease(
-  input: GitHubMetadataSyncInput,
+export async function streamAndVerifyGitHubDraftApk(
+  input: GitHubStreamUploadInput,
   deps: GitHubReleasesServiceDeps
-): Promise<GitHubMetadataSyncResult> {
-  assertStagingGitHubTargetAllowed(deps.env);
+): Promise<GitHubStreamUploadResult> {
+  assertStagingGitHubRepoSafe(deps.env);
   const adapter = getActiveGitHubReleasesAdapter(deps);
-  const tagName = buildGitHubReleaseTagName(input.versionName, input.versionCode);
 
-  let release: GitHubReleaseRecord | null = null;
-  let reusedExistingRelease = false;
-
-  if (input.existingGitHubReleaseId && input.existingGitHubReleaseId > 0) {
-    release = await adapter.findReleaseById(input.existingGitHubReleaseId);
-    if (release) reusedExistingRelease = true;
+  if (
+    !Number.isInteger(input.expectedFileSize) ||
+    input.expectedFileSize < GITHUB_STREAM_MIN_APK_FILE_SIZE ||
+    input.expectedFileSize > GITHUB_STREAM_MAX_APK_FILE_SIZE
+  ) {
+    throw new GitHubReleasesError(
+      `APK file size must be between ${GITHUB_STREAM_MIN_APK_FILE_SIZE} bytes and ${GITHUB_STREAM_MAX_APK_FILE_SIZE} bytes.`,
+      400,
+      'INVALID_APK_SIZE'
+    );
   }
-  if (!release) {
-    release = await adapter.findReleaseByTag(tagName);
-    if (release) reusedExistingRelease = true;
+
+  const versionNameHint = (input.versionNameHint || '').trim();
+  const versionCodeHint = Number(input.versionCodeHint);
+  if (!versionNameHint || !Number.isInteger(versionCodeHint) || versionCodeHint <= 0) {
+    throw new GitHubReleasesError(
+      'Valid x-version-name and positive integer x-version-code headers are required for GitHub streaming upload.',
+      400,
+      'INVALID_VERSION_HEADERS'
+    );
+  }
+
+  const tagName = buildGitHubReleaseTagName(versionNameHint, versionCodeHint);
+  const assetName = buildGitHubAssetFileName(versionNameHint);
+
+  let release = await adapter.findReleaseByTag(tagName);
+  if (release && release.draft === false) {
+    throw new GitHubReleasesError(
+      `GitHub release tag ${tagName} is already published. Increment versionCode before uploading a new APK.`,
+      409,
+      'GITHUB_TAG_ALREADY_PUBLISHED'
+    );
   }
 
   if (!release) {
     const releaseBody = [
-      `Official Zoya AI Assistant Android Release v${input.versionName} (build ${input.versionCode})`,
-      `Storage: Cloudflare R2 Direct Distribution`,
+      `Official Zoya AI Assistant Android Release v${versionNameHint} (build ${versionCodeHint})`,
       `SHA-256: ${input.sha256}`,
       `Size: ${input.expectedFileSize} bytes`,
       input.releaseNotes ? `\n${input.releaseNotes}` : '',
@@ -589,16 +813,301 @@ export async function syncMetadataOnlyGitHubDraftRelease(
 
     release = await adapter.createDraftRelease({
       tagName,
-      name: `Zoya AI Assistant v${input.versionName}`,
+      name: `Zoya AI Assistant v${versionNameHint}`,
       body: releaseBody,
+    });
+  } else {
+    // Clean up any stale or previous `.apk` draft asset before uploading fresh binary
+    const existingAssets = Array.isArray(release.assets) ? release.assets : [];
+    for (const asset of existingAssets) {
+      if (
+        asset &&
+        typeof asset.id === 'number' &&
+        (asset.name === assetName || asset.name.toLowerCase().endsWith('.apk'))
+      ) {
+        await adapter.deleteReleaseAsset(asset.id);
+      }
+    }
+  }
+
+  // Zero-copy pipe to uploads.github.com
+  let uploaded: GitHubAssetRecord;
+  if (typeof adapter.uploadReleaseAssetStream === 'function') {
+    uploaded = await adapter.uploadReleaseAssetStream({
+      releaseId: release.id,
+      assetName,
+      bodyStream: input.bodyStream,
+      contentLength: input.expectedFileSize,
+    });
+  } else {
+    const fallbackBytes = await readStreamIntoBytes(input.bodyStream);
+    uploaded = await adapter.uploadReleaseAsset({
+      releaseId: release.id,
+      assetName,
+      apkBytes: fallbackBytes,
     });
   }
 
-  return {
-    githubReleaseId: release.id,
-    githubTagName: release.tag_name || tagName,
-    reusedExistingRelease,
+  const actualSize = Number(uploaded?.size);
+  const actualState = String(uploaded?.state || '');
+  const downloadUrl = String(uploaded?.browser_download_url || '').trim();
+
+  const cleanupUploadedAsset = async (): Promise<void> => {
+    if (uploaded && typeof uploaded.id === 'number' && uploaded.id > 0) {
+      try {
+        await adapter.deleteReleaseAsset(uploaded.id);
+      } catch {
+        // Ignore best-effort cleanup error
+      }
+    }
   };
+
+  if (
+    !uploaded ||
+    actualState !== 'uploaded' ||
+    actualSize !== input.expectedFileSize ||
+    !downloadUrl.startsWith('https://')
+  ) {
+    await cleanupUploadedAsset();
+    const isTruncated =
+      Number.isFinite(actualSize) && actualSize >= 0 && actualSize !== input.expectedFileSize;
+    throw new GitHubReleasesError(
+      `GitHub upload verification failed: expected state="uploaded" and exact size ${input.expectedFileSize} bytes, received state="${actualState}" and size=${actualSize}. Incomplete draft asset was automatically deleted.`,
+      isTruncated ? 400 : 502,
+      isTruncated ? 'GITHUB_UPLOAD_INCOMPLETE' : 'GITHUB_ASSET_VERIFICATION_FAILED'
+    );
+  }
+
+  // Server-side AndroidManifest.xml verification via HTTP Range reads (~65 KB total)
+  let totalBytesReadForInspection = 0;
+  let apkMeta: ExtractedApkMetadata;
+
+  try {
+    const rangeUrl =
+      typeof adapter.resolveDraftAssetRangeUrl === 'function'
+        ? await adapter.resolveDraftAssetRangeUrl(uploaded.id)
+        : downloadUrl;
+
+    const readRange = async (offset: number, length: number): Promise<Uint8Array> => {
+      let slice: Uint8Array;
+      if (typeof adapter.readAssetByteRange === 'function') {
+        slice = await adapter.readAssetByteRange(rangeUrl, offset, length);
+      } else {
+        if (!isAllowedGitHubAssetUrl(rangeUrl)) {
+          throw new GitHubReleasesError(
+            'Refused to perform HTTP Range read against a non-allowlisted asset host.',
+            502,
+            'GITHUB_RANGE_HOST_BLOCKED'
+          );
+        }
+        const fetchFn = deps.fetchFn ?? ((...args) => fetch(...args));
+        const endByte = Math.max(0, offset) + Math.max(1, length) - 1;
+        const res = await fetchFn(rangeUrl, {
+          method: 'GET',
+          headers: {
+            Range: `bytes=${Math.max(0, offset)}-${endByte}`,
+            'User-Agent': 'Zoya-Release-Verifier/1.0',
+          },
+        });
+        if (res.status !== 206 && res.status !== 200) {
+          throw new GitHubReleasesError(
+            `GitHub asset HTTP Range read failed (HTTP ${res.status}).`,
+            502,
+            'GITHUB_RANGE_READ_FAILED'
+          );
+        }
+        const buf = new Uint8Array(await res.arrayBuffer());
+        slice =
+          res.status === 200
+            ? buf.subarray(offset, Math.min(buf.byteLength, offset + length))
+            : buf;
+      }
+      totalBytesReadForInspection += slice.byteLength;
+      return slice;
+    };
+
+    apkMeta = await parseApkFromRangeReader(input.expectedFileSize, readRange);
+  } catch (err) {
+    await cleanupUploadedAsset();
+    if (err instanceof GitHubReleasesError) {
+      throw err;
+    }
+    throw new GitHubReleasesError(
+      err instanceof Error
+        ? `Invalid APK binary rejected during server-side manifest inspection: ${err.message}`
+        : 'Invalid APK binary rejected during server-side manifest inspection.',
+      400,
+      'INVALID_APK_MANIFEST'
+    );
+  }
+
+  if (apkMeta.packageName !== OFFICIAL_ZOYA_PACKAGE) {
+    await cleanupUploadedAsset();
+    throw new GitHubReleasesError(
+      `Invalid APK packageName "${apkMeta.packageName}". Only official Zoya Assistant builds (${OFFICIAL_ZOYA_PACKAGE}) are accepted.`,
+      400,
+      'INVALID_PACKAGE_NAME'
+    );
+  }
+
+  if (
+    !apkMeta.versionName ||
+    !Number.isInteger(apkMeta.versionCode) ||
+    apkMeta.versionCode <= 0
+  ) {
+    await cleanupUploadedAsset();
+    throw new GitHubReleasesError(
+      'APK AndroidManifest.xml is missing a valid versionName or positive integer versionCode.',
+      400,
+      'INVALID_APK_MANIFEST'
+    );
+  }
+
+  if (apkMeta.versionCode !== versionCodeHint) {
+    await cleanupUploadedAsset();
+    throw new GitHubReleasesError(
+      `APK manifest versionCode (${apkMeta.versionCode}) does not match upload header x-version-code (${versionCodeHint}). Draft asset was automatically deleted.`,
+      400,
+      'VERSION_METADATA_MISMATCH'
+    );
+  }
+
+  if (
+    typeof input.latestPublishedVersionCode === 'number' &&
+    input.latestPublishedVersionCode > 0 &&
+    apkMeta.versionCode <= input.latestPublishedVersionCode
+  ) {
+    await cleanupUploadedAsset();
+    const latestLabel = input.latestPublishedVersionName
+      ? `${input.latestPublishedVersionName} (code ${input.latestPublishedVersionCode})`
+      : `code ${input.latestPublishedVersionCode}`;
+    throw new GitHubReleasesError(
+      `Version downgrade/duplicate blocked: APK versionCode (${apkMeta.versionCode}) must be strictly greater than latest published release ${latestLabel}.`,
+      409,
+      'VERSION_CODE_NOT_MONOTONIC'
+    );
+  }
+
+  return {
+    apkMeta,
+    githubReleaseId: release.id,
+    githubAssetId: uploaded.id,
+    githubTagName: release.tag_name || tagName,
+    githubAssetName: uploaded.name || assetName,
+    githubDownloadUrl: downloadUrl,
+    verifiedSize: actualSize,
+    totalBytesReadForInspection,
+  };
+}
+
+/**
+ * Lightweight pre-publish verification for GitHub-streamed drafts (1 JSON subrequest, 0 bytes downloaded).
+ * Confirms the GitHub Draft Release and its uploaded APK asset still exist with exact size & state="uploaded".
+ */
+export async function verifyGitHubDraftReleaseAssetForPublish(
+  params: {
+    githubReleaseId: number;
+    githubAssetId?: number | null;
+    expectedFileSize: number;
+    expectedAssetName?: string;
+  },
+  deps: GitHubReleasesServiceDeps
+): Promise<GitHubDraftAssetVerificationResult> {
+  const adapter = getActiveGitHubReleasesAdapter(deps);
+  if (!Number.isInteger(params.githubReleaseId) || params.githubReleaseId <= 0) {
+    return {
+      valid: false,
+      githubReleaseId: 0,
+      githubAssetId: 0,
+      githubTagName: '',
+      githubDownloadUrl: '',
+      verifiedSize: 0,
+      reason: 'Draft release is missing a valid githubReleaseId.',
+    };
+  }
+
+  const release = await adapter.findReleaseById(params.githubReleaseId);
+  if (!release) {
+    return {
+      valid: false,
+      githubReleaseId: params.githubReleaseId,
+      githubAssetId: params.githubAssetId || 0,
+      githubTagName: '',
+      githubDownloadUrl: '',
+      verifiedSize: 0,
+      reason: `GitHub Draft Release #${params.githubReleaseId} no longer exists. Please re-upload the APK.`,
+    };
+  }
+
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+  const matched =
+    (params.githubAssetId
+      ? assets.find((a) => a && a.id === params.githubAssetId)
+      : undefined) ||
+    (params.expectedAssetName
+      ? assets.find((a) => a && a.name === params.expectedAssetName)
+      : undefined) ||
+    assets.find((a) => a && typeof a.name === 'string' && a.name.toLowerCase().endsWith('.apk'));
+
+  if (!matched) {
+    return {
+      valid: false,
+      githubReleaseId: release.id,
+      githubAssetId: params.githubAssetId || 0,
+      githubTagName: release.tag_name || '',
+      githubDownloadUrl: '',
+      verifiedSize: 0,
+      reason: `No uploaded APK asset found on GitHub Draft Release #${release.id}.`,
+    };
+  }
+
+  const actualSize = Number(matched.size);
+  const downloadUrl = String(matched.browser_download_url || '').trim();
+  if (
+    matched.state !== 'uploaded' ||
+    actualSize !== params.expectedFileSize ||
+    !downloadUrl.startsWith('https://')
+  ) {
+    return {
+      valid: false,
+      githubReleaseId: release.id,
+      githubAssetId: matched.id,
+      githubTagName: release.tag_name || '',
+      githubDownloadUrl: downloadUrl,
+      verifiedSize: actualSize,
+      reason: `GitHub draft asset verification failed: expected state="uploaded" and size=${params.expectedFileSize}, got state="${matched.state}" and size=${actualSize}.`,
+    };
+  }
+
+  return {
+    valid: true,
+    githubReleaseId: release.id,
+    githubAssetId: matched.id,
+    githubTagName: release.tag_name || '',
+    githubDownloadUrl: downloadUrl,
+    verifiedSize: actualSize,
+  };
+}
+
+export async function deleteGitHubReleaseForDraft(
+  githubReleaseId: number,
+  githubTagName: string | undefined,
+  deps: GitHubReleasesServiceDeps
+): Promise<void> {
+  if (!Number.isInteger(githubReleaseId) || githubReleaseId <= 0) return;
+  try {
+    assertStagingGitHubRepoSafe(deps.env);
+    const config = getGitHubReleasesConfig(deps.env);
+    if (!deps.adapterOverride && !config.configured) return;
+    const adapter = getActiveGitHubReleasesAdapter(deps);
+    await adapter.deleteRelease(githubReleaseId, githubTagName);
+  } catch (err) {
+    const cfg = getGitHubReleasesConfig(deps.env);
+    console.warn(
+      'GitHub draft release cleanup notice:',
+      redactGitHubSecrets(err instanceof Error ? err.message : String(err), cfg.token)
+    );
+  }
 }
 
 export async function finalizeGitHubReleasePublication(
@@ -640,9 +1149,9 @@ export async function resolveGitHubAssetRedirectUrl(
   deps: GitHubReleasesServiceDeps
 ): Promise<string> {
   const cleanUrl = (githubDownloadUrl || '').trim();
-  if (!cleanUrl.startsWith('https://')) {
+  if (!cleanUrl.startsWith('https://') || !isAllowedGitHubAssetUrl(cleanUrl)) {
     throw new GitHubReleasesError(
-      'Invalid GitHub download URL.',
+      'Invalid or non-allowlisted GitHub download URL.',
       500,
       'INVALID_GITHUB_DOWNLOAD_URL'
     );
@@ -664,11 +1173,11 @@ export async function resolveGitHubAssetRedirectUrl(
       },
       signal: controller.signal,
     });
-    const location = res.headers.get('location');
+    const location = (res.headers.get('location') || '').trim();
     if (
       (res.status === 301 || res.status === 302 || res.status === 307 || res.status === 308) &&
       location &&
-      location.startsWith('https://')
+      isAllowedGitHubAssetUrl(location)
     ) {
       return location;
     }

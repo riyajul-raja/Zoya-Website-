@@ -46,77 +46,7 @@ export interface FirestoreWorkerEnv {
   // Deployment environment & staging safety controls
   ZOYA_ENVIRONMENT?: string;
   ALLOW_STAGING_RELEASE_PUBLISH?: string;
-
-  // Cloudflare R2 Direct Multipart Upload & Presigned URL configuration
-  R2_ACCOUNT_ID?: string;
-  R2_BUCKET_NAME?: string;
-  R2_ACCESS_KEY_ID?: string;
-  R2_SECRET_ACCESS_KEY?: string;
-  R2_PUBLIC_BASE_URL?: string;
-}
-
-export interface WorkerR2UploadedPart {
-  partNumber: number;
-  etag: string;
-}
-
-export interface WorkerR2Range {
-  offset?: number;
-  length?: number;
-  suffix?: number;
-}
-
-export interface WorkerR2HttpMetadata {
-  contentType?: string;
-  contentDisposition?: string;
-  cacheControl?: string;
-}
-
-export interface WorkerR2Object {
-  key: string;
-  size: number;
-  etag: string;
-  httpEtag?: string;
-  httpMetadata?: WorkerR2HttpMetadata;
-  customMetadata?: Record<string, string>;
-}
-
-export interface WorkerR2ObjectBody extends WorkerR2Object {
-  body: ReadableStream<Uint8Array>;
-  arrayBuffer(): Promise<ArrayBuffer>;
-}
-
-export interface WorkerR2MultipartUpload {
-  readonly key: string;
-  readonly uploadId: string;
-  uploadPart(
-    partNumber: number,
-    value: ReadableStream<Uint8Array> | ArrayBuffer | ArrayBufferView | string
-  ): Promise<WorkerR2UploadedPart>;
-  abort(): Promise<void>;
-  complete(uploadedParts: WorkerR2UploadedPart[]): Promise<WorkerR2Object>;
-}
-
-export interface WorkerR2Bucket {
-  head(key: string): Promise<WorkerR2Object | null>;
-  get(key: string, options?: { range?: WorkerR2Range }): Promise<WorkerR2ObjectBody | null>;
-  put(
-    key: string,
-    value: ReadableStream<Uint8Array> | ArrayBuffer | ArrayBufferView | string | null,
-    options?: {
-      httpMetadata?: WorkerR2HttpMetadata;
-      customMetadata?: Record<string, string>;
-    }
-  ): Promise<WorkerR2Object | null>;
-  delete(keys: string | string[]): Promise<void>;
-  createMultipartUpload(
-    key: string,
-    options?: {
-      httpMetadata?: WorkerR2HttpMetadata;
-      customMetadata?: Record<string, string>;
-    }
-  ): Promise<WorkerR2MultipartUpload>;
-  resumeMultipartUpload(key: string, uploadId: string): WorkerR2MultipartUpload;
+  LEGACY_VERCEL_DOWNLOAD_ORIGIN?: string;
 }
 
 export interface WorkerAssetsFetcher {
@@ -130,7 +60,6 @@ export interface WorkerExecutionContext {
 
 export interface WorkerEnv extends FirestoreWorkerEnv {
   ASSETS?: WorkerAssetsFetcher;
-  APK_BUCKET?: WorkerR2Bucket;
 }
 
 export interface WebCryptoServicePort {
@@ -149,7 +78,6 @@ export interface WorkerRuntimeOverrides {
   firestore?: WorkerFirestoreAdapter | null;
   githubAdapter?: GitHubReleasesAdapter | null;
   licenseFcmTestSender?: LicenseFcmTestSender | null;
-  r2Bucket?: WorkerR2Bucket | null;
 }
 
 export interface WorkerRequestContext {
@@ -166,7 +94,6 @@ export interface WorkerRequestContext {
   nowMsFn: () => number;
   githubAdapter?: GitHubReleasesAdapter | null;
   licenseFcmTestSender?: LicenseFcmTestSender | null;
-  r2Bucket?: WorkerR2Bucket | null;
 }
 
 export type WorkerRouteHandler = (

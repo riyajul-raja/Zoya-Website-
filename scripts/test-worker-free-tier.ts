@@ -20,18 +20,13 @@ import {
   inflateRawBytes,
   parseApkFromRangeReader,
 } from '../server/worker/releases/apkParser';
-import type { GitHubReleaseRecord, GitHubReleasesAdapter } from '../server/worker/releases/githubReleases';
 import {
-  computeR2CompositePartsSha256,
-  createR2PresignedUrl,
-} from '../server/worker/releases/r2Storage';
+  type GitHubReleaseRecord,
+  type GitHubReleasesAdapter,
+  isAllowedGitHubAssetUrl,
+} from '../server/worker/releases/githubReleases';
 import { handleWorkerApiRequest } from '../server/worker/router';
-import type {
-  WorkerEnv,
-  WorkerExecutionContext,
-  WorkerR2Bucket,
-  WorkerR2ObjectBody,
-} from '../server/worker/types';
+import type { WorkerEnv, WorkerExecutionContext } from '../server/worker/types';
 
 // ---------------------------------------------------------------------------
 // Helpers: Synthetic APK + AXML Builders
@@ -199,7 +194,7 @@ function buildMinimalSyntheticApk(params: {
 }
 
 // ---------------------------------------------------------------------------
-// Helpers: In-Memory Firestore & R2 Mocks
+// Helpers: In-Memory Firestore & GitHub Releases Mocks
 // ---------------------------------------------------------------------------
 function createMockFirestore() {
   const collections = new Map<string, Map<string, Record<string, any>>>();
@@ -317,139 +312,37 @@ function createMockFirestore() {
   };
 }
 
-function createInMemoryR2Bucket() {
-  const objects = new Map<string, Uint8Array>();
-  const uploads = new Map<
-    string,
-    { key: string; aborted: boolean; parts: Map<number, { etag: string; bytes: Uint8Array }> }
-  >();
-  let seq = 1;
-
-  const makeObject = (key: string, bytes: Uint8Array): WorkerR2ObjectBody => ({
-    key,
-    size: bytes.byteLength,
-    etag: crypto.createHash('md5').update(bytes).digest('hex'),
-    httpEtag: `"${crypto.createHash('md5').update(bytes).digest('hex')}"`,
-    body: new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(bytes);
-        controller.close();
-      },
-    }),
-    async arrayBuffer() {
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      return copy.buffer;
-    },
-  });
-
-  const makeMultipartHandle = (key: string, uploadId: string) => ({
-    key,
-    uploadId,
-    async uploadPart(partNumber: number, value: ReadableStream | ArrayBuffer | ArrayBufferView) {
-      const entry = uploads.get(uploadId);
-      if (!entry || entry.aborted) throw new Error('Multipart upload unavailable');
-      const bytes =
-        value instanceof Uint8Array
-          ? new Uint8Array(value)
-          : new Uint8Array((value as ArrayBuffer).slice(0));
-      const etag = crypto.createHash('md5').update(bytes).digest('hex');
-      entry.parts.set(partNumber, { etag, bytes });
-      return { partNumber, etag };
-    },
-    async abort() {
-      const entry = uploads.get(uploadId);
-      if (entry) entry.aborted = true;
-    },
-    async complete(uploadedParts: Array<{ partNumber: number; etag: string }>) {
-      const entry = uploads.get(uploadId);
-      if (!entry || entry.aborted) throw new Error('Multipart upload unavailable');
-      const sorted = [...uploadedParts].sort((a, b) => a.partNumber - b.partNumber);
-      const chunks: Uint8Array[] = [];
-      let total = 0;
-      for (const p of sorted) {
-        const stored = entry.parts.get(p.partNumber);
-        if (!stored) throw new Error(`Missing part ${p.partNumber}`);
-        chunks.push(stored.bytes);
-        total += stored.bytes.byteLength;
-      }
-      const combined = new Uint8Array(total);
-      let off = 0;
-      for (const c of chunks) {
-        combined.set(c, off);
-        off += c.byteLength;
-      }
-      objects.set(key, combined);
-      uploads.delete(uploadId);
-      return makeObject(key, combined);
-    },
-  });
-
-  const bucket: WorkerR2Bucket = {
-    async head(key) {
-      const bytes = objects.get(key);
-      return bytes ? makeObject(key, bytes) : null;
-    },
-    async get(key, options) {
-      const bytes = objects.get(key);
-      if (!bytes) return null;
-      if (options?.range) {
-        const start = Math.max(0, options.range.offset ?? 0);
-        const end =
-          options.range.length !== undefined
-            ? Math.min(bytes.byteLength, start + options.range.length)
-            : bytes.byteLength;
-        return makeObject(key, bytes.subarray(start, end));
-      }
-      return makeObject(key, bytes);
-    },
-    async put(key, value) {
-      const bytes =
-        value instanceof Uint8Array
-          ? new Uint8Array(value)
-          : value instanceof ArrayBuffer
-            ? new Uint8Array(value.slice(0))
-            : new TextEncoder().encode(String(value));
-      objects.set(key, bytes);
-      return makeObject(key, bytes);
-    },
-    async delete(keys) {
-      if (Array.isArray(keys)) {
-        for (const k of keys) objects.delete(k);
-      } else {
-        objects.delete(keys);
-      }
-    },
-    async createMultipartUpload(key) {
-      const uploadId = `r2_free_${seq++}`;
-      uploads.set(uploadId, { key, aborted: false, parts: new Map() });
-      return makeMultipartHandle(key, uploadId);
-    },
-    resumeMultipartUpload(key, uploadId) {
-      return makeMultipartHandle(key, uploadId);
-    },
-  };
-
-  return {
-    bucket,
-    objects,
-    uploads,
-    uploadPartRaw(key: string, uploadId: string, partNumber: number, bytes: Uint8Array) {
-      const entry = uploads.get(uploadId);
-      if (!entry || entry.key !== key || entry.aborted) {
-        throw new Error('R2 multipart upload not active');
-      }
-      const etag = crypto.createHash('md5').update(bytes).digest('hex');
-      entry.parts.set(partNumber, { etag, bytes: new Uint8Array(bytes) });
-      return etag;
-    },
-  };
-}
-
-function createInMemoryGitHubAdapter() {
+function createInMemoryGitHubAdapter(repoName = 'Zoya-Releases') {
   let nextReleaseId = 5001;
+  let nextAssetId = 7001;
   const releases = new Map<number, GitHubReleaseRecord>();
-  let uploadAssetCalls = 0;
+  const assetBlobs = new Map<number, Uint8Array>();
+  const deletedAssetIds: number[] = [];
+  const deletedReleaseIds: number[] = [];
+  let streamUploadCalls = 0;
+  let rangeReadBytes = 0;
+  let simulateTruncatedDelta = 0;
+
+  const readAll = async (stream: ReadableStream<Uint8Array>): Promise<Uint8Array> => {
+    const reader = stream.getReader();
+    const parts: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        parts.push(new Uint8Array(value));
+        total += value.byteLength;
+      }
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const p of parts) {
+      merged.set(p, offset);
+      offset += p.byteLength;
+    }
+    return merged;
+  };
 
   const adapter: GitHubReleasesAdapter = {
     async findReleaseById(releaseId) {
@@ -475,20 +368,59 @@ function createInMemoryGitHubAdapter() {
       releases.set(id, record);
       return structuredClone(record);
     },
-    async deleteReleaseAsset() {},
+    async deleteReleaseAsset(assetId) {
+      deletedAssetIds.push(assetId);
+      assetBlobs.delete(assetId);
+      for (const r of releases.values()) {
+        r.assets = r.assets.filter((a) => a.id !== assetId);
+      }
+    },
     async uploadReleaseAsset(params) {
-      uploadAssetCalls += 1;
       const rel = releases.get(params.releaseId)!;
+      const assetId = nextAssetId++;
+      assetBlobs.set(assetId, new Uint8Array(params.apkBytes));
       const asset = {
-        id: 7001,
+        id: assetId,
         name: params.assetName,
         size: params.apkBytes.byteLength,
         state: 'uploaded',
-        browser_download_url: `https://github.com/riyajul-raja/Zoya-Releases/releases/download/${rel.tag_name}/${params.assetName}`,
+        browser_download_url: `https://github.com/riyajul-raja/${repoName}/releases/download/${rel.tag_name}/${params.assetName}`,
         content_type: 'application/vnd.android.package-archive',
       };
       rel.assets.push(asset);
       return structuredClone(asset);
+    },
+    async uploadReleaseAssetStream(params) {
+      streamUploadCalls += 1;
+      const rel = releases.get(params.releaseId)!;
+      const rawBytes = await readAll(params.bodyStream);
+      const storedBytes =
+        simulateTruncatedDelta > 0
+          ? rawBytes.subarray(0, Math.max(0, rawBytes.byteLength - simulateTruncatedDelta))
+          : rawBytes;
+      const assetId = nextAssetId++;
+      assetBlobs.set(assetId, new Uint8Array(storedBytes));
+      const asset = {
+        id: assetId,
+        name: params.assetName,
+        size: storedBytes.byteLength,
+        state: simulateTruncatedDelta > 0 ? 'starter' : 'uploaded',
+        browser_download_url: `https://github.com/riyajul-raja/${repoName}/releases/download/${rel.tag_name}/${params.assetName}`,
+        content_type: 'application/vnd.android.package-archive',
+      };
+      rel.assets.push(asset);
+      return structuredClone(asset);
+    },
+    async resolveDraftAssetRangeUrl(assetId) {
+      return `https://objects.githubusercontent.com/zoya-range-test/${assetId}`;
+    },
+    async readAssetByteRange(rangeUrl, offset, length) {
+      const id = Number(rangeUrl.split('/').pop() || '0');
+      const blob = assetBlobs.get(id);
+      if (!blob) throw new Error(`Asset blob ${id} not found`);
+      const slice = blob.subarray(offset, Math.min(blob.byteLength, offset + length));
+      rangeReadBytes += slice.byteLength;
+      return new Uint8Array(slice);
     },
     async setReleaseDraftState(releaseId, draft) {
       const rel = releases.get(releaseId)!;
@@ -496,6 +428,11 @@ function createInMemoryGitHubAdapter() {
       return structuredClone(rel);
     },
     async deleteRelease(releaseId) {
+      deletedReleaseIds.push(releaseId);
+      const rel = releases.get(releaseId);
+      if (rel) {
+        for (const a of rel.assets) assetBlobs.delete(a.id);
+      }
       releases.delete(releaseId);
     },
     async resolveDownloadRedirectUrl(url) {
@@ -506,7 +443,14 @@ function createInMemoryGitHubAdapter() {
   return {
     adapter,
     releases,
-    getUploadAssetCalls: () => uploadAssetCalls,
+    assetBlobs,
+    deletedAssetIds,
+    deletedReleaseIds,
+    getStreamUploadCalls: () => streamUploadCalls,
+    getRangeReadBytes: () => rangeReadBytes,
+    setSimulateTruncatedDelta: (delta: number) => {
+      simulateTruncatedDelta = delta;
+    },
   };
 }
 
@@ -705,11 +649,11 @@ async function runTests() {
   }
 
   // =========================================================================
-  // SUITE 2: R2 Direct Multipart Upload, SigV4 Presigning, Resume, Ownership, Abort & Cleanup
+  // SUITE 2: Zero-Copy GitHub Streaming Upload, Content-Length, Interrupted/Invalid Cleanup & URL Guard
   // =========================================================================
   {
-    const { adapter, collections } = createMockFirestore();
-    const r2Mock = createInMemoryR2Bucket();
+    const { adapter } = createMockFirestore();
+    const ghMock = createInMemoryGitHubAdapter('Zoya-Releases');
     const adminPin = '554433';
     const adminJwtSecret = 'zoya_free_tier_admin_jwt_secret_0123456789abcdef';
 
@@ -724,34 +668,25 @@ async function runTests() {
       FIREBASE_SERVICE_ACCOUNT_JSON: serviceAccountJson,
       FIREBASE_PROJECT_ID: 'zoya-updates',
       FCM_RELEASE_TOPIC: 'zoya_releases',
-      R2_ACCOUNT_ID: 'acc_free_tier_123',
-      R2_BUCKET_NAME: 'zoya-apks',
-      R2_ACCESS_KEY_ID: 'r2_key_public_id_123',
-      R2_SECRET_ACCESS_KEY: 'r2_super_secret_signing_key_never_expose_999',
-      R2_PUBLIC_BASE_URL: 'https://cdn.zoya.example',
-      APK_BUCKET: r2Mock.bucket,
+      GITHUB_RELEASES_TOKEN: 'ghp_free_tier_secret_token_never_leak',
+      GITHUB_RELEASES_OWNER: 'riyajul-raja',
+      GITHUB_RELEASES_REPO: 'Zoya-Releases',
     };
 
-    // 2a. SigV4 presigned URL structure & zero secret leakage
-    const signed = await createR2PresignedUrl({
-      accountId: env.R2_ACCOUNT_ID!,
-      bucketName: env.R2_BUCKET_NAME!,
-      objectKey: 'apks/test-1.0.5.apk',
-      accessKeyId: env.R2_ACCESS_KEY_ID!,
-      secretAccessKey: env.R2_SECRET_ACCESS_KEY!,
-      method: 'PUT',
-      expiresInSeconds: 900,
-      queryParams: { partNumber: '1', uploadId: 'up_123' },
-      signedExtraHeaders: { 'x-amz-checksum-sha256': 'dGVzdA==' },
-      nowMs: fakeNowMs,
-    });
-    assert.equal(signed.url.includes('X-Amz-Algorithm=AWS4-HMAC-SHA256'), true);
-    assert.equal(signed.url.includes('X-Amz-Expires=900'), true);
-    assert.equal(signed.url.includes('x-amz-checksum-sha256'), true);
-    assert.equal(signed.url.includes('X-Amz-Signature='), true);
-    assert.equal(signed.url.includes(env.R2_SECRET_ACCESS_KEY!), false);
+    // 2a. SSRF host allowlist guard for GitHub CDN redirects & Range URLs
+    assert.equal(
+      isAllowedGitHubAssetUrl('https://objects.githubusercontent.com/github-production-release-asset/123'),
+      true
+    );
+    assert.equal(
+      isAllowedGitHubAssetUrl('https://github.com/riyajul-raja/Zoya-Releases/releases/download/v1/app.apk'),
+      true
+    );
+    assert.equal(isAllowedGitHubAssetUrl('http://objects.githubusercontent.com/insecure'), false);
+    assert.equal(isAllowedGitHubAssetUrl('https://169.254.169.254/latest/meta-data'), false);
+    assert.equal(isAllowedGitHubAssetUrl('https://localhost/admin'), false);
+    assert.equal(isAllowedGitHubAssetUrl('https://evil-attacker.example/app.apk'), false);
 
-    // Login as primary admin
     resetWorkerRateLimits();
     const loginRes = await handleWorkerApiRequest(
       new Request('https://zoyalive.vercel.app/api/admin/login', {
@@ -769,28 +704,19 @@ async function runTests() {
     assert.equal(loginRes.status, 200);
     const adminToken = ((await loginRes.json()) as any).token;
 
-    // Seed an expired abandoned upload session to verify bounded cleanup during r2-init
-    const expiredUpload = await r2Mock.bucket.createMultipartUpload('apks/abandoned_old.apk');
-    const sessCol = collections.get('apk_upload_sessions') || new Map();
-    collections.set('apk_upload_sessions', sessCol);
-    sessCol.set('r2s_expired_old_0001', {
-      id: 'r2s_expired_old_0001',
-      ownerEmail: 'riyajulansari113b@gmail.com',
-      storageKey: 'abandoned_old.apk',
-      r2ObjectKey: 'apks/abandoned_old.apk',
-      r2UploadId: expiredUpload.uploadId,
-      fileName: 'abandoned_old.apk',
-      fileSize: 1000,
-      expectedSha256: 'a'.repeat(64),
-      fileFingerprint: `abandoned_old.apk:1000:${'a'.repeat(64)}`,
-      partSize: 5 * 1024 * 1024,
-      totalParts: 1,
-      status: 'in_progress',
-      uploadedParts: {},
-      createdAt: new Date(fakeNowMs - 7200_000).toISOString(),
-      updatedAt: new Date(fakeNowMs - 7200_000).toISOString(),
-      expiresAtMs: fakeNowMs - 60_000,
-    });
+    // 2b. Capabilities reports github_stream
+    const capRes = await handleWorkerApiRequest(
+      new Request('https://zoyalive.vercel.app/api/admin/upload?phase=capabilities', {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      }),
+      env,
+      mockCtx,
+      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
+    );
+    assert.equal(capRes.status, 200);
+    const capJson = (await capRes.json()) as any;
+    assert.equal(capJson.uploadMode, 'github_stream');
+    assert.equal(capJson.githubConfigured, true);
 
     const apk = buildMinimalSyntheticApk({
       packageName: 'com.riyajul.zoya',
@@ -800,145 +726,140 @@ async function runTests() {
     });
     const apkSha = crypto.createHash('sha256').update(apk).digest('hex');
 
-    // 2b. Init creates session and cleans up expired session
-    const init1 = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/upload?phase=r2-init', {
+    // 2c. Exact Content-Length mismatch rejected (400) before touching GitHub
+    const badLenRes = await handleWorkerApiRequest(
+      new Request('https://zoyalive.vercel.app/api/admin/upload?phase=github-stream', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${adminToken}`,
-          'Content-Type': 'application/json',
+          'Content-Type': 'application/vnd.android.package-archive',
+          'Content-Length': String(apk.byteLength - 10),
+          'x-filename': 'zoya-v1.0.5.apk',
+          'x-file-size': String(apk.byteLength),
+          'x-file-sha256': apkSha,
+          'x-version-name': '1.0.5',
+          'x-version-code': '105',
         },
-        body: JSON.stringify({
-          fileName: 'zoya-v1.0.5.apk',
-          fileSize: apk.byteLength,
-          sha256: apkSha,
-        }),
+        body: new Uint8Array(apk),
       }),
       env,
       mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
+      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
     );
-    assert.equal(init1.status, 200);
-    const init1Json = (await init1.json()) as any;
-    const sessionId = init1Json.session.uploadSessionId;
-    assert.equal(init1Json.resumed, false);
-    // Expired session was aborted & cleaned up!
-    assert.equal(sessCol.get('r2s_expired_old_0001')?.status, 'aborted');
-    assert.equal(r2Mock.uploads.get(expiredUpload.uploadId)?.aborted, true);
+    assert.equal(badLenRes.status, 400);
+    assert.equal(((await badLenRes.json()) as any).code, 'CONTENT_LENGTH_MISMATCH');
+    assert.equal(ghMock.getStreamUploadCalls(), 0);
 
-    // 2c. Duplicate upload init reuses the existing active session instead of creating orphans
-    const initDup = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/upload?phase=r2-init', {
+    // 2d. Interrupted/truncated upload -> 400 GITHUB_UPLOAD_INCOMPLETE + incomplete GitHub asset auto-deleted!
+    ghMock.setSimulateTruncatedDelta(25);
+    const truncRes = await handleWorkerApiRequest(
+      new Request('https://zoyalive.vercel.app/api/admin/upload?phase=github-stream', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${adminToken}`,
-          'Content-Type': 'application/json',
+          'Content-Type': 'application/vnd.android.package-archive',
+          'Content-Length': String(apk.byteLength),
+          'x-filename': 'zoya-v1.0.5.apk',
+          'x-file-size': String(apk.byteLength),
+          'x-file-sha256': apkSha,
+          'x-version-name': '1.0.5',
+          'x-version-code': '105',
         },
-        body: JSON.stringify({
-          fileName: 'zoya-v1.0.5.apk',
-          fileSize: apk.byteLength,
-          sha256: apkSha,
-        }),
+        body: new Uint8Array(apk),
       }),
       env,
       mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
+      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
     );
-    assert.equal(initDup.status, 200);
-    const initDupJson = (await initDup.json()) as any;
-    assert.equal(initDupJson.resumed, true);
-    assert.equal(initDupJson.session.uploadSessionId, sessionId);
+    ghMock.setSimulateTruncatedDelta(0);
+    assert.equal(truncRes.status, 400);
+    assert.equal(((await truncRes.json()) as any).code, 'GITHUB_UPLOAD_INCOMPLETE');
+    assert.equal(ghMock.deletedAssetIds.length, 1);
+    assert.equal(ghMock.assetBlobs.size, 0);
 
-    // 2d. Ownership protection: different admin email cannot touch another admin's session
-    const secondAdminLogin = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/login', {
+    // 2e. Corrupted non-APK bytes -> 400 INVALID_APK_MANIFEST + draft asset auto-deleted!
+    const garbageBytes = crypto.randomBytes(512);
+    const garbageSha = crypto.createHash('sha256').update(garbageBytes).digest('hex');
+    const corruptRes = await handleWorkerApiRequest(
+      new Request('https://zoyalive.vercel.app/api/admin/upload?phase=github-stream', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Origin: 'https://zoyalive.vercel.app' },
-        body: JSON.stringify({ email: 'other-admin@zoya.example', password: 'LegacyPassword!2026' }),
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/vnd.android.package-archive',
+          'Content-Length': String(garbageBytes.byteLength),
+          'x-filename': 'corrupt.apk',
+          'x-file-size': String(garbageBytes.byteLength),
+          'x-file-sha256': garbageSha,
+          'x-version-name': '1.0.5',
+          'x-version-code': '105',
+        },
+        body: new Uint8Array(garbageBytes),
       }),
       env,
       mockCtx,
-      { firestore: adapter, nowMsFn: () => fakeNowMs }
+      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
     );
-    const otherAdminToken = ((await secondAdminLogin.json()) as any).token;
-    const forbiddenStatus = await handleWorkerApiRequest(
-      new Request(
-        `https://zoyalive.vercel.app/api/admin/upload?phase=r2-status&uploadSessionId=${sessionId}`,
-        { headers: { Authorization: `Bearer ${otherAdminToken}` } }
-      ),
-      env,
-      mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
-    );
-    assert.equal(forbiddenStatus.status, 403);
-    assert.equal(((await forbiddenStatus.json()) as any).code, 'UPLOAD_SESSION_FORBIDDEN');
+    assert.equal(corruptRes.status, 400);
+    assert.equal(((await corruptRes.json()) as any).code, 'INVALID_APK_MANIFEST');
+    assert.equal(ghMock.deletedAssetIds.length, 2);
+    assert.equal(ghMock.assetBlobs.size, 0);
 
-    // 2e. Part size mismatch rejected (400)
-    const badPartSize = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/upload?phase=r2-part-url', {
+    // 2f. Spoofed x-version-code header mismatch -> 400 VERSION_METADATA_MISMATCH + asset auto-deleted!
+    const spoofRes = await handleWorkerApiRequest(
+      new Request('https://zoyalive.vercel.app/api/admin/upload?phase=github-stream', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          uploadSessionId: sessionId,
-          partNumber: 1,
-          partSize: apk.byteLength + 10,
-          partSha256: apkSha,
-        }),
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/vnd.android.package-archive',
+          'Content-Length': String(apk.byteLength),
+          'x-filename': 'zoya-v1.0.5.apk',
+          'x-file-size': String(apk.byteLength),
+          'x-file-sha256': apkSha,
+          'x-version-name': '1.0.5',
+          'x-version-code': '999', // actual manifest has 105!
+        },
+        body: new Uint8Array(apk),
       }),
       env,
       mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
+      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
     );
-    assert.equal(badPartSize.status, 400);
+    assert.equal(spoofRes.status, 400);
+    assert.equal(((await spoofRes.json()) as any).code, 'VERSION_METADATA_MISMATCH');
+    assert.equal(ghMock.deletedAssetIds.length, 3);
+    assert.equal(ghMock.assetBlobs.size, 0);
 
-    // 2f. Upload part, check resume status, then abort cleanly
-    const storedSess = sessCol.get(sessionId)!;
-    const etag = r2Mock.uploadPartRaw(storedSess.r2ObjectKey, storedSess.r2UploadId, 1, apk);
-    const recPart = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/upload?phase=r2-part-complete', {
+    // 2g. Valid zero-copy GitHub stream upload succeeds (201) and verifies manifest via HTTP Range reads
+    const validRes = await handleWorkerApiRequest(
+      new Request('https://zoyalive.vercel.app/api/admin/upload?phase=github-stream', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          uploadSessionId: sessionId,
-          partNumber: 1,
-          etag,
-          size: apk.byteLength,
-          partSha256: apkSha,
-        }),
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/vnd.android.package-archive',
+          'Content-Length': String(apk.byteLength),
+          'x-filename': 'zoya-v1.0.5.apk',
+          'x-file-size': String(apk.byteLength),
+          'x-file-sha256': apkSha,
+          'x-version-name': '1.0.5',
+          'x-version-code': '105',
+        },
+        body: new Uint8Array(apk),
       }),
       env,
       mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
+      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
     );
-    assert.equal(recPart.status, 200);
+    assert.equal(validRes.status, 201);
+    const validJson = (await validRes.json()) as any;
+    assert.equal(validJson.draft.storageBackend, 'github');
+    assert.equal(validJson.draft.isPublished, false);
+    assert.equal(validJson.draft.versionCode, 105);
+    assert.equal(validJson.draft.binaryVerified, true);
+    assert.equal(ghMock.assetBlobs.size, 1);
 
-    const statusRes = await handleWorkerApiRequest(
-      new Request(
-        `https://zoyalive.vercel.app/api/admin/upload?phase=r2-status&uploadSessionId=${sessionId}`,
-        { headers: { Authorization: `Bearer ${adminToken}` } }
-      ),
-      env,
-      mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
+    console.log(
+      '  ✓ Suite 2: Zero-copy GitHub streaming upload, Content-Length check, interrupted/corrupted/spoofed cleanup & SSRF URL guard verified.'
     );
-    assert.equal(statusRes.status, 200);
-    assert.deepEqual(((await statusRes.json()) as any).session.uploadedPartNumbers, [1]);
-
-    const abortRes = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/upload?phase=r2-abort', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ uploadSessionId: sessionId }),
-      }),
-      env,
-      mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
-    );
-    assert.equal(abortRes.status, 200);
-    assert.equal(sessCol.get(sessionId)?.status, 'aborted');
-    assert.equal(r2Mock.uploads.get(storedSess.r2UploadId)?.aborted, true);
-
-    console.log('  ✓ Suite 2: SigV4 presigning, duplicate reuse, ownership check, resume, abort & expired cleanup verified.');
   }
 
   // =========================================================================
@@ -946,26 +867,25 @@ async function runTests() {
   // =========================================================================
   {
     const { adapter, collections } = createMockFirestore();
-    const r2Mock = createInMemoryR2Bucket();
-    const ghMock = createInMemoryGitHubAdapter();
+    const ghMock = createInMemoryGitHubAdapter('Zoya-Releases-Staging');
     const adminPin = '667788';
+    const stagingServiceAccountJson = JSON.stringify({
+      project_id: 'zoya-updates-staging',
+      client_email: 'firebase-adminsdk-test@zoya-updates-staging.iam.gserviceaccount.com',
+      private_key: rsaPem,
+    });
     const baseEnv: WorkerEnv = {
       PUBLIC_SITE_URL: 'https://zoyalive-staging.workers.dev',
       ZOYA_ENVIRONMENT: 'staging',
       ALLOW_STAGING_RELEASE_PUBLISH: 'false',
       ZOYA_ADMIN_PIN: adminPin,
       ADMIN_JWT_SECRET: 'zoya_staging_jwt_secret_0123456789abcdef',
-      FIREBASE_SERVICE_ACCOUNT_JSON: serviceAccountJson,
-      FIREBASE_PROJECT_ID: 'zoya-updates',
+      FIREBASE_SERVICE_ACCOUNT_JSON: stagingServiceAccountJson,
+      FIREBASE_PROJECT_ID: 'zoya-updates-staging',
       FCM_RELEASE_TOPIC: 'zoya_releases',
       GITHUB_RELEASES_TOKEN: 'ghp_staging_test_token',
       GITHUB_RELEASES_OWNER: 'riyajul-raja',
       GITHUB_RELEASES_REPO: 'Zoya-Releases',
-      R2_ACCOUNT_ID: 'acc_staging',
-      R2_BUCKET_NAME: 'zoya-apks-staging',
-      R2_ACCESS_KEY_ID: 'key_staging',
-      R2_SECRET_ACCESS_KEY: 'secret_staging_0123456789',
-      APK_BUCKET: r2Mock.bucket,
     };
 
     resetWorkerRateLimits();
@@ -983,58 +903,79 @@ async function runTests() {
     );
     const adminToken = ((await loginRes.json()) as any).token;
 
-    // Seed an R2 draft directly
     const apk = buildMinimalSyntheticApk({
       packageName: 'com.riyajul.zoya',
       versionName: '1.0.6',
       versionCode: 106,
       compressManifest: true,
     });
-    const r2Key = 'apks/staging/zoya-1.0.6.apk';
-    await r2Mock.bucket.put(r2Key, apk);
-    const draftId = 'rel_staging_lock_106';
-    const relCol = collections.get('releases') || new Map();
-    collections.set('releases', relCol);
-    relCol.set(draftId, {
-      id: draftId,
-      versionName: '1.0.6',
-      versionCode: 106,
-      applicationId: 'com.riyajul.zoya',
-      fileName: 'zoya-1.0.6.apk',
-      fileSize: apk.byteLength,
-      fileSizeFormatted: `${apk.byteLength} B`,
-      sha256: crypto.createHash('sha256').update(apk).digest('hex'),
-      storageKey: 'zoya-1.0.6.apk',
-      storageBackend: 'r2',
-      r2ObjectKey: r2Key,
-      r2BucketName: 'zoya-apks-staging',
-      binaryVerified: true,
-      downloadUrl: `/api/releases/download?id=${draftId}`,
-      releaseDate: '2026-12-11',
-      releaseNotes: '',
-      minAndroidVersion: 'Android 8.0',
-      minSdkVersion: 26,
-      targetSdkVersion: 35,
-      isPublished: false,
-      createdAt: new Date(fakeNowMs).toISOString(),
-      updatedAt: new Date(fakeNowMs).toISOString(),
-    });
+    const apkSha = crypto.createHash('sha256').update(apk).digest('hex');
 
-    // 3a. Staging blocks publish by default when ALLOW_STAGING_RELEASE_PUBLISH !== 'true'
+    // 3a. Staging blocks draft upload to production repo `riyajul-raja/Zoya-Releases`!
+    const blockedProdUpload = await handleWorkerApiRequest(
+      new Request('https://zoyalive-staging.workers.dev/api/admin/upload?phase=github-stream', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/vnd.android.package-archive',
+          'Content-Length': String(apk.byteLength),
+          'x-filename': 'zoya-1.0.6.apk',
+          'x-file-size': String(apk.byteLength),
+          'x-file-sha256': apkSha,
+          'x-version-name': '1.0.6',
+          'x-version-code': '106',
+        },
+        body: new Uint8Array(apk),
+      }),
+      baseEnv,
+      mockCtx,
+      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
+    );
+    assert.equal(blockedProdUpload.status, 403);
+    assert.equal(((await blockedProdUpload.json()) as any).code, 'STAGING_PRODUCTION_REPO_BLOCKED');
+
+    // 3b. Staging ALLOWS draft upload to isolated `Zoya-Releases-Staging` even while ALLOW_STAGING_RELEASE_PUBLISH=false
+    const stagingUploadEnv: WorkerEnv = {
+      ...baseEnv,
+      GITHUB_RELEASES_REPO: 'Zoya-Releases-Staging',
+    };
+    const stagingUpload = await handleWorkerApiRequest(
+      new Request('https://zoyalive-staging.workers.dev/api/admin/upload?phase=github-stream', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/vnd.android.package-archive',
+          'Content-Length': String(apk.byteLength),
+          'x-filename': 'zoya-1.0.6.apk',
+          'x-file-size': String(apk.byteLength),
+          'x-file-sha256': apkSha,
+          'x-version-name': '1.0.6',
+          'x-version-code': '106',
+        },
+        body: new Uint8Array(apk),
+      }),
+      stagingUploadEnv,
+      mockCtx,
+      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
+    );
+    assert.equal(stagingUpload.status, 201);
+    const draftId = ((await stagingUpload.json()) as any).draft.id;
+
+    // 3c. Staging blocks publish by default when ALLOW_STAGING_RELEASE_PUBLISH !== 'true'
     const blockedDefault = await handleWorkerApiRequest(
       new Request('https://zoyalive-staging.workers.dev/api/admin/publish', {
         method: 'POST',
         headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ draftId }),
       }),
-      baseEnv,
+      stagingUploadEnv,
       mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
+      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
     );
     assert.equal(blockedDefault.status, 403);
     assert.equal(((await blockedDefault.json()) as any).code, 'STAGING_RELEASE_PUBLISH_BLOCKED');
 
-    // 3b. Staging blocks writing to production GitHub repo even if ALLOW_STAGING_RELEASE_PUBLISH='true'
+    // 3d. Staging blocks writing to production GitHub repo even if ALLOW_STAGING_RELEASE_PUBLISH='true'
     const blockedProdRepo = await handleWorkerApiRequest(
       new Request('https://zoyalive-staging.workers.dev/api/admin/publish', {
         method: 'POST',
@@ -1043,12 +984,12 @@ async function runTests() {
       }),
       { ...baseEnv, ALLOW_STAGING_RELEASE_PUBLISH: 'true' },
       mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
+      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
     );
     assert.equal(blockedProdRepo.status, 403);
     assert.equal(((await blockedProdRepo.json()) as any).code, 'STAGING_PRODUCTION_REPO_BLOCKED');
 
-    // 3c. Staging blocks FCM push to production topic `zoya_releases`
+    // 3e. Staging blocks FCM push to production topic `zoya_releases`
     const blockedTopic = await sendManualPushNotification(
       {
         title: 'Staging test',
@@ -1064,7 +1005,7 @@ async function runTests() {
     assert.equal(blockedTopic.skipped, true);
     assert.match(blockedTopic.reason || '', /staging safety guard.*zoya_releases/i);
 
-    // 3d. Concurrent publish lock test (with isolated staging repo + topic): strictly 1 succeeds, 1 gets 409!
+    // 3f. Concurrent publish lock test (with isolated staging repo + topic): strictly 1 succeeds, 1 gets 409!
     const stagingAllowedEnv: WorkerEnv = {
       ...baseEnv,
       ALLOW_STAGING_RELEASE_PUBLISH: 'true',
@@ -1079,7 +1020,7 @@ async function runTests() {
           headers: { 'Content-Type': 'application/json' },
         });
       }
-      return new Response(JSON.stringify({ name: 'projects/zoya-updates/messages/stg_1' }), {
+      return new Response(JSON.stringify({ name: 'projects/zoya-updates-staging/messages/stg_1' }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -1096,7 +1037,6 @@ async function runTests() {
         mockCtx,
         {
           firestore: adapter,
-          r2Bucket: r2Mock.bucket,
           githubAdapter: ghMock.adapter,
           fetchFn: fcmFetch,
           nowMsFn: () => fakeNowMs,
@@ -1112,7 +1052,6 @@ async function runTests() {
         mockCtx,
         {
           firestore: adapter,
-          r2Bucket: r2Mock.bucket,
           githubAdapter: ghMock.adapter,
           fetchFn: fcmFetch,
           nowMsFn: () => fakeNowMs,
@@ -1122,12 +1061,47 @@ async function runTests() {
 
     const statuses = [p1.status, p2.status].sort((a, b) => a - b);
     assert.deepEqual(statuses, [200, 409]);
-    // Verify 0 binary bytes were uploaded to GitHub
-    assert.equal(ghMock.getUploadAssetCalls(), 0);
     // Lock cleaned up after publish completion
     assert.equal(collections.get('release_locks')?.has(draftId) ?? false, false);
 
-    console.log('  ✓ Suite 3: Distributed Firestore publish lock + staging safety guards (GitHub & FCM) verified.');
+    // 3g. Production Firebase credentials in staging fail closed BEFORE any OAuth/Firestore/FCM call!
+    let leakedNetworkCalls = 0;
+    const failOnFetch = async () => {
+      leakedNetworkCalls += 1;
+      throw new Error('Network call must not occur when staging Firebase credentials are rejected');
+    };
+    const prodCredsInStagingEnv: WorkerEnv = {
+      ...stagingAllowedEnv,
+      FIREBASE_SERVICE_ACCOUNT_JSON: serviceAccountJson, // project_id: "zoya-updates" (production!)
+    };
+    const healthBadStaging = await handleWorkerApiRequest(
+      new Request('https://zoyalive-staging.workers.dev/api/health', { method: 'GET' }),
+      prodCredsInStagingEnv,
+      mockCtx,
+      { fetchFn: failOnFetch, nowMsFn: () => fakeNowMs }
+    );
+    assert.equal(healthBadStaging.status, 200);
+    assert.equal(((await healthBadStaging.json()) as any).capabilities.firestoreRest, false);
+
+    const blockedFcmWithProdCreds = await sendManualPushNotification(
+      {
+        title: 'Staging safety check',
+        message: 'Must fail closed before OAuth token exchange',
+      },
+      {
+        env: prodCredsInStagingEnv,
+        firestore: adapter,
+        fetchFn: failOnFetch,
+        nowMsFn: () => fakeNowMs,
+      }
+    );
+    assert.equal(blockedFcmWithProdCreds.sent, false);
+    assert.equal(blockedFcmWithProdCreds.configured, false);
+    assert.equal(leakedNetworkCalls, 0);
+
+    console.log(
+      '  ✓ Suite 3: Distributed Firestore publish lock + staging isolation (Firebase project, GitHub repo & FCM topic) verified.'
+    );
   }
 
   // =========================================================================
@@ -1277,38 +1251,34 @@ async function runTests() {
   }
 
   // =========================================================================
-  // SUITE 5: Download Modes (R2 Public 302, R2 Presigned 302, R2 Binding Stream, GitHub 302, Legacy 410)
+  // SUITE 5: Download Modes (GitHub CDN 302 GET/HEAD + Legacy Firestore-Chunk 410 Fallback)
   // =========================================================================
   {
     const { adapter, collections } = createMockFirestore();
-    const r2Mock = createInMemoryR2Bucket();
-    const apk = buildMinimalSyntheticApk({
-      packageName: 'com.riyajul.zoya',
-      versionName: '1.0.7',
-      versionCode: 107,
-      compressManifest: true,
-    });
-    await r2Mock.bucket.put('apks/zoya-1.0.7.apk', apk);
+    const ghMock = createInMemoryGitHubAdapter('Zoya-Releases');
 
     const relCol = collections.get('releases') || new Map();
     collections.set('releases', relCol);
-    relCol.set('rel_r2_107', {
-      id: 'rel_r2_107',
+    relCol.set('rel_gh_107', {
+      id: 'rel_gh_107',
       versionName: '1.0.7',
       versionCode: 107,
       applicationId: 'com.riyajul.zoya',
-      fileName: 'zoya-1.0.7.apk',
-      fileSize: apk.byteLength,
-      fileSizeFormatted: `${apk.byteLength} B`,
-      sha256: crypto.createHash('sha256').update(apk).digest('hex'),
+      fileName: 'zoya-assistant-1.0.7.apk',
+      fileSize: 28_825_354,
+      fileSizeFormatted: '27.49 MB',
+      sha256: 'c'.repeat(64),
       storageKey: 'zoya-1.0.7.apk',
-      storageBackend: 'r2',
-      r2ObjectKey: 'apks/zoya-1.0.7.apk',
-      r2BucketName: 'zoya-apks',
+      storageBackend: 'github',
+      githubReleaseId: 5001,
+      githubAssetId: 7001,
+      githubTagName: 'v1.0.7-b107',
+      githubDownloadUrl:
+        'https://github.com/riyajul-raja/Zoya-Releases/releases/download/v1.0.7-b107/zoya-assistant-1.0.7.apk',
       binaryVerified: true,
-      downloadUrl: '/api/releases/download?id=rel_r2_107',
+      downloadUrl: '/api/releases/download?id=rel_gh_107',
       releaseDate: '2026-12-11',
-      releaseNotes: 'R2 download modes',
+      releaseNotes: 'GitHub CDN download test',
       minAndroidVersion: 'Android 8.0',
       minSdkVersion: 26,
       targetSdkVersion: 35,
@@ -1318,59 +1288,73 @@ async function runTests() {
       updatedAt: new Date(fakeNowMs).toISOString(),
     });
 
-    // 5a. R2 public base URL -> 302
-    const dlPublic = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/releases/download?id=rel_r2_107'),
-      {
-        R2_PUBLIC_BASE_URL: 'https://downloads.zoya.example',
-        APK_BUCKET: r2Mock.bucket,
-      },
-      mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
-    );
-    assert.equal(dlPublic.status, 302);
-    assert.equal(dlPublic.headers.get('location'), 'https://downloads.zoya.example/apks/zoya-1.0.7.apk');
+    relCol.set('rel_legacy_v102', {
+      id: 'rel_legacy_v102',
+      versionName: '1.0.2',
+      versionCode: 102,
+      applicationId: 'com.riyajul.zoya',
+      fileName: 'zoya-v1.0.2.apk',
+      fileSize: 28_000_000,
+      fileSizeFormatted: '26.70 MB',
+      sha256: 'd'.repeat(64),
+      storageKey: 'legacy_v102',
+      storageBackend: 'firestore_chunks',
+      chunkCount: 54,
+      binaryVerified: true,
+      downloadUrl: '/api/releases/download?id=rel_legacy_v102',
+      releaseDate: '2026-10-01',
+      releaseNotes: 'Legacy v1.0.2',
+      minAndroidVersion: 'Android 8.0',
+      isPublished: true,
+      publishedAt: '2026-10-01T00:00:00.000Z',
+      createdAt: '2026-10-01T00:00:00.000Z',
+      updatedAt: '2026-10-01T00:00:00.000Z',
+    });
 
-    // 5b. R2 private presigned GET URL -> 302 with X-Amz-Signature
-    const dlPresigned = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/releases/download?id=rel_r2_107'),
-      {
-        R2_ACCOUNT_ID: 'acc_dl',
-        R2_BUCKET_NAME: 'zoya-apks',
-        R2_ACCESS_KEY_ID: 'key_dl',
-        R2_SECRET_ACCESS_KEY: 'secret_dl_0123456789',
-        APK_BUCKET: r2Mock.bucket,
-      },
+    // 5a. GitHub CDN 302 redirect on GET
+    const dlGet = await handleWorkerApiRequest(
+      new Request('https://zoyalive.vercel.app/api/releases/download?id=rel_gh_107'),
+      {},
       mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
+      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
     );
-    assert.equal(dlPresigned.status, 302);
-    const presignedLoc = dlPresigned.headers.get('location') || '';
-    assert.equal(presignedLoc.includes('X-Amz-Expires=900'), true);
-    assert.equal(presignedLoc.includes('X-Amz-Signature='), true);
-
-    // 5c. R2 binding-only fallback -> zero-copy stream GET (200) & HEAD (200)
-    const dlStream = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/releases/download?id=rel_r2_107'),
-      { APK_BUCKET: r2Mock.bucket },
-      mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
+    assert.equal(dlGet.status, 302);
+    assert.equal(
+      dlGet.headers.get('location'),
+      'https://release-assets.githubusercontent.com/riyajul-raja/Zoya-Releases/releases/download/v1.0.7-b107/zoya-assistant-1.0.7.apk'
     );
-    assert.equal(dlStream.status, 200);
-    assert.deepEqual(new Uint8Array(await dlStream.arrayBuffer()), apk);
 
+    // 5b. GitHub CDN 302 redirect on HEAD
     const dlHead = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/releases/download?id=rel_r2_107', {
+      new Request('https://zoyalive.vercel.app/api/releases/download?id=rel_gh_107', {
         method: 'HEAD',
       }),
-      { APK_BUCKET: r2Mock.bucket },
+      {},
       mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
+      { firestore: adapter, githubAdapter: ghMock.adapter, nowMsFn: () => fakeNowMs }
     );
-    assert.equal(dlHead.status, 200);
-    assert.equal(dlHead.headers.get('content-length'), String(apk.byteLength));
+    assert.equal(dlHead.status, 302);
+    assert.equal(
+      dlHead.headers.get('location'),
+      'https://release-assets.githubusercontent.com/riyajul-raja/Zoya-Releases/releases/download/v1.0.7-b107/zoya-assistant-1.0.7.apk'
+    );
 
-    console.log('  ✓ Suite 5: R2 download paths (Public 302, Presigned GET 302, Binding Stream GET/HEAD) verified.');
+    // 5c. Legacy Firestore-chunk-only release returns safe 410 with legacy Vercel fallback URL
+    const dlLegacy = await handleWorkerApiRequest(
+      new Request('https://zoyalive.vercel.app/api/releases/download?id=rel_legacy_v102'),
+      {},
+      mockCtx,
+      { firestore: adapter, nowMsFn: () => fakeNowMs }
+    );
+    assert.equal(dlLegacy.status, 410);
+    const legacyJson = (await dlLegacy.json()) as any;
+    assert.equal(legacyJson.code, 'LEGACY_FIRESTORE_CHUNK_DOWNLOAD_UNSUPPORTED_ON_WORKER');
+    assert.equal(
+      legacyJson.legacyDownloadUrl,
+      'https://zoyalive.vercel.app/api/releases/download?id=rel_legacy_v102'
+    );
+
+    console.log('  ✓ Suite 5: GitHub CDN 302 downloads (GET/HEAD) + legacy Firestore-chunk 410 fallback verified.');
   }
 
   // =========================================================================
@@ -1561,9 +1545,9 @@ async function runTests() {
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as any;
     assert.equal(healthJson.status, 'healthy');
+    assert.equal(healthJson.phase, 'free-tier-github-stream');
     assert.equal(healthJson.environment, 'staging');
-    assert.equal(typeof healthJson.capabilities.r2Storage, 'boolean');
-    assert.equal(typeof healthJson.capabilities.r2DirectUpload, 'boolean');
+    assert.equal(typeof healthJson.capabilities.githubDirectStream, 'boolean');
 
     console.log(
       '  ✓ Suite 6: SEC1/PKCS#8 ES256 keys, strict CSRF, scoped ?action=notify & Worker SPA fallback verified.'

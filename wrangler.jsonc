@@ -13,13 +13,6 @@
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*", "/api"]
   },
-  "r2_buckets": [
-    {
-      "binding": "APK_BUCKET",
-      "bucket_name": "zoya-apks",
-      "preview_bucket_name": "zoya-apks-preview"
-    }
-  ],
   "env": {
     "staging": {
       "name": "zoyalive-staging",
@@ -40,16 +33,8 @@
         "FCM_RELEASE_TOPIC": "zoya_releases_staging",
         "GITHUB_RELEASES_OWNER": "riyajul-raja",
         "GITHUB_RELEASES_REPO": "Zoya-Releases-Staging",
-        "R2_BUCKET_NAME": "zoya-apks-staging",
         "ALLOW_STAGING_RELEASE_PUBLISH": "false"
-      },
-      "r2_buckets": [
-        {
-          "binding": "APK_BUCKET",
-          "bucket_name": "zoya-apks-staging",
-          "preview_bucket_name": "zoya-apks-staging-preview"
-        }
-      ]
+      }
     }
   }
 }

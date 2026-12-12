@@ -13,7 +13,7 @@ import {
   getSharedGoogleOAuthTokenProvider,
   resolveWorkerServiceAccountCredentials,
 } from '../firestore/auth';
-import type { WorkerEnv, WorkerR2Bucket } from '../types';
+import type { WorkerEnv } from '../types';
 import {
   type ReleaseMetadata,
   resolveReleaseBinaryVerified,
@@ -92,7 +92,6 @@ export interface WorkerFcmServiceDeps {
   fetchFn?: FetchLike;
   nowMsFn?: () => number;
   licenseFcmTestSender?: LicenseFcmTestSender | null;
-  r2Bucket?: WorkerR2Bucket | null;
 }
 
 let fcmDevicesCountCache: { count: number; cachedAt: number } | null = null;
@@ -619,11 +618,7 @@ export async function sendReleasePushNotification(
     };
   }
 
-  const binaryValid = await resolveReleaseBinaryVerified(
-    deps.firestore,
-    release,
-    deps.r2Bucket
-  );
+  const binaryValid = await resolveReleaseBinaryVerified(deps.firestore, release);
   if (!binaryValid) {
     return {
       sent: false,

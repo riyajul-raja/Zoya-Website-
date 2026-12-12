@@ -189,7 +189,7 @@ async function runTests(): Promise<void> {
     );
     assert.equal(healthRes.status, 200);
     const healthJson = await healthRes.json() as any;
-    assert.equal(healthJson.phase, 'free-tier-r2-ready');
+    assert.equal(healthJson.phase, 'free-tier-github-stream');
     assert.equal(healthJson.capabilities.userAuthSession, true);
     assert.equal(healthJson.capabilities.adminAuth, true);
     assert.equal(healthJson.capabilities.githubReleases, true);

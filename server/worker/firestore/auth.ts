@@ -9,9 +9,11 @@ export interface FirestoreEnvRecord {
   FIREBASE_CLIENT_EMAIL?: string;
   FIREBASE_PRIVATE_KEY?: string;
   FIRESTORE_DATABASE_ID?: string;
+  ZOYA_ENVIRONMENT?: string;
 }
 
 export const TARGET_FIREBASE_PROJECT_ID = 'zoya-updates';
+export const STAGING_FIREBASE_PROJECT_ID = 'zoya-updates-staging';
 export const TARGET_FIRESTORE_DATABASE_ID = '(default)';
 export const TARGET_FIRESTORE_REGION = 'asia-south2';
 
@@ -39,6 +41,55 @@ function stripSurroundingQuotes(val: string): string {
     return trimmed.slice(1, -1).trim();
   }
   return trimmed;
+}
+
+export function isStagingEnvironment(env: Partial<FirestoreEnvRecord>): boolean {
+  return stripSurroundingQuotes(String(env.ZOYA_ENVIRONMENT || '')).toLowerCase() === 'staging';
+}
+
+function extractProjectIdFromServiceAccountEmail(clientEmail: string): string | null {
+  const normalized = clientEmail.trim().toLowerCase();
+  const iamMatch = normalized.match(/@([^.@]+)\.iam\.gserviceaccount\.com$/);
+  if (iamMatch && iamMatch[1]) {
+    return iamMatch[1];
+  }
+  const appspotMatch = normalized.match(/^([^@]+)@appspot\.gserviceaccount\.com$/);
+  if (appspotMatch && appspotMatch[1]) {
+    return appspotMatch[1];
+  }
+  return null;
+}
+
+function isValidStagingFirebaseProject(
+  configuredProjectId: string,
+  resolvedProjectId: string,
+  clientEmail: string
+): boolean {
+  if (!configuredProjectId || !resolvedProjectId) {
+    return false;
+  }
+  // Explicitly reject production project and every non-staging project ID
+  if (
+    configuredProjectId === TARGET_FIREBASE_PROJECT_ID ||
+    resolvedProjectId === TARGET_FIREBASE_PROJECT_ID ||
+    configuredProjectId !== STAGING_FIREBASE_PROJECT_ID ||
+    resolvedProjectId !== STAGING_FIREBASE_PROJECT_ID
+  ) {
+    return false;
+  }
+  if (resolvedProjectId !== configuredProjectId) {
+    return false;
+  }
+  const emailProjectId = extractProjectIdFromServiceAccountEmail(clientEmail);
+  if (
+    emailProjectId !== null &&
+    (emailProjectId === TARGET_FIREBASE_PROJECT_ID ||
+      emailProjectId !== STAGING_FIREBASE_PROJECT_ID ||
+      emailProjectId !== configuredProjectId)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function resolveCanonicalProjectId(
@@ -118,7 +169,9 @@ function parseServiceAccountJsonString(rawInput: string): Record<string, unknown
 
 /**
  * Resolves Firebase Service Account credentials from Worker env bindings
- * (or equivalent env object), preserving canonical `zoya-updates/(default)` routing.
+ * (or equivalent env object), preserving canonical `zoya-updates/(default)` routing
+ * in production while strictly isolating staging (`ZOYA_ENVIRONMENT === "staging"`)
+ * to `zoya-updates-staging` (failing closed on any missing, mismatched, or production project).
  * Never logs or exposes credential fields.
  */
 export function resolveWorkerServiceAccountCredentials(
@@ -127,6 +180,69 @@ export function resolveWorkerServiceAccountCredentials(
 ): FirestoreServiceAccountCredentials | null {
   const databaseId = resolveCanonicalDatabaseId(env.FIRESTORE_DATABASE_ID);
   const rawJson = String(env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  const staging = isStagingEnvironment(env);
+
+  if (staging) {
+    const configuredProjectId = stripSurroundingQuotes(String(env.FIREBASE_PROJECT_ID || ''));
+    // Fail closed immediately if env.FIREBASE_PROJECT_ID is missing, production, or non-staging
+    if (
+      !configuredProjectId ||
+      configuredProjectId === TARGET_FIREBASE_PROJECT_ID ||
+      configuredProjectId !== STAGING_FIREBASE_PROJECT_ID
+    ) {
+      return null;
+    }
+
+    if (rawJson.length > 0) {
+      const parsed = parseServiceAccountJsonString(rawJson);
+      if (!parsed) {
+        return null;
+      }
+      const jsonProjectId =
+        typeof parsed.project_id === 'string' ? stripSurroundingQuotes(parsed.project_id) : '';
+      const clientEmail = stripSurroundingQuotes(String(parsed.client_email || ''));
+      const privateKey = stripSurroundingQuotes(String(parsed.private_key || ''))
+        .replace(/\\n/g, '\n')
+        .replace(/\r\n/g, '\n')
+        .trim();
+
+      if (
+        !clientEmail ||
+        !privateKey.includes('PRIVATE KEY') ||
+        !isValidStagingFirebaseProject(configuredProjectId, jsonProjectId, clientEmail)
+      ) {
+        return null;
+      }
+
+      return {
+        projectId: STAGING_FIREBASE_PROJECT_ID,
+        databaseId,
+        clientEmail,
+        privateKey,
+      };
+    }
+
+    const clientEmail = stripSurroundingQuotes(String(env.FIREBASE_CLIENT_EMAIL || ''));
+    const privateKey = stripSurroundingQuotes(String(env.FIREBASE_PRIVATE_KEY || ''))
+      .replace(/\\n/g, '\n')
+      .replace(/\r\n/g, '\n')
+      .trim();
+
+    if (
+      !clientEmail ||
+      !privateKey.includes('PRIVATE KEY') ||
+      !isValidStagingFirebaseProject(configuredProjectId, configuredProjectId, clientEmail)
+    ) {
+      return null;
+    }
+
+    return {
+      projectId: STAGING_FIREBASE_PROJECT_ID,
+      databaseId,
+      clientEmail,
+      privateKey,
+    };
+  }
 
   if (rawJson.length > 0) {
     const parsed = parseServiceAccountJsonString(rawJson);

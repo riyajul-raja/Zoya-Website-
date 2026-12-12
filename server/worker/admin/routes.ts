@@ -6,9 +6,9 @@
  * - GET    /api/admin/github-test | /api/admin/releases/github-test | /api/admin/releases?action=github-test
  * - GET    /api/admin/releases
  * - DELETE /api/admin/releases | /api/admin/releases/:id
- * - GET    /api/admin/upload?phase=capabilities | phase=r2-status
- * - POST   /api/admin/upload?phase=r2-init | r2-part-url | r2-part-complete | r2-complete | r2-abort
- * - POST   /api/admin/publish (R2-verified + metadata-only GitHub tag sync + Firestore atomic lock)
+ * - GET    /api/admin/upload?phase=capabilities
+ * - POST   /api/admin/upload?phase=github-stream (zero-copy stream to GitHub Draft Release + HTTP Range manifest verification)
+ * - POST   /api/admin/publish (GitHub draft asset verification + flip draft:false + Firestore atomic lock + rollback)
  * - POST   /api/admin/notify (topic-first FCM broadcast)
  * - GET/POST/PATCH /api/admin/licenses* (POST-only on /api/admin/licenses/:id/key)
  */
@@ -40,30 +40,19 @@ import {
 import { applyWorkerRateLimitHeaders, checkWorkerRateLimit } from '../rateLimit';
 import { OFFICIAL_ZOYA_PACKAGE } from '../releases/apkParser';
 import {
+  GITHUB_STREAM_MAX_APK_FILE_SIZE,
+  GITHUB_STREAM_MIN_APK_FILE_SIZE,
   GitHubReleasesError,
+  assertStagingGitHubRepoSafe,
   assertStagingGitHubTargetAllowed,
+  deleteGitHubReleaseForDraft,
   finalizeGitHubReleasePublication,
   getGitHubReleasesConfig,
   revertGitHubReleaseToDraft,
-  syncMetadataOnlyGitHubDraftRelease,
+  streamAndVerifyGitHubDraftApk,
+  verifyGitHubDraftReleaseAssetForPublish,
   verifyGitHubReleasesConnectionReadOnly,
 } from '../releases/githubReleases';
-import {
-  R2_DEFAULT_PART_SIZE,
-  R2_MAX_APK_FILE_SIZE,
-  R2_MAX_PART_SIZE,
-  R2_MIN_PART_SIZE,
-  R2_PRESIGN_TTL_SECONDS,
-  WorkerR2StorageError,
-  abortR2UploadSession,
-  completeAndVerifyR2MultipartUpload,
-  createR2PresignedPartUploadUrl,
-  getR2StorageConfig,
-  getR2UploadSessionStatus,
-  initR2MultipartUploadSession,
-  recordR2UploadedPart,
-  verifyR2ReleaseObjectForPublish,
-} from '../releases/r2Storage';
 import {
   type ReleaseMetadata,
   WorkerReleaseStorageError,
@@ -75,7 +64,6 @@ import {
   releaseReleasePublishLock,
   resolveReleaseBinaryVerified,
   saveRelease,
-  updateReleaseGitHubMetadata,
   updateReleaseNotificationMetadata,
 } from '../releases/storage';
 import type { WorkerRequestContext } from '../types';
@@ -142,7 +130,7 @@ async function parseJsonBody<T>(request: Request): Promise<T> {
 export async function handleWorkerAdminRoutes(
   context: WorkerRequestContext
 ): Promise<Response | null> {
-  const { request, env, url, pathname, method, services, fetchFn, customFetchFn, nowMsFn, r2Bucket } =
+  const { request, env, url, pathname, method, services, fetchFn, customFetchFn, nowMsFn } =
     context;
 
   const isAdminPath = pathname === '/api/admin' || pathname.startsWith('/api/admin/');
@@ -341,7 +329,7 @@ export async function handleWorkerAdminRoutes(
       const enriched = await Promise.all(
         releases.map(async (r) => ({
           ...r,
-          binaryVerified: await resolveReleaseBinaryVerified(services.firestore, r, r2Bucket),
+          binaryVerified: await resolveReleaseBinaryVerified(services.firestore, r),
         }))
       );
 
@@ -353,46 +341,20 @@ export async function handleWorkerAdminRoutes(
       );
     }
 
-    // 6. GET /api/admin/upload (capabilities | r2-status | disabled legacy status)
+    // 6. GET /api/admin/upload (capabilities | disabled legacy status)
     if (pathname === '/api/admin/upload' && method === 'GET') {
       const phase = (url.searchParams.get('phase') || '').trim();
 
       if (phase === 'capabilities') {
-        const r2Config = getR2StorageConfig(env, r2Bucket);
-        const r2Ready = r2Config.bucketBindingAvailable && r2Config.presignConfigured;
+        const ghConfig = getGitHubReleasesConfig(env);
+        const githubReady = Boolean(context.githubAdapter || ghConfig.configured);
         return writeJson(headers, 200, {
           success: true,
-          uploadMode: r2Ready ? 'r2_multipart' : 'r2_unconfigured',
-          r2Configured: r2Ready,
-          minPartSize: R2_MIN_PART_SIZE,
-          defaultPartSize: R2_DEFAULT_PART_SIZE,
-          maxPartSize: R2_MAX_PART_SIZE,
-          maxFileSize: R2_MAX_APK_FILE_SIZE,
-          presignTtlSeconds: R2_PRESIGN_TTL_SECONDS,
-        });
-      }
-
-      if (phase === 'r2-status') {
-        if (!services.firestore) {
-          return writeError(
-            headers,
-            503,
-            'Persistent storage (Cloud Firestore) is unavailable.',
-            'STORAGE_UNAVAILABLE'
-          );
-        }
-        const uploadSessionId = (url.searchParams.get('uploadSessionId') || '').trim();
-        if (!uploadSessionId) {
-          return writeError(headers, 400, 'uploadSessionId is required.');
-        }
-        const session = await getR2UploadSessionStatus({
-          firestore: services.firestore,
-          ownerEmail: adminUser.email,
-          uploadSessionId,
-        });
-        return writeJson(headers, 200, {
-          success: true,
-          session,
+          uploadMode: githubReady ? 'github_stream' : 'github_unconfigured',
+          githubConfigured: githubReady,
+          owner: ghConfig.owner,
+          repo: ghConfig.repo,
+          maxFileSize: GITHUB_STREAM_MAX_APK_FILE_SIZE,
         });
       }
 
@@ -400,7 +362,7 @@ export async function handleWorkerAdminRoutes(
         return writeError(
           headers,
           410,
-          'Legacy Firestore chunk uploads are disabled on Cloudflare Workers Free tier. Use direct-to-R2 multipart upload (?phase=r2-init).',
+          'Legacy Firestore chunk uploads are disabled on Cloudflare Workers Free tier. Use direct GitHub Releases streaming upload (?phase=github-stream).',
           'LEGACY_FIRESTORE_UPLOAD_DISABLED_ON_CLOUDFLARE'
         );
       }
@@ -408,17 +370,11 @@ export async function handleWorkerAdminRoutes(
       return writeError(headers, 400, 'Unsupported GET upload phase.');
     }
 
-    // 7. POST /api/admin/upload (Direct-to-Cloudflare-R2 Multipart Upload Protocol)
+    // 7. POST /api/admin/upload (Zero-Copy GitHub Draft Release Streaming Protocol)
     if (pathname === '/api/admin/upload' && method === 'POST') {
       const phase = (url.searchParams.get('phase') || '').trim();
 
-      if (
-        phase === 'r2-init' ||
-        phase === 'r2-part-url' ||
-        phase === 'r2-part-complete' ||
-        phase === 'r2-complete' ||
-        phase === 'r2-abort'
-      ) {
+      if (phase === 'github-stream') {
         if (!services.firestore) {
           return writeError(
             headers,
@@ -427,180 +383,184 @@ export async function handleWorkerAdminRoutes(
             'STORAGE_UNAVAILABLE'
           );
         }
-        if (!r2Bucket) {
+
+        const ghConfig = getGitHubReleasesConfig(env);
+        const githubReady = Boolean(context.githubAdapter || ghConfig.configured);
+        if (!githubReady) {
           return writeError(
             headers,
             503,
-            'Cloudflare R2 APK_BUCKET binding is not configured on this Worker.',
-            'R2_STORAGE_NOT_CONFIGURED'
+            'GitHub Releases storage credentials (GITHUB_RELEASES_TOKEN) are not configured on this Worker.',
+            'GITHUB_STORAGE_NOT_CONFIGURED'
           );
         }
 
-        let body: Record<string, any> = {};
-        try {
-          body = await parseJsonBody<Record<string, any>>(request);
-        } catch (err) {
-          return writeError(headers, 400, err instanceof Error ? err.message : 'Invalid JSON body.');
+        // Always enforce staging repository isolation before touching GitHub
+        assertStagingGitHubRepoSafe(env);
+
+        const rawFilename = (request.headers.get('x-filename') || '').trim();
+        const rawBase = rawFilename.split(/[/\\]/).pop() || '';
+        const safeFileName = rawBase.replace(/[^a-zA-Z0-9._-]/g, '_');
+        if (!safeFileName || !safeFileName.toLowerCase().endsWith('.apk')) {
+          return writeError(
+            headers,
+            400,
+            'Invalid APK filename: x-filename header must end with .apk.',
+            'INVALID_APK_FILENAME'
+          );
         }
 
-        if (phase === 'r2-init') {
-          const result = await initR2MultipartUploadSession({
-            firestore: services.firestore,
-            bucket: r2Bucket,
-            env,
-            ownerEmail: adminUser.email,
-            fileName: typeof body.fileName === 'string' ? body.fileName : '',
-            fileSize: Number(body.fileSize),
-            sha256: typeof body.sha256 === 'string' ? body.sha256 : '',
-            requestedPartSize:
-              body.partSize !== undefined ? Number(body.partSize) : undefined,
-            existingSessionId:
-              typeof body.uploadSessionId === 'string' ? body.uploadSessionId.trim() : undefined,
-            nowMs: nowMsFn(),
-          });
-
-          return writeJson(headers, 200, {
-            success: true,
-            resumed: result.resumed,
-            session: result.session,
-          });
+        const rawFileSize = (request.headers.get('x-file-size') || '').trim();
+        const expectedFileSize = Number(rawFileSize);
+        if (
+          !rawFileSize ||
+          !Number.isInteger(expectedFileSize) ||
+          expectedFileSize < GITHUB_STREAM_MIN_APK_FILE_SIZE ||
+          expectedFileSize > GITHUB_STREAM_MAX_APK_FILE_SIZE
+        ) {
+          return writeError(
+            headers,
+            400,
+            `Invalid x-file-size header: expected an integer between ${GITHUB_STREAM_MIN_APK_FILE_SIZE} and ${GITHUB_STREAM_MAX_APK_FILE_SIZE} bytes.`,
+            'INVALID_APK_SIZE'
+          );
         }
 
-        if (phase === 'r2-part-url') {
-          const signed = await createR2PresignedPartUploadUrl({
-            firestore: services.firestore,
-            env,
-            bucket: r2Bucket,
-            ownerEmail: adminUser.email,
-            uploadSessionId: typeof body.uploadSessionId === 'string' ? body.uploadSessionId.trim() : '',
-            partNumber: Number(body.partNumber),
-            partSize: Number(body.partSize),
-            partSha256: typeof body.partSha256 === 'string' ? body.partSha256 : '',
-            nowMs: nowMsFn(),
-          });
-
-          return writeJson(headers, 200, {
-            success: true,
-            ...signed,
-          });
-        }
-
-        if (phase === 'r2-part-complete') {
-          const session = await recordR2UploadedPart({
-            firestore: services.firestore,
-            ownerEmail: adminUser.email,
-            uploadSessionId: typeof body.uploadSessionId === 'string' ? body.uploadSessionId.trim() : '',
-            partNumber: Number(body.partNumber),
-            etag: typeof body.etag === 'string' ? body.etag : '',
-            size: Number(body.size),
-            partSha256: typeof body.partSha256 === 'string' ? body.partSha256 : '',
-            nowMs: nowMsFn(),
-          });
-
-          return writeJson(headers, 200, {
-            success: true,
-            session,
-          });
-        }
-
-        if (phase === 'r2-abort') {
-          const aborted = await abortR2UploadSession({
-            firestore: services.firestore,
-            bucket: r2Bucket,
-            ownerEmail: adminUser.email,
-            uploadSessionId: typeof body.uploadSessionId === 'string' ? body.uploadSessionId.trim() : '',
-            nowMs: nowMsFn(),
-          });
-
-          return writeJson(headers, 200, {
-            success: true,
-            ...aborted,
-          });
-        }
-
-        // phase === 'r2-complete'
-        const latestPublished = await getLatestPublishedRelease(services.firestore);
-        try {
-          const verified = await completeAndVerifyR2MultipartUpload({
-            firestore: services.firestore,
-            bucket: r2Bucket,
-            ownerEmail: adminUser.email,
-            uploadSessionId: typeof body.uploadSessionId === 'string' ? body.uploadSessionId.trim() : '',
-            clientSha256: typeof body.sha256 === 'string' ? body.sha256 : undefined,
-            clientCompositeSha256:
-              typeof body.compositeSha256 === 'string' ? body.compositeSha256 : undefined,
-            partsFromClient: Array.isArray(body.parts) ? body.parts : undefined,
-            latestPublishedVersionCode: latestPublished ? latestPublished.versionCode : null,
-            nowMs: nowMsFn(),
-          });
-
-          const ts = nowMsFn();
-          const draftId = `rel_${ts}_${Math.random().toString(36).substring(2, 7)}`;
-          const downloadUrl = `/api/releases/download?id=${draftId}`;
-          const nowIso = new Date(ts).toISOString();
-
-          const newDraft: ReleaseMetadata = {
-            id: draftId,
-            versionName: verified.apkMeta.versionName,
-            versionCode: verified.apkMeta.versionCode,
-            applicationId: verified.apkMeta.packageName,
-            fileName: verified.session.fileName,
-            fileSize: verified.apkMeta.fileSize,
-            fileSizeFormatted: verified.apkMeta.fileSizeFormatted,
-            sha256: verified.session.expectedSha256,
-            storageKey: verified.session.storageKey,
-            storagePath: `r2://${verified.session.r2BucketName}/${verified.session.r2ObjectKey}`,
-            storageBackend: 'r2',
-            r2ObjectKey: verified.session.r2ObjectKey,
-            r2BucketName: verified.session.r2BucketName,
-            r2Etag: verified.r2Object.etag,
-            r2CompositeSha256: verified.compositeSha256,
-            r2PartCount: verified.session.totalParts,
-            binaryVerified: true,
-            downloadUrl,
-            releaseDate: '',
-            releaseNotes: '',
-            minAndroidVersion: verified.apkMeta.minAndroidVersion,
-            minSdkVersion: verified.apkMeta.minSdkVersion,
-            targetSdkVersion: verified.apkMeta.targetSdkVersion,
-            targetAndroidVersion: verified.apkMeta.targetAndroidVersion,
-            isPublished: false,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          };
-
-          await saveRelease(services.firestore, newDraft, ts);
-
-          return writeJson(headers, 201, {
-            success: true,
-            message:
-              'APK uploaded directly to Cloudflare R2, inspected via range reads, and verified. Ready for release publication.',
-            draft: newDraft,
-            verification: {
-              storageBackend: 'r2',
-              bytesReadForInspection: verified.totalBytesReadForInspection,
-              r2PartCount: verified.session.totalParts,
-              compositeSha256: verified.compositeSha256,
-            },
-          });
-        } catch (err) {
-          if (err instanceof WorkerR2StorageError && err.code === 'INCOMPLETE_OR_CORRUPTED_PARTS') {
-            return writeJson(headers, err.status, {
-              success: false,
-              code: err.code,
-              error: err.message,
-              missingParts: (err as any).missingParts || [],
-            });
+        const contentLengthHeader = (request.headers.get('content-length') || '').trim();
+        if (contentLengthHeader) {
+          const parsedContentLength = Number(contentLengthHeader);
+          if (
+            !Number.isInteger(parsedContentLength) ||
+            parsedContentLength !== expectedFileSize
+          ) {
+            return writeError(
+              headers,
+              400,
+              `Content-Length (${contentLengthHeader}) does not match declared x-file-size (${expectedFileSize}).`,
+              'CONTENT_LENGTH_MISMATCH'
+            );
           }
-          throw err;
         }
+
+        const expectedSha256 = (request.headers.get('x-file-sha256') || '').trim().toLowerCase();
+        if (!/^[a-f0-9]{64}$/.test(expectedSha256)) {
+          return writeError(
+            headers,
+            400,
+            'Valid 64-character lowercase SHA-256 hex digest is required in x-file-sha256 header.',
+            'INVALID_SHA256'
+          );
+        }
+
+        const versionNameHint = (request.headers.get('x-version-name') || '').trim();
+        const versionCodeHint = Number((request.headers.get('x-version-code') || '').trim());
+        if (
+          !versionNameHint ||
+          !Number.isInteger(versionCodeHint) ||
+          versionCodeHint <= 0
+        ) {
+          return writeError(
+            headers,
+            400,
+            'Valid x-version-name and positive integer x-version-code headers are required.',
+            'INVALID_VERSION_HEADERS'
+          );
+        }
+
+        if (!request.body) {
+          return writeError(
+            headers,
+            400,
+            'Empty request body: raw APK binary stream is required.',
+            'EMPTY_UPLOAD_BODY'
+          );
+        }
+
+        const latestPublished = await getLatestPublishedRelease(services.firestore);
+        if (latestPublished && versionCodeHint <= latestPublished.versionCode) {
+          return writeError(
+            headers,
+            409,
+            `Version downgrade/duplicate blocked: APK versionCode (${versionCodeHint}) must be strictly greater than latest published release ${latestPublished.versionName} (code ${latestPublished.versionCode}).`,
+            'VERSION_CODE_NOT_MONOTONIC'
+          );
+        }
+
+        const streamed = await streamAndVerifyGitHubDraftApk(
+          {
+            fileName: safeFileName,
+            expectedFileSize,
+            sha256: expectedSha256,
+            versionNameHint,
+            versionCodeHint,
+            bodyStream: request.body,
+            latestPublishedVersionCode: latestPublished ? latestPublished.versionCode : undefined,
+            latestPublishedVersionName: latestPublished ? latestPublished.versionName : undefined,
+          },
+          {
+            env,
+            fetchFn,
+            adapterOverride: context.githubAdapter,
+          }
+        );
+
+        const ts = nowMsFn();
+        const draftId = `rel_${ts}_${Math.random().toString(36).substring(2, 7)}`;
+        const storageKey = `${ts}-${safeFileName}`;
+        const downloadUrl = `/api/releases/download?id=${draftId}`;
+        const nowIso = new Date(ts).toISOString();
+
+        const newDraft: ReleaseMetadata = {
+          id: draftId,
+          versionName: streamed.apkMeta.versionName,
+          versionCode: streamed.apkMeta.versionCode,
+          applicationId: streamed.apkMeta.packageName,
+          fileName: safeFileName,
+          fileSize: streamed.verifiedSize,
+          fileSizeFormatted: streamed.apkMeta.fileSizeFormatted,
+          sha256: expectedSha256,
+          storageKey,
+          storagePath: `github://${ghConfig.owner}/${ghConfig.repo}/${streamed.githubTagName}/${streamed.githubAssetName}`,
+          storageBackend: 'github',
+          githubReleaseId: streamed.githubReleaseId,
+          githubAssetId: streamed.githubAssetId,
+          githubTagName: streamed.githubTagName,
+          githubDownloadUrl: streamed.githubDownloadUrl,
+          binaryVerified: true,
+          downloadUrl,
+          releaseDate: '',
+          releaseNotes: '',
+          minAndroidVersion: streamed.apkMeta.minAndroidVersion,
+          minSdkVersion: streamed.apkMeta.minSdkVersion,
+          targetSdkVersion: streamed.apkMeta.targetSdkVersion,
+          targetAndroidVersion: streamed.apkMeta.targetAndroidVersion,
+          isPublished: false,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+
+        await saveRelease(services.firestore, newDraft, ts);
+
+        return writeJson(headers, 201, {
+          success: true,
+          message:
+            'APK streamed directly to GitHub Draft Release, inspected via HTTP Range reads, and verified. Ready for release publication.',
+          draft: newDraft,
+          verification: {
+            storageBackend: 'github',
+            bytesReadForInspection: streamed.totalBytesReadForInspection,
+            githubReleaseId: streamed.githubReleaseId,
+            githubAssetId: streamed.githubAssetId,
+            githubTagName: streamed.githubTagName,
+          },
+        });
       }
 
       // Explicitly disable legacy Firestore chunk/single-request upload on Cloudflare Workers
       return writeError(
         headers,
         410,
-        'Legacy Firestore chunk upload/reassembly is disabled on Cloudflare Workers Free tier. Upload APKs directly to Cloudflare R2 using ?phase=r2-init.',
+        'Legacy Firestore chunk upload/reassembly is disabled on Cloudflare Workers Free tier. Stream APKs directly to GitHub Draft Releases using ?phase=github-stream.',
         'LEGACY_FIRESTORE_UPLOAD_DISABLED_ON_CLOUDFLARE'
       );
     }
@@ -664,27 +624,19 @@ export async function handleWorkerAdminRoutes(
           );
         }
 
-        const isR2Draft = Boolean(
-          draft.storageBackend === 'r2' ||
-            (typeof draft.r2ObjectKey === 'string' && draft.r2ObjectKey.trim().length > 0)
+        const isGitHubDraft = Boolean(
+          (draft.storageBackend === 'github' ||
+            (typeof draft.githubDownloadUrl === 'string' &&
+              draft.githubDownloadUrl.startsWith('https://'))) &&
+            typeof draft.githubReleaseId === 'number' &&
+            draft.githubReleaseId > 0
         );
-        if (!isR2Draft) {
+        if (!isGitHubDraft) {
           return writeError(
             headers,
             410,
-            'Cannot publish legacy Firestore-chunk draft on Cloudflare Workers Free tier (27+ MB chunk reassembly exceeds Free-tier limits). Please re-upload the APK via Direct R2 Upload.',
+            'Cannot publish legacy Firestore-chunk draft on Cloudflare Workers Free tier (27+ MB chunk reassembly exceeds Free-tier limits). Please re-upload the APK via GitHub Releases streaming.',
             'LEGACY_FIRESTORE_PUBLISH_UNSUPPORTED_ON_WORKER'
-          );
-        }
-
-        // Step 1: Zero-buffering R2 object verification (head + 4-byte PK\x03\x04 magic check)
-        const r2Check = await verifyR2ReleaseObjectForPublish(r2Bucket, draft);
-        if (!r2Check.verified) {
-          return writeError(
-            headers,
-            400,
-            `Cannot publish release: ${r2Check.reason || 'R2 APK object failed verification.'}`,
-            'R2_BINARY_VERIFICATION_FAILED'
           );
         }
 
@@ -727,61 +679,46 @@ export async function handleWorkerAdminRoutes(
         }
 
         const cleanReleaseNotes = (body.releaseNotes || '').trim();
-        const ghConfig = getGitHubReleasesConfig(env);
-        const shouldSyncGitHubMetadata = Boolean(context.githubAdapter || ghConfig.configured);
         const ghDeps = {
           env,
           fetchFn,
           adapterOverride: context.githubAdapter,
         };
 
-        let syncedGitHubReleaseId: number | undefined = draft.githubReleaseId;
-        let syncedGitHubTagName: string | undefined = draft.githubTagName;
+        // Step 1: Lightweight GitHub Draft Release asset re-verification (1 JSON subrequest, 0 APK bytes)
+        const ghAssetCheck = await verifyGitHubDraftReleaseAssetForPublish(
+          {
+            githubReleaseId: draft.githubReleaseId!,
+            githubAssetId: draft.githubAssetId,
+            expectedFileSize: draft.fileSize,
+          },
+          ghDeps
+        );
+        if (!ghAssetCheck.valid) {
+          return writeError(
+            headers,
+            400,
+            `Cannot publish release: ${ghAssetCheck.reason || 'GitHub draft APK asset failed verification.'}`,
+            'GITHUB_ASSET_VERIFICATION_FAILED'
+          );
+        }
+
+        // Step 2: Flip GitHub Draft Release to live published (draft: false)
         let githubPublishedLive = false;
-
-        // Step 2: Optional metadata-only GitHub Release tag sync (0 APK bytes through Worker!)
-        if (shouldSyncGitHubMetadata) {
-          try {
-            const ghSync = await syncMetadataOnlyGitHubDraftRelease(
-              {
-                versionName,
-                versionCode,
-                expectedFileSize: r2Check.size,
-                sha256: draft.sha256,
-                releaseNotes: cleanReleaseNotes,
-                existingGitHubReleaseId: draft.githubReleaseId ?? null,
-              },
-              ghDeps
-            );
-            syncedGitHubReleaseId = ghSync.githubReleaseId;
-            syncedGitHubTagName = ghSync.githubTagName;
-
-            // Write-ahead GitHub release checkpoint while keeping isPublished: false
-            await updateReleaseGitHubMetadata(
-              services.firestore,
-              draft.id,
-              {
-                githubReleaseId: ghSync.githubReleaseId,
-                githubTagName: ghSync.githubTagName,
-                storageBackend: 'r2',
-              },
-              nowMsFn()
-            );
-
-            await finalizeGitHubReleasePublication(ghSync.githubReleaseId, ghDeps);
-            githubPublishedLive = true;
-          } catch (ghErr) {
-            if (ghErr instanceof GitHubReleasesError) {
-              return writeError(headers, ghErr.status, ghErr.message, ghErr.code);
-            }
-            return writeError(
-              headers,
-              502,
-              ghErr instanceof Error
-                ? ghErr.message
-                : 'Failed to synchronize release metadata with GitHub Releases.'
-            );
+        try {
+          await finalizeGitHubReleasePublication(ghAssetCheck.githubReleaseId, ghDeps);
+          githubPublishedLive = true;
+        } catch (ghErr) {
+          if (ghErr instanceof GitHubReleasesError) {
+            return writeError(headers, ghErr.status, ghErr.message, ghErr.code);
           }
+          return writeError(
+            headers,
+            502,
+            ghErr instanceof Error
+              ? ghErr.message
+              : 'Failed to publish GitHub Draft Release.'
+          );
         }
 
         // Step 3: Commit isPublished: true to Cloud Firestore with 3x retry & atomic rollback
@@ -794,16 +731,16 @@ export async function handleWorkerAdminRoutes(
           versionName,
           versionCode,
           applicationId,
-          fileSize: r2Check.size,
+          fileSize: ghAssetCheck.verifiedSize,
           releaseNotes: cleanReleaseNotes,
           releaseDate: serverReleaseDate,
           isPublished: true,
           binaryVerified: true,
-          storageBackend: 'r2',
-          r2ObjectKey: r2Check.r2ObjectKey,
-          r2Etag: r2Check.etag || draft.r2Etag,
-          ...(syncedGitHubReleaseId ? { githubReleaseId: syncedGitHubReleaseId } : {}),
-          ...(syncedGitHubTagName ? { githubTagName: syncedGitHubTagName } : {}),
+          storageBackend: 'github',
+          githubReleaseId: ghAssetCheck.githubReleaseId,
+          githubAssetId: ghAssetCheck.githubAssetId,
+          githubTagName: ghAssetCheck.githubTagName || draft.githubTagName,
+          githubDownloadUrl: ghAssetCheck.githubDownloadUrl || draft.githubDownloadUrl,
           publishedAt: nowIso,
           updatedAt: nowIso,
         };
@@ -824,17 +761,17 @@ export async function handleWorkerAdminRoutes(
         }
 
         if (!firestoreCommitted) {
-          if (githubPublishedLive && syncedGitHubReleaseId) {
-            await revertGitHubReleaseToDraft(syncedGitHubReleaseId, ghDeps);
+          if (githubPublishedLive) {
+            await revertGitHubReleaseToDraft(ghAssetCheck.githubReleaseId, ghDeps);
           }
           console.error(
-            'Firestore commit failed during release publish; rolled back external state:',
+            'Firestore commit failed during release publish; rolled back GitHub release to draft:',
             lastFirestoreErr
           );
           return writeError(
             headers,
             503,
-            'Failed to commit published release state to Cloud Firestore. External release state was safely reverted to draft; please retry.',
+            'Failed to commit published release state to Cloud Firestore. GitHub release was safely reverted to draft; please retry.',
             'STORAGE_UNAVAILABLE'
           );
         }
@@ -845,7 +782,6 @@ export async function handleWorkerAdminRoutes(
           env,
           fetchFn: customFetchFn,
           nowMsFn,
-          r2Bucket,
         });
 
         if (notificationResult.sent && notificationResult.sentAt) {
@@ -886,9 +822,23 @@ export async function handleWorkerAdminRoutes(
         return writeError(headers, 400, 'Release ID required.');
       }
 
-      const deleted = await deleteRelease(services.firestore, id, r2Bucket);
+      const existing = await getReleaseById(services.firestore, id);
+      if (!existing) {
+        return writeError(headers, 404, 'Release not found.');
+      }
+
+      const deleted = await deleteRelease(services.firestore, id);
       if (!deleted) {
         return writeError(headers, 404, 'Release not found.');
+      }
+
+      // Clean up unpublished GitHub Draft Release to avoid orphaned draft binaries
+      if (!existing.isPublished && existing.githubReleaseId && existing.githubReleaseId > 0) {
+        await deleteGitHubReleaseForDraft(existing.githubReleaseId, existing.githubTagName, {
+          env,
+          fetchFn,
+          adapterOverride: context.githubAdapter,
+        });
       }
 
       return writeJson(headers, 200, { success: true, message: 'Release deleted.' });
@@ -923,7 +873,6 @@ export async function handleWorkerAdminRoutes(
           env,
           fetchFn: customFetchFn,
           nowMsFn,
-          r2Bucket,
         }
       );
 
@@ -1157,9 +1106,6 @@ export async function handleWorkerAdminRoutes(
     }
     if (err instanceof WorkerReleaseStorageError) {
       return writeError(headers, 503, err.message, err.code);
-    }
-    if (err instanceof WorkerR2StorageError) {
-      return writeError(headers, err.status, err.message, err.code);
     }
     if (err instanceof GitHubReleasesError) {
       return writeError(headers, err.status, err.message, err.code);

@@ -52,19 +52,14 @@ function handleHealthCheck(context: WorkerRequestContext): Response {
     status: 'healthy',
     runtime: 'cloudflare-workers',
     environment: (context.env.ZOYA_ENVIRONMENT || 'production').trim(),
-    phase: 'free-tier-r2-ready',
+    phase: 'free-tier-github-stream',
     timestamp: new Date(context.nowMsFn()).toISOString(),
     capabilities: {
       staticAssets: Boolean(context.env.ASSETS),
       webCrypto: context.services.crypto.available,
       firestoreRest: Boolean(context.services.firestore?.configured),
-      r2Storage: Boolean(context.r2Bucket),
-      r2DirectUpload: Boolean(
-        context.r2Bucket &&
-          context.env.R2_ACCOUNT_ID?.trim() &&
-          context.env.R2_BUCKET_NAME?.trim() &&
-          context.env.R2_ACCESS_KEY_ID?.trim() &&
-          context.env.R2_SECRET_ACCESS_KEY?.trim()
+      githubDirectStream: Boolean(
+        context.githubAdapter || context.env.GITHUB_RELEASES_TOKEN?.trim()
       ),
       userAuthSession: true,
       accountDashboard: true,
@@ -124,11 +119,6 @@ export async function handleWorkerApiRequest(
   const pathname = normalizedWithApi.replace(/\/+$/, '') || '/';
   const method = request.method.toUpperCase();
 
-  const r2Bucket =
-    overrides && 'r2Bucket' in overrides
-      ? (overrides.r2Bucket ?? null)
-      : (env.APK_BUCKET ?? null);
-
   const context: WorkerRequestContext = {
     request,
     env,
@@ -142,7 +132,6 @@ export async function handleWorkerApiRequest(
     nowMsFn: overrides?.nowMsFn ?? (() => Date.now()),
     githubAdapter: overrides?.githubAdapter ?? null,
     licenseFcmTestSender: overrides?.licenseFcmTestSender ?? null,
-    r2Bucket,
   };
 
   if (pathname === '/api/health') {

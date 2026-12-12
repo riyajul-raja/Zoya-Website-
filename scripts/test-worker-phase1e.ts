@@ -12,15 +12,9 @@ import type {
   GitHubReleaseRecord,
   GitHubReleasesAdapter,
 } from '../server/worker/releases/githubReleases';
-import { computeR2CompositePartsSha256 } from '../server/worker/releases/r2Storage';
 import { APK_CHUNK_SIZE } from '../server/worker/releases/storage';
 import { handleWorkerApiRequest } from '../server/worker/router';
-import type {
-  WorkerEnv,
-  WorkerExecutionContext,
-  WorkerR2Bucket,
-  WorkerR2ObjectBody,
-} from '../server/worker/types';
+import type { WorkerEnv, WorkerExecutionContext } from '../server/worker/types';
 
 // ---------------------------------------------------------------------------
 // 1. Minimal Real ZIP + Android Binary XML (AXML) Test APK Builder
@@ -415,14 +409,41 @@ function createMockFirestore(): {
 function createInMemoryGitHubAdapter(): {
   adapter: GitHubReleasesAdapter;
   releases: Map<number, GitHubReleaseRecord>;
+  assetBlobs: Map<number, Uint8Array>;
   revertedReleaseIds: number[];
   deletedAssetIds: number[];
+  deletedReleaseIds: number[];
+  getRangeBytesRead: () => number;
 } {
   let nextReleaseId = 9001;
   let nextAssetId = 7001;
+  let rangeBytesRead = 0;
   const releases = new Map<number, GitHubReleaseRecord>();
+  const assetBlobs = new Map<number, Uint8Array>();
   const revertedReleaseIds: number[] = [];
   const deletedAssetIds: number[] = [];
+  const deletedReleaseIds: number[] = [];
+
+  const readAllStream = async (stream: ReadableStream<Uint8Array>): Promise<Uint8Array> => {
+    const reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        chunks.push(new Uint8Array(value));
+        total += value.byteLength;
+      }
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    return merged;
+  };
 
   const adapter: GitHubReleasesAdapter = {
     async findReleaseById(releaseId) {
@@ -450,6 +471,7 @@ function createInMemoryGitHubAdapter(): {
     },
     async deleteReleaseAsset(assetId) {
       deletedAssetIds.push(assetId);
+      assetBlobs.delete(assetId);
       for (const r of releases.values()) {
         r.assets = r.assets.filter((a) => a.id !== assetId);
       }
@@ -457,8 +479,10 @@ function createInMemoryGitHubAdapter(): {
     async uploadReleaseAsset(params) {
       const rel = releases.get(params.releaseId);
       if (!rel) throw new Error('GitHub release missing');
+      const assetId = nextAssetId++;
+      assetBlobs.set(assetId, new Uint8Array(params.apkBytes));
       const asset = {
-        id: nextAssetId++,
+        id: assetId,
         name: params.assetName,
         size: params.apkBytes.byteLength,
         state: 'uploaded',
@@ -467,6 +491,34 @@ function createInMemoryGitHubAdapter(): {
       };
       rel.assets.push(asset);
       return structuredClone(asset);
+    },
+    async uploadReleaseAssetStream(params) {
+      const rel = releases.get(params.releaseId);
+      if (!rel) throw new Error('GitHub release missing');
+      const bytes = await readAllStream(params.bodyStream);
+      const assetId = nextAssetId++;
+      assetBlobs.set(assetId, bytes);
+      const asset = {
+        id: assetId,
+        name: params.assetName,
+        size: bytes.byteLength,
+        state: 'uploaded',
+        browser_download_url: `https://github.com/riyajul-raja/Zoya-Releases/releases/download/${rel.tag_name}/${params.assetName}`,
+        content_type: 'application/vnd.android.package-archive',
+      };
+      rel.assets.push(asset);
+      return structuredClone(asset);
+    },
+    async resolveDraftAssetRangeUrl(assetId) {
+      return `https://objects.githubusercontent.com/github-production-release-asset-test/${assetId}`;
+    },
+    async readAssetByteRange(rangeUrl, offset, length) {
+      const idStr = rangeUrl.split('/').pop() || '0';
+      const bytes = assetBlobs.get(Number(idStr));
+      if (!bytes) throw new Error(`Mock GitHub asset blob ${idStr} not found`);
+      const slice = bytes.subarray(offset, Math.min(bytes.byteLength, offset + length));
+      rangeBytesRead += slice.byteLength;
+      return new Uint8Array(slice);
     },
     async setReleaseDraftState(releaseId, draft) {
       const rel = releases.get(releaseId);
@@ -478,6 +530,11 @@ function createInMemoryGitHubAdapter(): {
       return structuredClone(rel);
     },
     async deleteRelease(releaseId) {
+      deletedReleaseIds.push(releaseId);
+      const rel = releases.get(releaseId);
+      if (rel) {
+        for (const a of rel.assets) assetBlobs.delete(a.id);
+      }
       releases.delete(releaseId);
     },
     async resolveDownloadRedirectUrl(githubDownloadUrl) {
@@ -488,170 +545,14 @@ function createInMemoryGitHubAdapter(): {
     },
   };
 
-  return { adapter, releases, revertedReleaseIds, deletedAssetIds };
-}
-
-function createInMemoryR2Bucket(): {
-  bucket: WorkerR2Bucket;
-  objects: Map<string, Uint8Array>;
-  uploadPartRaw: (key: string, uploadId: string, partNumber: number, bytes: Uint8Array) => string;
-} {
-  const objects = new Map<string, Uint8Array>();
-  const uploads = new Map<string, { key: string; parts: Map<number, { etag: string; bytes: Uint8Array }> }>();
-  let nextUploadSeq = 1;
-
-  const makeObject = (key: string, bytes: Uint8Array): WorkerR2ObjectBody => ({
-    key,
-    size: bytes.byteLength,
-    etag: crypto.createHash('md5').update(bytes).digest('hex'),
-    httpEtag: `"${crypto.createHash('md5').update(bytes).digest('hex')}"`,
-    body: new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(bytes);
-        controller.close();
-      },
-    }),
-    async arrayBuffer() {
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      return copy.buffer;
-    },
-  });
-
-  const bucket: WorkerR2Bucket = {
-    async head(key) {
-      const bytes = objects.get(key);
-      if (!bytes) return null;
-      return makeObject(key, bytes);
-    },
-    async get(key, options) {
-      const bytes = objects.get(key);
-      if (!bytes) return null;
-      if (options?.range) {
-        const start = Math.max(0, options.range.offset ?? 0);
-        const end =
-          options.range.length !== undefined
-            ? Math.min(bytes.byteLength, start + options.range.length)
-            : bytes.byteLength;
-        return makeObject(key, bytes.subarray(start, end));
-      }
-      return makeObject(key, bytes);
-    },
-    async put(key, value) {
-      const bytes =
-        value instanceof Uint8Array
-          ? new Uint8Array(value)
-          : value instanceof ArrayBuffer
-            ? new Uint8Array(value.slice(0))
-            : new TextEncoder().encode(String(value));
-      objects.set(key, bytes);
-      return makeObject(key, bytes);
-    },
-    async delete(keys) {
-      if (Array.isArray(keys)) {
-        for (const k of keys) objects.delete(k);
-      } else {
-        objects.delete(keys);
-      }
-    },
-    async createMultipartUpload(key) {
-      const uploadId = `r2_up_${nextUploadSeq++}`;
-      uploads.set(uploadId, { key, parts: new Map() });
-      return {
-        key,
-        uploadId,
-        async uploadPart(partNumber, value) {
-          const entry = uploads.get(uploadId);
-          if (!entry) throw new Error('Multipart upload not found');
-          const bytes =
-            value instanceof Uint8Array
-              ? new Uint8Array(value)
-              : new Uint8Array((value as ArrayBuffer).slice(0));
-          const etag = crypto.createHash('md5').update(bytes).digest('hex');
-          entry.parts.set(partNumber, { etag, bytes });
-          return { partNumber, etag };
-        },
-        async abort() {
-          uploads.delete(uploadId);
-        },
-        async complete(uploadedParts) {
-          const entry = uploads.get(uploadId);
-          if (!entry) throw new Error('Multipart upload not found');
-          const sorted = [...uploadedParts].sort((a, b) => a.partNumber - b.partNumber);
-          const chunks: Uint8Array[] = [];
-          let totalLen = 0;
-          for (const p of sorted) {
-            const stored = entry.parts.get(p.partNumber);
-            if (!stored) throw new Error(`Missing R2 part ${p.partNumber}`);
-            chunks.push(stored.bytes);
-            totalLen += stored.bytes.byteLength;
-          }
-          const combined = new Uint8Array(totalLen);
-          let off = 0;
-          for (const c of chunks) {
-            combined.set(c, off);
-            off += c.byteLength;
-          }
-          objects.set(key, combined);
-          uploads.delete(uploadId);
-          return makeObject(key, combined);
-        },
-      };
-    },
-    resumeMultipartUpload(key, uploadId) {
-      return {
-        key,
-        uploadId,
-        async uploadPart(partNumber, value) {
-          const entry = uploads.get(uploadId);
-          if (!entry) throw new Error('Multipart upload not found');
-          const bytes =
-            value instanceof Uint8Array
-              ? new Uint8Array(value)
-              : new Uint8Array((value as ArrayBuffer).slice(0));
-          const etag = crypto.createHash('md5').update(bytes).digest('hex');
-          entry.parts.set(partNumber, { etag, bytes });
-          return { partNumber, etag };
-        },
-        async abort() {
-          uploads.delete(uploadId);
-        },
-        async complete(uploadedParts) {
-          const entry = uploads.get(uploadId);
-          if (!entry) throw new Error('Multipart upload not found');
-          const sorted = [...uploadedParts].sort((a, b) => a.partNumber - b.partNumber);
-          const chunks: Uint8Array[] = [];
-          let totalLen = 0;
-          for (const p of sorted) {
-            const stored = entry.parts.get(p.partNumber);
-            if (!stored) throw new Error(`Missing R2 part ${p.partNumber}`);
-            chunks.push(stored.bytes);
-            totalLen += stored.bytes.byteLength;
-          }
-          const combined = new Uint8Array(totalLen);
-          let off = 0;
-          for (const c of chunks) {
-            combined.set(c, off);
-            off += c.byteLength;
-          }
-          objects.set(key, combined);
-          uploads.delete(uploadId);
-          return makeObject(key, combined);
-        },
-      };
-    },
-  };
-
   return {
-    bucket,
-    objects,
-    uploadPartRaw(key, uploadId, partNumber, bytes) {
-      const entry = uploads.get(uploadId);
-      if (!entry || entry.key !== key) throw new Error('Upload session not found in mock R2');
-      const etag = crypto.createHash('md5').update(bytes).digest('hex');
-      entry.parts.set(partNumber, { etag, bytes: new Uint8Array(bytes) });
-      return etag;
-    },
+    adapter,
+    releases,
+    assetBlobs,
+    revertedReleaseIds,
+    deletedAssetIds,
+    deletedReleaseIds,
+    getRangeBytesRead: () => rangeBytesRead,
   };
 }
 
@@ -683,10 +584,8 @@ function createServiceAccountAndEs256Env() {
 async function runTests() {
   console.log('Running Phase 1E Worker Admin, Releases, Upload, GitHub & FCM tests...');
 
-  const { adapter, collections, counters, resetCounters, setBlockPublishSave } =
-    createMockFirestore();
+  const { adapter, collections, setBlockPublishSave } = createMockFirestore();
   const githubMock = createInMemoryGitHubAdapter();
-  const r2Mock = createInMemoryR2Bucket();
   const { serviceAccountJson, ecPrivatePem } = createServiceAccountAndEs256Env();
 
   let fakeNowMs = Date.UTC(2026, 11, 11, 12, 0, 0);
@@ -714,12 +613,6 @@ async function runTests() {
     GITHUB_RELEASES_OWNER: 'riyajul-raja',
     GITHUB_RELEASES_REPO: 'Zoya-Releases',
     SESSION_SECRET: sessionSecret,
-    R2_ACCOUNT_ID: 'test-r2-account-id',
-    R2_BUCKET_NAME: 'zoya-apks-test',
-    R2_ACCESS_KEY_ID: 'test-r2-access-key',
-    R2_SECRET_ACCESS_KEY: 'test-r2-secret-key-0123456789abcdef',
-    R2_PUBLIC_BASE_URL: 'https://downloads.zoya-cdn.example',
-    APK_BUCKET: r2Mock.bucket,
   };
 
   const sentFcmCalls: Array<{ url: string; body: any }> = [];
@@ -1067,110 +960,38 @@ async function runTests() {
       createdAt: '2026-10-01T00:00:00.000Z',
     });
 
-    // Helper to execute direct-to-R2 multipart upload flow for tests
-    const uploadApkViaR2 = async (apkBytes: Uint8Array, fileName: string) => {
+    // Helper to execute zero-copy GitHub Draft Release streaming upload for tests
+    const uploadApkViaGitHubStream = async (
+      apkBytes: Uint8Array,
+      fileName: string,
+      versionName: string,
+      versionCode: number
+    ) => {
       const fullSha = crypto.createHash('sha256').update(apkBytes).digest('hex');
-      const initRes = await handleWorkerApiRequest(
-        new Request('https://zoyalive.vercel.app/api/admin/upload?phase=r2-init', {
+      const res = await handleWorkerApiRequest(
+        new Request('https://zoyalive.vercel.app/api/admin/upload?phase=github-stream', {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${adminToken}`,
-            'Content-Type': 'application/json',
+            'Content-Type': 'application/vnd.android.package-archive',
+            'Content-Length': String(apkBytes.byteLength),
+            'x-filename': fileName,
+            'x-file-size': String(apkBytes.byteLength),
+            'x-file-sha256': fullSha,
+            'x-version-name': versionName,
+            'x-version-code': String(versionCode),
           },
-          body: JSON.stringify({
-            fileName,
-            fileSize: apkBytes.byteLength,
-            sha256: fullSha,
-          }),
+          body: toBody(apkBytes),
         }),
         env,
         mockCtx,
-        { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
+        {
+          firestore: adapter,
+          githubAdapter: githubMock.adapter,
+          nowMsFn: () => fakeNowMs,
+        }
       );
-      assert.equal(initRes.status, 200);
-      const initJson = (await initRes.json()) as any;
-      const session = initJson.session;
-      const storedSession = collections.get('apk_upload_sessions')!.get(session.uploadSessionId)!;
-
-      const uploadedParts: Array<{ partNumber: number; etag: string; size: number; sha256: string }> = [];
-      for (let pn = 1; pn <= session.totalParts; pn++) {
-        const start = (pn - 1) * session.partSize;
-        const end = Math.min(start + session.partSize, apkBytes.byteLength);
-        const slice = apkBytes.subarray(start, end);
-        const partSha = crypto.createHash('sha256').update(slice).digest('hex');
-
-        const urlRes = await handleWorkerApiRequest(
-          new Request('https://zoyalive.vercel.app/api/admin/upload?phase=r2-part-url', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${adminToken}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              uploadSessionId: session.uploadSessionId,
-              partNumber: pn,
-              partSize: slice.byteLength,
-              partSha256: partSha,
-            }),
-          }),
-          env,
-          mockCtx,
-          { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
-        );
-        assert.equal(urlRes.status, 200);
-        const urlJson = (await urlRes.json()) as any;
-        assert.equal(urlJson.uploadUrl.includes('X-Amz-Signature='), true);
-
-        const etag = r2Mock.uploadPartRaw(
-          storedSession.r2ObjectKey,
-          storedSession.r2UploadId,
-          pn,
-          slice
-        );
-
-        const recRes = await handleWorkerApiRequest(
-          new Request('https://zoyalive.vercel.app/api/admin/upload?phase=r2-part-complete', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${adminToken}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              uploadSessionId: session.uploadSessionId,
-              partNumber: pn,
-              etag,
-              size: slice.byteLength,
-              partSha256: partSha,
-            }),
-          }),
-          env,
-          mockCtx,
-          { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
-        );
-        assert.equal(recRes.status, 200);
-        uploadedParts.push({ partNumber: pn, etag, size: slice.byteLength, sha256: partSha });
-      }
-
-      const compositeSha256 = await computeR2CompositePartsSha256(uploadedParts);
-      const completeRes = await handleWorkerApiRequest(
-        new Request('https://zoyalive.vercel.app/api/admin/upload?phase=r2-complete', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${adminToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            uploadSessionId: session.uploadSessionId,
-            sha256: fullSha,
-            compositeSha256,
-            parts: uploadedParts,
-          }),
-        }),
-        env,
-        mockCtx,
-        { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
-      );
-      return { completeRes, session, storedSession, fullSha };
+      return { res, fullSha };
     };
 
     // Legacy v1.0.2 stored ONLY in Firestore apk_chunks -> Worker fails safely (410) with legacy Vercel URL instead of crashing
@@ -1178,7 +999,7 @@ async function runTests() {
       new Request(`https://zoyalive.vercel.app/api/releases/download?id=${v102Id}`),
       env,
       mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
+      { firestore: adapter, nowMsFn: () => fakeNowMs }
     );
     assert.equal(legacyGetRes.status, 410);
     const legacyJson = (await legacyGetRes.json()) as any;
@@ -1200,26 +1021,26 @@ async function runTests() {
       ),
       env,
       mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
+      { firestore: adapter, nowMsFn: () => fakeNowMs }
     );
     assert.equal(legacyChunkRes.status, 410);
     assert.equal(((await legacyChunkRes.json()) as any).code, 'LEGACY_FIRESTORE_UPLOAD_DISABLED_ON_CLOUDFLARE');
 
-    // Capabilities probe advertises direct-to-R2 multipart mode
+    // Capabilities probe advertises zero-copy GitHub streaming mode
     const capsRes = await handleWorkerApiRequest(
       new Request('https://zoyalive.vercel.app/api/admin/upload?phase=capabilities', {
         headers: { Authorization: `Bearer ${adminToken}` },
       }),
       env,
       mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
+      { firestore: adapter, githubAdapter: githubMock.adapter, nowMsFn: () => fakeNowMs }
     );
     assert.equal(capsRes.status, 200);
     const capsJson = (await capsRes.json()) as any;
-    assert.equal(capsJson.uploadMode, 'r2_multipart');
-    assert.equal(capsJson.r2Configured, true);
+    assert.equal(capsJson.uploadMode, 'github_stream');
+    assert.equal(capsJson.githubConfigured, true);
 
-    // Upload v1.0.3 APK directly to R2 and verify zero-buffering manifest extraction
+    // Stream v1.0.3 APK directly to GitHub Draft Release and verify HTTP Range manifest extraction
     const v103Apk = buildMinimalSyntheticApk({
       packageName: 'com.riyajul.zoya',
       versionName: '1.0.3',
@@ -1227,16 +1048,21 @@ async function runTests() {
       compressManifest: true,
       extraPayloadBytes: APK_CHUNK_SIZE * 2 + 1024,
     });
-    const { completeRes: finalizeRes, fullSha: fullSha256 } = await uploadApkViaR2(
+    const { res: finalizeRes, fullSha: fullSha256 } = await uploadApkViaGitHubStream(
       v103Apk,
-      'zoya-assistant-1.0.3.apk'
+      'zoya-assistant-1.0.3.apk',
+      '1.0.3',
+      103
     );
     assert.equal(finalizeRes.status, 201);
     const finalizeJson = (await finalizeRes.json()) as any;
     assert.equal(finalizeJson.draft.isPublished, false);
     assert.equal(finalizeJson.draft.versionCode, 103);
     assert.equal(finalizeJson.draft.sha256, fullSha256);
-    assert.equal(finalizeJson.draft.storageBackend, 'r2');
+    assert.equal(finalizeJson.draft.storageBackend, 'github');
+    assert.equal(typeof finalizeJson.draft.githubReleaseId, 'number');
+    assert.equal(typeof finalizeJson.draft.githubAssetId, 'number');
+    assert.equal(finalizeJson.verification.bytesReadForInspection < 256 * 1024, true);
     v103DraftId = finalizeJson.draft.id;
 
     // Draft download must return 404 before publish
@@ -1244,35 +1070,41 @@ async function runTests() {
       new Request(`https://zoyalive.vercel.app/api/releases/download?id=${v103DraftId}`),
       env,
       mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
+      { firestore: adapter, githubAdapter: githubMock.adapter, nowMsFn: () => fakeNowMs }
     );
     assert.equal(draftDlRes.status, 404);
 
-    // Reject wrong package name and downgrade during R2 complete (and auto-clean R2 object!)
+    // Reject wrong package name during streaming verification and auto-delete draft asset on GitHub!
+    const deletedBeforeBadPkg = githubMock.deletedAssetIds.length;
     const badPkgApk = buildMinimalSyntheticApk({
       packageName: 'com.evil.clone',
       versionName: '9.9.9',
       versionCode: 999,
       compressManifest: false,
     });
-    const badPkgOut = await uploadApkViaR2(badPkgApk, 'clone.apk');
-    assert.equal(badPkgOut.completeRes.status, 400);
-    assert.equal(r2Mock.objects.has(badPkgOut.storedSession.r2ObjectKey), false);
+    const badPkgOut = await uploadApkViaGitHubStream(badPkgApk, 'clone.apk', '9.9.9', 999);
+    assert.equal(badPkgOut.res.status, 400);
+    assert.equal(githubMock.deletedAssetIds.length, deletedBeforeBadPkg + 1);
 
+    // Reject version downgrade (409)
     const downgradeApk = buildMinimalSyntheticApk({
       packageName: 'com.riyajul.zoya',
       versionName: '1.0.2',
       versionCode: 102,
       compressManifest: false,
     });
-    const downgradeOut = await uploadApkViaR2(downgradeApk, 'zoya-downgrade.apk');
-    assert.equal(downgradeOut.completeRes.status, 409);
-    assert.equal(r2Mock.objects.has(downgradeOut.storedSession.r2ObjectKey), false);
+    const downgradeOut = await uploadApkViaGitHubStream(
+      downgradeApk,
+      'zoya-downgrade.apk',
+      '1.0.2',
+      102
+    );
+    assert.equal(downgradeOut.res.status, 409);
 
-    console.log('  ✓ Test 3: Direct-to-R2 multipart upload, range manifest parsing, legacy 410 safety & validations verified.');
+    console.log('  ✓ Test 3: Zero-copy GitHub streaming upload, HTTP Range manifest parsing, legacy 410 safety & auto-cleanup verified.');
 
     // -------------------------------------------------------------------------
-    // TEST 4: Device Registration, GitHub Read-Only Test, R2 Publish, Topic-First FCM & Rollback
+    // TEST 4: Device Registration, GitHub Read-Only Test, GitHub Publish, Topic-First FCM & Rollback
     // -------------------------------------------------------------------------
     // Register two FCM devices
     const regHealthy = await handleWorkerApiRequest(
@@ -1334,7 +1166,7 @@ async function runTests() {
       assert.equal(JSON.stringify(ghJson).includes(githubToken), false);
     }
 
-    // Happy-path R2 publish v1.0.3 with metadata-only GitHub tag sync + topic-first FCM release push
+    // Happy-path GitHub Draft Release publish v1.0.3 + topic-first FCM release push
     sentFcmCalls.length = 0;
     const pubRes = await handleWorkerApiRequest(
       new Request('https://zoyalive.vercel.app/api/admin/publish', {
@@ -1343,13 +1175,12 @@ async function runTests() {
           Authorization: `Bearer ${adminToken}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ draftId: v103DraftId, releaseNotes: 'Cloudflare R2 Free-tier build' }),
+        body: JSON.stringify({ draftId: v103DraftId, releaseNotes: 'Cloudflare ₹0 GitHub streaming build' }),
       }),
       env,
       mockCtx,
       {
         firestore: adapter,
-        r2Bucket: r2Mock.bucket,
         fetchFn: mockFetchFn,
         nowMsFn: () => fakeNowMs,
         githubAdapter: githubMock.adapter,
@@ -1360,21 +1191,22 @@ async function runTests() {
     assert.equal(pubJson.success, true);
     assert.equal(pubJson.release.isPublished, true);
     assert.equal(pubJson.release.githubTagName, 'v1.0.3-b103');
-    assert.equal(pubJson.release.storageBackend, 'r2');
+    assert.equal(pubJson.release.storageBackend, 'github');
     // Topic-first FCM: 1 topic call, zero per-device fan-out!
     assert.equal(pubJson.notification.sent, true);
     assert.equal(pubJson.notification.devicesTargeted, 0);
     assert.equal(sentFcmCalls.length, 1);
     assert.equal(sentFcmCalls[0].body.message.topic, 'zoya_releases');
-    // Metadata-only GitHub tag sync: zero binary assets uploaded through Worker!
+    // GitHub release flipped to live published (draft: false) with uploaded APK asset intact!
     const createdGhRel = Array.from(githubMock.releases.values()).find(
       (r) => r.tag_name === 'v1.0.3-b103'
     );
     assert.ok(createdGhRel);
     assert.equal(createdGhRel!.draft, false);
-    assert.equal(createdGhRel!.assets.length, 0);
+    assert.equal(createdGhRel!.assets.length, 1);
+    assert.equal(createdGhRel!.assets[0].size, v103Apk.byteLength);
 
-    // Public endpoints reflect v1.0.3 cleanly and strip internal R2/GitHub/storage keys
+    // Public endpoints reflect v1.0.3 cleanly and strip internal GitHub/storage keys
     const latestRes = await handleWorkerApiRequest(
       new Request('https://zoyalive.vercel.app/api/releases/latest'),
       env,
@@ -1389,8 +1221,6 @@ async function runTests() {
     assert.equal(latestJson.release.githubDownloadUrl, undefined);
     assert.equal(latestJson.release.githubReleaseId, undefined);
     assert.equal(latestJson.release.storageKey, undefined);
-    assert.equal(latestJson.release.r2ObjectKey, undefined);
-    assert.equal(latestJson.release.r2BucketName, undefined);
 
     const manifestRes = await handleWorkerApiRequest(
       new Request('https://zoyalive.vercel.app/api/releases/manifest'),
@@ -1402,72 +1232,36 @@ async function runTests() {
     const manifestJson = (await manifestRes.json()) as any;
     assert.equal(manifestJson.latestRelease.versionCode, 103);
 
-    // R2 public CDN 302 redirect on /api/releases/download?id=...
-    const r2DlRes = await handleWorkerApiRequest(
+    // GitHub CDN 302 redirect on /api/releases/download?id=...
+    const v103DlRes = await handleWorkerApiRequest(
       new Request(`https://zoyalive.vercel.app/api/releases/download?id=${v103DraftId}`),
       env,
       mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
+      { firestore: adapter, githubAdapter: githubMock.adapter, nowMsFn: () => fakeNowMs }
     );
-    assert.equal(r2DlRes.status, 302);
+    assert.equal(v103DlRes.status, 302);
     assert.equal(
-      r2DlRes.headers.get('location')?.startsWith('https://downloads.zoya-cdn.example/'),
-      true
+      v103DlRes.headers.get('location'),
+      'https://release-assets.githubusercontent.com/riyajul-raja/Zoya-Releases/releases/download/v1.0.3-b103/zoya-assistant-1.0.3.apk'
     );
 
-    // Preserved GitHub-backed release download continues to 302 redirect cleanly
-    const ghOnlyId = 'rel_existing_github_101';
-    releasesCol.set(ghOnlyId, {
-      id: ghOnlyId,
-      versionName: '1.0.1',
-      versionCode: 101,
-      applicationId: 'com.riyajul.zoya',
-      fileName: 'zoya-assistant-1.0.1.apk',
-      fileSize: 123456,
-      fileSizeFormatted: '120.6 KB',
-      sha256: 'a'.repeat(64),
-      storageKey: 'legacy_gh_101',
-      storageBackend: 'github',
-      githubDownloadUrl:
-        'https://github.com/riyajul-raja/Zoya-Releases/releases/download/v1.0.1-b101/zoya-assistant-1.0.1.apk',
-      binaryVerified: true,
-      downloadUrl: `/api/releases/download?id=${ghOnlyId}`,
-      releaseDate: '2026-09-01',
-      releaseNotes: 'Existing GitHub release',
-      minAndroidVersion: 'Android 8.0',
-      minSdkVersion: 26,
-      targetSdkVersion: 34,
-      isPublished: true,
-      publishedAt: '2026-09-01T00:00:00.000Z',
-      createdAt: '2026-09-01T00:00:00.000Z',
-      updatedAt: '2026-09-01T00:00:00.000Z',
-    });
-    const ghDlRes = await handleWorkerApiRequest(
-      new Request(`https://zoyalive.vercel.app/api/releases/download?id=${ghOnlyId}`),
-      env,
-      mockCtx,
-      {
-        firestore: adapter,
-        nowMsFn: () => fakeNowMs,
-        githubAdapter: githubMock.adapter,
-      }
-    );
-    assert.equal(ghDlRes.status, 302);
-    assert.equal(
-      ghDlRes.headers.get('location'),
-      'https://release-assets.githubusercontent.com/riyajul-raja/Zoya-Releases/releases/download/v1.0.1-b101/zoya-assistant-1.0.1.apk'
-    );
-
-    // Reverse compensation test: R2 upload v1.0.4 + Firestore commit failure -> revertGitHubReleaseToDraft + lock released
+    // Reverse compensation test: GitHub stream upload v1.0.4 + Firestore commit failure -> revertGitHubReleaseToDraft + lock released
     const v104Apk = buildMinimalSyntheticApk({
       packageName: 'com.riyajul.zoya',
       versionName: '1.0.4',
       versionCode: 104,
       compressManifest: true,
     });
-    const up104Out = await uploadApkViaR2(v104Apk, 'zoya-assistant-1.0.4.apk');
-    assert.equal(up104Out.completeRes.status, 201);
-    const v104DraftId = ((await up104Out.completeRes.json()) as any).draft.id;
+    const up104Out = await uploadApkViaGitHubStream(
+      v104Apk,
+      'zoya-assistant-1.0.4.apk',
+      '1.0.4',
+      104
+    );
+    assert.equal(up104Out.res.status, 201);
+    const up104Draft = ((await up104Out.res.json()) as any).draft;
+    const v104DraftId = up104Draft.id;
+    const v104GhReleaseId = up104Draft.githubReleaseId;
 
     setBlockPublishSave(true, v104DraftId);
     const compPubRes = await handleWorkerApiRequest(
@@ -1483,7 +1277,6 @@ async function runTests() {
       mockCtx,
       {
         firestore: adapter,
-        r2Bucket: r2Mock.bucket,
         fetchFn: mockFetchFn,
         nowMsFn: () => fakeNowMs,
         githubAdapter: githubMock.adapter,
@@ -1493,11 +1286,12 @@ async function runTests() {
     assert.equal(compPubRes.status, 503);
     assert.equal(githubMock.revertedReleaseIds.length >= 1, true);
     const revertedGhId = githubMock.revertedReleaseIds[githubMock.revertedReleaseIds.length - 1];
+    assert.equal(revertedGhId, v104GhReleaseId);
     assert.equal(githubMock.releases.get(revertedGhId)?.draft, true);
     assert.equal(collections.get('releases')!.get(v104DraftId)!.isPublished, false);
     assert.equal(collections.get('release_locks')?.has(v104DraftId) ?? false, false);
 
-    // Admin releases list + delete draft cleans up R2 object
+    // Admin releases list + delete draft cleans up unpublished GitHub Draft Release
     const listAdminRel = await handleWorkerApiRequest(
       new Request('https://zoyalive.vercel.app/api/admin/releases', {
         headers: { Authorization: `Bearer ${adminToken}` },
@@ -1509,7 +1303,7 @@ async function runTests() {
     assert.equal(listAdminRel.status, 200);
     const listAdminJson = (await listAdminRel.json()) as any;
     assert.equal(listAdminJson.fcmStatus.configured, true);
-    assert.equal(listAdminJson.releases.length, 4);
+    assert.equal(listAdminJson.releases.length, 3);
 
     const del104 = await handleWorkerApiRequest(
       new Request(`https://zoyalive.vercel.app/api/admin/releases/${v104DraftId}`, {
@@ -1518,13 +1312,13 @@ async function runTests() {
       }),
       env,
       mockCtx,
-      { firestore: adapter, r2Bucket: r2Mock.bucket, nowMsFn: () => fakeNowMs }
+      { firestore: adapter, githubAdapter: githubMock.adapter, nowMsFn: () => fakeNowMs }
     );
     assert.equal(del104.status, 200);
     assert.equal(collections.get('releases')!.has(v104DraftId), false);
-    assert.equal(r2Mock.objects.has(up104Out.storedSession.r2ObjectKey), false);
+    assert.equal(githubMock.releases.has(v104GhReleaseId), false);
 
-    console.log('  ✓ Test 4: Device registration, GitHub check, R2 publish, topic-first FCM & reverse compensation verified.');
+    console.log('  ✓ Test 4: Device registration, GitHub check, GitHub publish, 302 CDN download, topic-first FCM, rollback & draft delete verified.');
   }
 
   // -------------------------------------------------------------------------

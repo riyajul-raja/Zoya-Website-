@@ -269,7 +269,7 @@ async function extractAndroidManifestBytes(zipBytes: Uint8Array): Promise<Uint8A
 }
 
 /**
- * Zero-buffering APK manifest extractor using targeted byte-range reads (e.g. Cloudflare R2 `get(key, { range })`).
+ * Zero-buffering APK manifest extractor using targeted HTTP byte-range reads (e.g. GitHub Releases `Range: bytes=...`).
  * Reads only the 4-byte ZIP magic header, the EOCD tail (<=64 KB), the Central Directory (typically <200 KB),
  * and the compressed AndroidManifest.xml entry (<100 KB), avoiding loading a 27+ MB APK into Worker memory.
  */
@@ -601,7 +601,7 @@ export async function parseApkBuffer(apkBytes: Uint8Array): Promise<ExtractedApk
 }
 
 /**
- * Zero-buffering APK parser backed by byte-range reads (e.g., Cloudflare R2 `bucket.get(key, { range })`).
+ * Zero-buffering APK parser backed by HTTP byte-range reads (e.g. GitHub Releases `Range: bytes=...`).
  * Reads only the ZIP header, EOCD tail, Central Directory, and compressed `AndroidManifest.xml`,
  * staying well under Cloudflare Workers Free-tier memory and CPU limits even for 25–100 MB APKs.
  */

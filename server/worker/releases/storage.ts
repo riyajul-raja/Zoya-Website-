@@ -8,7 +8,6 @@
 
 import { randomBase64Url, sha256Hex } from '../auth/crypto';
 import { type WorkerFirestoreAdapter, extractWorkerBinaryBytes } from '../firestore/adapter';
-import type { WorkerR2Bucket } from '../types';
 import { formatBytes, isValidApkHeader } from './apkParser';
 
 export const RELEASE_PUBLISH_LOCKS_COLLECTION = 'release_locks';
@@ -46,12 +45,7 @@ export interface ReleaseMetadata {
   githubAssetId?: number;
   githubTagName?: string;
   githubDownloadUrl?: string;
-  r2ObjectKey?: string;
-  r2BucketName?: string;
-  r2Etag?: string;
-  r2CompositeSha256?: string;
-  r2PartCount?: number;
-  storageBackend?: 'firestore_chunks' | 'github' | 'r2';
+  storageBackend?: 'firestore_chunks' | 'github';
   createdAt: string;
   updatedAt: string;
 }
@@ -116,11 +110,6 @@ export function sanitizePublicReleaseForResponse(
   | 'githubAssetId'
   | 'githubTagName'
   | 'githubDownloadUrl'
-  | 'r2ObjectKey'
-  | 'r2BucketName'
-  | 'r2Etag'
-  | 'r2CompositeSha256'
-  | 'r2PartCount'
   | 'storageBackend'
 > {
   const {
@@ -133,11 +122,6 @@ export function sanitizePublicReleaseForResponse(
     githubAssetId: _githubAssetId,
     githubTagName: _githubTagName,
     githubDownloadUrl: _githubDownloadUrl,
-    r2ObjectKey: _r2ObjectKey,
-    r2BucketName: _r2BucketName,
-    r2Etag: _r2Etag,
-    r2CompositeSha256: _r2CompositeSha256,
-    r2PartCount: _r2PartCount,
     storageBackend: _storageBackend,
     ...publicFields
   } = release;
@@ -238,7 +222,7 @@ export async function updateReleaseGitHubMetadata(
     githubAssetId?: number;
     githubTagName: string;
     githubDownloadUrl?: string;
-    storageBackend?: 'firestore_chunks' | 'github' | 'r2';
+    storageBackend?: 'firestore_chunks' | 'github';
   },
   nowMs = Date.now()
 ): Promise<void> {
@@ -302,8 +286,7 @@ export async function deleteStoredChunks(
 
 export async function deleteRelease(
   firestore: WorkerFirestoreAdapter | null,
-  id: string,
-  r2Bucket?: WorkerR2Bucket | null
+  id: string
 ): Promise<boolean> {
   if (!id) return false;
   const db = assertDbReady(firestore);
@@ -313,15 +296,7 @@ export async function deleteRelease(
 
   await db.deleteDocumentById('releases', id);
 
-  if (existingRecord.r2ObjectKey && r2Bucket) {
-    try {
-      await r2Bucket.delete(existingRecord.r2ObjectKey);
-    } catch (err) {
-      console.warn('Cloudflare R2 object cleanup notice:', err);
-    }
-  }
-
-  if (existingRecord.storageKey && existingRecord.storageBackend !== 'r2') {
+  if (existingRecord.storageKey && existingRecord.storageBackend !== 'github') {
     try {
       let totalChunks = existingRecord.chunkCount || 0;
       if (!totalChunks) {
@@ -734,8 +709,7 @@ export async function hasApkBinary(
 
 export async function resolveReleaseBinaryVerified(
   firestore: WorkerFirestoreAdapter | null,
-  release: ReleaseMetadata | null | undefined,
-  r2Bucket?: WorkerR2Bucket | null
+  release: ReleaseMetadata | null | undefined
 ): Promise<boolean> {
   if (!release || typeof release !== 'object') {
     return false;
@@ -762,15 +736,6 @@ export async function resolveReleaseBinaryVerified(
 
   if (release.binaryVerified === true && hasValidMetadata) {
     return true;
-  }
-
-  if (release.r2ObjectKey && r2Bucket) {
-    try {
-      const head = await r2Bucket.head(release.r2ObjectKey);
-      return Boolean(head && head.size === release.fileSize);
-    } catch {
-      return false;
-    }
   }
 
   if (typeof release.githubDownloadUrl === 'string' && release.githubDownloadUrl.startsWith('https://')) {
