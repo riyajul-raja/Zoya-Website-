@@ -1,6 +1,6 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "zoyalive",
+  "name": "zoya",
   "main": "server/worker/index.ts",
   "compatibility_date": "2026-12-09",
   "workers_dev": true,
@@ -13,9 +13,17 @@
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*", "/api"]
   },
+  "vars": {
+    "ZOYA_ENVIRONMENT": "production",
+    "FIREBASE_PROJECT_ID": "zoya-updates",
+    "FIRESTORE_DATABASE_ID": "(default)",
+    "FCM_RELEASE_TOPIC": "zoya_releases",
+    "GITHUB_RELEASES_OWNER": "riyajul-raja",
+    "GITHUB_RELEASES_REPO": "Zoya-Releases"
+  },
   "env": {
     "staging": {
-      "name": "ai",
+      "name": "zoya-staging",
       "workers_dev": true,
       "observability": {
         "enabled": true
@@ -27,7 +35,7 @@
         "run_worker_first": ["/api/*", "/api"]
       },
       "vars": {
-        "PUBLIC_SITE_URL": "https://ai.zoyalive.workers.dev",
+        "PUBLIC_SITE_URL": "https://zoya-staging.zoyalive.workers.dev",
         "ZOYA_ENVIRONMENT": "staging",
         "FIREBASE_PROJECT_ID": "zoya-updates-staging",
         "FIRESTORE_DATABASE_ID": "(default)",
