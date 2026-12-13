@@ -39,15 +39,15 @@ export const TermsModal: React.FC<TermsModalProps> = ({ isOpen, onClose }) => {
       aria-labelledby="terms-modal-title"
     >
       <div
-        className="relative w-full max-w-2xl max-h-[90dvh] bg-white/95 backdrop-blur-xl border border-pink-200 rounded-3xl p-5 sm:p-8 overflow-y-auto text-left shadow-2xl"
+        className="relative w-full max-w-2xl max-h-[90dvh] bg-white/95 backdrop-blur-xl border border-pink-200 rounded-2xl sm:rounded-3xl p-4 sm:p-8 overflow-y-auto text-left shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between pb-4 border-b border-pink-100">
-          <div className="flex items-center gap-3">
+        <div className="flex items-center justify-between gap-3 pb-4 border-b border-pink-100">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <ZoyaLogo size="sm" showText={false} />
-            <div>
-              <h3 id="terms-modal-title" className="text-base sm:text-lg font-bold text-zinc-900">
-                Zoyalive Terms of Service
+            <div className="min-w-0">
+              <h3 id="terms-modal-title" className="text-base sm:text-lg font-bold text-zinc-900 break-words">
+                Zoya Voice Assistant Terms of Service
               </h3>
               <p className="text-xs text-zinc-500">Official Website &amp; Account Portal</p>
             </div>
@@ -55,7 +55,7 @@ export const TermsModal: React.FC<TermsModalProps> = ({ isOpen, onClose }) => {
           <button
             type="button"
             onClick={onClose}
-            className="p-2 min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-500 hover:text-pink-600 hover:bg-pink-50 transition-colors focus-visible:outline-pink-600 cursor-pointer"
+            className="p-2 min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-500 hover:text-pink-600 hover:bg-pink-50 transition-colors focus-visible:outline-pink-600 cursor-pointer shrink-0"
             aria-label="Close terms of service"
           >
             <X className="w-5 h-5" aria-hidden="true" />
@@ -69,7 +69,7 @@ export const TermsModal: React.FC<TermsModalProps> = ({ isOpen, onClose }) => {
               <span>1. Account Sign-In &amp; Identity</span>
             </h4>
             <p>
-              Zoyalive uses official Google OAuth 2.0 authentication to verify your account identity. We store only your verified Google account identifier, display name, verified email address, and profile image to operate your Zoyalive Account Dashboard and display your authorized license status.
+              Zoya Voice Assistant uses official Google OAuth 2.0 authentication to verify your account identity. We store only your verified Google account identifier, display name, verified email address, and profile image to operate your Zoya Voice Assistant Account Dashboard and display your authorized license status.
             </p>
           </div>
 
@@ -79,7 +79,7 @@ export const TermsModal: React.FC<TermsModalProps> = ({ isOpen, onClose }) => {
               <span>2. Official APK &amp; License Usage</span>
             </h4>
             <p>
-              Official Zoya AI Android releases are distributed directly through Zoyalive. Lifetime licenses are intended for personal use under the one-device binding policy and must not be resold, redistributed, or tampered with.
+              Official Zoya AI Android releases are distributed directly through Zoya Voice Assistant. Lifetime licenses are intended for personal use under the one-device binding policy and must not be resold, redistributed, or tampered with.
             </p>
           </div>
 

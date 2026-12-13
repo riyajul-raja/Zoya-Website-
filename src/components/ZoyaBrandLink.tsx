@@ -181,7 +181,7 @@ export const ZoyaBrandLink: React.FC<ZoyaBrandLinkProps> = ({
         e.preventDefault();
         return false;
       }}
-      className={`group relative flex items-center whitespace-nowrap shrink-0 rounded-md focus-visible:outline-pink-600 py-1 select-none transition-transform duration-150 cursor-pointer ${
+      className={`group relative flex items-center min-w-0 max-w-full sm:shrink-0 sm:whitespace-nowrap rounded-md focus-visible:outline-pink-600 py-1 select-none transition-transform duration-150 cursor-pointer ${
         isPressing ? 'scale-[0.98]' : ''
       } ${className}`}
       style={{
@@ -189,8 +189,8 @@ export const ZoyaBrandLink: React.FC<ZoyaBrandLinkProps> = ({
         WebkitUserSelect: 'none',
         userSelect: 'none',
       }}
-      aria-label="Zoyalive – Zoya AI Home"
-      title="Zoyalive – Zoya AI"
+      aria-label="Zoya Voice Assistant – Home"
+      title="Zoya Voice Assistant"
     >
       <ZoyaLogo size={size} showText={showText} />
 

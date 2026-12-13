@@ -79,7 +79,7 @@ export const InstallationGuide: React.FC = () => {
       ref={sectionRef}
       id="installation"
       aria-label="Installation Instructions"
-      className="relative py-12 sm:py-20 overflow-hidden"
+      className="relative section-py overflow-hidden"
     >
       {/* Dynamic Section Atmospheric Blending */}
       <div
@@ -92,16 +92,16 @@ export const InstallationGuide: React.FC = () => {
       />
 
       <motion.div
-        className="max-w-6xl mx-auto px-3 sm:px-6 lg:px-8"
+        className="max-w-6xl xl:max-w-7xl mx-auto px-3 sm:px-6 lg:px-8"
         style={
           shouldReduceMotion
             ? undefined
             : { y: storyY, scale: storyScale, opacity: storyOpacity }
         }
       >
-        <div className="max-w-2xl mx-auto text-center mb-10 sm:mb-12">
+        <div className="max-w-2xl mx-auto text-center mb-8 sm:mb-12">
           <motion.div
-            className="text-xs font-semibold text-pink-600 mb-2"
+            className="text-xs sm:text-[13px] font-semibold text-pink-600 mb-2"
             initial={shouldReduceMotion ? false : { opacity: 0, y: 10 }}
             whileInView={{ opacity: 1, y: 0 }}
             viewport={{ once: false, amount: 0.2 }}
@@ -113,7 +113,7 @@ export const InstallationGuide: React.FC = () => {
             Watch First · Setup Guide
           </motion.div>
           <motion.h2
-            className="text-2xl sm:text-3xl lg:text-4xl font-bold text-zinc-900 tracking-tight text-balance"
+            className="text-fluid-h2 font-bold text-zinc-900 tracking-tight text-balance"
             variants={headingContainerVariants}
             initial={shouldReduceMotion ? false : 'hidden'}
             whileInView="visible"
@@ -164,7 +164,7 @@ export const InstallationGuide: React.FC = () => {
                   <div className="inline-flex items-center gap-2 px-3 py-1 rounded-xl bg-white/85 backdrop-blur-md border border-pink-200/75 shadow-2xs">
                     <ZoyaLogo size="xs" showText={false} />
                     <span className="text-xs font-semibold text-zinc-800">
-                      Zoyalive · Official Setup Guide
+                      Zoya Voice Assistant · Official Setup Guide
                     </span>
                   </div>
                   <span className="px-2.5 py-1 rounded-lg bg-white/80 border border-pink-200/70 text-[11px] font-mono font-medium text-pink-700">
@@ -200,11 +200,11 @@ export const InstallationGuide: React.FC = () => {
         </motion.div>
 
         {/* 4-Step Ordered Grid */}
-        <ol className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5 list-none p-0">
+        <ol className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-5 xl:gap-6 list-none p-0">
           {steps.map((step, index) => (
             <motion.li
               key={step.number}
-              className="glass-card rounded-2xl p-4 sm:p-6 text-left min-w-0 max-w-full"
+              className="glass-card rounded-2xl p-4 sm:p-5 lg:p-6 text-left min-w-0 max-w-full"
               initial={shouldReduceMotion ? false : { opacity: 0, y: 22 }}
               whileInView={{ opacity: 1, y: 0 }}
               viewport={{ once: false, amount: 0.15 }}
@@ -214,15 +214,15 @@ export const InstallationGuide: React.FC = () => {
                 ease: CUBIC_EASE,
               }}
             >
-              <span className="inline-block text-sm font-mono font-bold text-pink-600 tabular-nums mb-2.5 sm:mb-3">
+              <span className="inline-block text-sm font-mono font-bold text-pink-600 tabular-nums mb-2 sm:mb-3">
                 {step.number}.
               </span>
 
-              <h3 className="text-sm sm:text-base font-bold text-zinc-900 mb-1.5 sm:mb-2 tracking-tight break-words">
+              <h3 className="text-[15px] sm:text-base lg:text-[17px] font-bold text-zinc-900 mb-1.5 sm:mb-2 tracking-tight break-words">
                 {step.title}
               </h3>
 
-              <p className="text-xs sm:text-sm text-zinc-600 leading-relaxed break-words">
+              <p className="text-[13px] sm:text-sm text-zinc-600 leading-relaxed break-words">
                 {step.desc}
               </p>
             </motion.li>
@@ -231,7 +231,7 @@ export const InstallationGuide: React.FC = () => {
 
         {/* Subtle Android Security Note */}
         <motion.div
-          className="mt-6 glass-card rounded-2xl p-5 sm:p-6 flex flex-col sm:flex-row items-start gap-3.5"
+          className="mt-5 sm:mt-6 glass-card rounded-2xl p-4 sm:p-6 flex flex-col sm:flex-row items-start gap-3 sm:gap-3.5 min-w-0"
           initial={shouldReduceMotion ? false : { opacity: 0, y: 18 }}
           whileInView={{ opacity: 1, y: 0 }}
           viewport={{ once: false, amount: 0.15 }}
@@ -244,11 +244,11 @@ export const InstallationGuide: React.FC = () => {
           <div className="w-8 h-8 rounded-xl bg-pink-50 border border-pink-200/70 flex items-center justify-center text-pink-600 shrink-0">
             <Info className="w-4 h-4" aria-hidden="true" />
           </div>
-          <div className="text-left text-xs sm:text-sm leading-relaxed">
+          <div className="text-left text-[13px] sm:text-sm leading-relaxed min-w-0">
             <h4 className="font-bold text-zinc-900 mb-0.5">
               Note on Direct APK Installation
             </h4>
-            <p className="text-zinc-600">
+            <p className="text-zinc-600 break-words">
               Because Zoya is distributed directly from its official website outside the Google Play Store, Android may show a standard prompt (such as <em>&quot;Install unknown apps&quot;</em>). This is normal for directly installed Android packages.
             </p>
           </div>

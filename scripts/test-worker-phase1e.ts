@@ -543,6 +543,43 @@ function createInMemoryGitHubAdapter(): {
         'https://release-assets.githubusercontent.com/'
       );
     },
+    async openAssetDownloadStream(input) {
+      let bytes: Uint8Array | undefined;
+      if (input.githubAssetId) {
+        bytes = assetBlobs.get(input.githubAssetId);
+      }
+      if (!bytes && input.githubDownloadUrl) {
+        for (const r of releases.values()) {
+          const matched = r.assets.find((a) => a.browser_download_url === input.githubDownloadUrl);
+          if (matched) {
+            bytes = assetBlobs.get(matched.id);
+            break;
+          }
+        }
+      }
+      if (!bytes) {
+        throw new Error('Mock GitHub asset not found');
+      }
+      const stream =
+        input.method === 'HEAD'
+          ? null
+          : new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new Uint8Array(bytes!));
+                controller.close();
+              },
+            });
+      return {
+        status: 200,
+        body: stream,
+        contentLength: String(bytes.byteLength),
+        contentRange: null,
+        acceptRanges: 'bytes',
+        etag: null,
+        contentType: 'application/vnd.android.package-archive',
+        resolvedUrl: input.githubDownloadUrl || 'https://release-assets.githubusercontent.com/mock.apk',
+      };
+    },
   };
 
   return {
@@ -599,7 +636,7 @@ async function runTests() {
   const sessionSecret = 'zoya_phase1e_user_session_secret_32bytes_min';
 
   const env: WorkerEnv = {
-    PUBLIC_SITE_URL: 'https://zoyalive.vercel.app',
+    PUBLIC_SITE_URL: 'https://zoya.voicehq.workers.dev',
     ZOYA_ADMIN_PIN: adminPin,
     ADMIN_JWT_SECRET: adminJwtSecret,
     ADMIN_PASSWORD: legacyAdminPass,
@@ -746,7 +783,7 @@ async function runTests() {
   {
     // Missing secret fail-closed
     const failClosedRes = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/login', {
+      new Request('https://zoya.voicehq.workers.dev/api/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin: adminPin }),
@@ -761,7 +798,7 @@ async function runTests() {
 
     // Invalid PIN -> 401
     const badPinRes = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/login', {
+      new Request('https://zoya.voicehq.workers.dev/api/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '10.1.0.1' },
         body: JSON.stringify({ pin: '000000' }),
@@ -774,11 +811,11 @@ async function runTests() {
 
     // Valid PIN -> 200 + HS256 JWT + SameSite=Strict cookie + no wildcard CORS
     const goodPinRes = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/login', {
+      new Request('https://zoya.voicehq.workers.dev/api/admin/login', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Origin: 'https://zoyalive.vercel.app',
+          Origin: 'https://zoya.voicehq.workers.dev',
           'cf-connecting-ip': '10.1.0.1',
         },
         body: JSON.stringify({ pin: adminPin }),
@@ -788,7 +825,7 @@ async function runTests() {
       { firestore: adapter, nowMsFn: () => fakeNowMs }
     );
     assert.equal(goodPinRes.status, 200);
-    assert.equal(goodPinRes.headers.get('access-control-allow-origin'), 'https://zoyalive.vercel.app');
+    assert.equal(goodPinRes.headers.get('access-control-allow-origin'), 'https://zoya.voicehq.workers.dev');
     assert.equal(goodPinRes.headers.get('x-frame-options'), 'DENY');
     const setCookie = goodPinRes.headers.get('set-cookie') || '';
     assert.equal(setCookie.includes('zoya_admin_token='), true);
@@ -804,7 +841,7 @@ async function runTests() {
 
     // Legacy password fallback
     const legacyLoginRes = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/login', {
+      new Request('https://zoya.voicehq.workers.dev/api/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '10.1.0.2' },
         body: JSON.stringify({ email: 'riyajulansari113b@gmail.com', password: legacyAdminPass }),
@@ -817,7 +854,7 @@ async function runTests() {
 
     // Session endpoint unauthenticated & cookie-authenticated
     const unauthSession = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/session'),
+      new Request('https://zoya.voicehq.workers.dev/api/admin/session'),
       env,
       mockCtx,
       { firestore: adapter, nowMsFn: () => fakeNowMs }
@@ -825,7 +862,7 @@ async function runTests() {
     assert.equal(((await unauthSession.json()) as any).authenticated, false);
 
     const authSession = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/session', {
+      new Request('https://zoya.voicehq.workers.dev/api/admin/session', {
         headers: { Cookie: adminCookiePair },
       }),
       env,
@@ -838,7 +875,7 @@ async function runTests() {
 
     // Cross-origin cookie CSRF block on mutating admin route
     const csrfBlockedRes = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/licenses', {
+      new Request('https://zoya.voicehq.workers.dev/api/admin/licenses', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -856,7 +893,7 @@ async function runTests() {
 
     // Cross-origin logout CSRF block & valid same-origin logout
     const badLogout = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/logout', {
+      new Request('https://zoya.voicehq.workers.dev/api/admin/logout', {
         method: 'POST',
         headers: { Origin: 'https://evil-attacker.example' },
       }),
@@ -867,9 +904,9 @@ async function runTests() {
     assert.equal(badLogout.status, 403);
 
     const goodLogout = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/logout', {
+      new Request('https://zoya.voicehq.workers.dev/api/admin/logout', {
         method: 'POST',
-        headers: { Origin: 'https://zoyalive.vercel.app' },
+        headers: { Origin: 'https://zoya.voicehq.workers.dev' },
       }),
       env,
       mockCtx,
@@ -881,7 +918,7 @@ async function runTests() {
     // Rate limiting on /api/admin/login (10/min)
     for (let i = 0; i < 10; i++) {
       await handleWorkerApiRequest(
-        new Request('https://zoyalive.vercel.app/api/admin/login', {
+        new Request('https://zoya.voicehq.workers.dev/api/admin/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '10.9.9.9' },
           body: JSON.stringify({ pin: '111111' }),
@@ -892,7 +929,7 @@ async function runTests() {
       );
     }
     const rateLimited = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/login', {
+      new Request('https://zoya.voicehq.workers.dev/api/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '10.9.9.9' },
         body: JSON.stringify({ pin: adminPin }),
@@ -969,7 +1006,7 @@ async function runTests() {
     ) => {
       const fullSha = crypto.createHash('sha256').update(apkBytes).digest('hex');
       const res = await handleWorkerApiRequest(
-        new Request('https://zoyalive.vercel.app/api/admin/upload?phase=github-stream', {
+        new Request('https://zoya.voicehq.workers.dev/api/admin/upload?phase=github-stream', {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${adminToken}`,
@@ -994,9 +1031,9 @@ async function runTests() {
       return { res, fullSha };
     };
 
-    // Legacy v1.0.2 stored ONLY in Firestore apk_chunks -> Worker fails safely (410) with legacy Vercel URL instead of crashing
+    // Legacy v1.0.2 stored ONLY in Firestore apk_chunks -> Worker fails safely (410) without legacy external fallback
     const legacyGetRes = await handleWorkerApiRequest(
-      new Request(`https://zoyalive.vercel.app/api/releases/download?id=${v102Id}`),
+      new Request(`https://zoya.voicehq.workers.dev/api/releases/download?id=${v102Id}`),
       env,
       mockCtx,
       { firestore: adapter, nowMsFn: () => fakeNowMs }
@@ -1004,15 +1041,14 @@ async function runTests() {
     assert.equal(legacyGetRes.status, 410);
     const legacyJson = (await legacyGetRes.json()) as any;
     assert.equal(legacyJson.code, 'LEGACY_FIRESTORE_CHUNK_DOWNLOAD_UNSUPPORTED_ON_WORKER');
-    assert.equal(
-      legacyJson.legacyDownloadUrl,
-      `https://zoyalive.vercel.app/api/releases/download?id=${v102Id}`
-    );
+    assert.equal(legacyJson.legacyDownloadUrl, undefined);
+    assert.equal(JSON.stringify(legacyJson).includes('https://'), false);
+    assert.equal(JSON.stringify(legacyJson).includes('http://'), false);
 
     // Legacy Firestore chunk upload phases are explicitly disabled on Cloudflare Worker (410)
     const legacyChunkRes = await handleWorkerApiRequest(
       new Request(
-        'https://zoyalive.vercel.app/api/admin/upload?phase=chunk&storageKey=old&index=0&totalChunks=1',
+        'https://zoya.voicehq.workers.dev/api/admin/upload?phase=chunk&storageKey=old&index=0&totalChunks=1',
         {
           method: 'POST',
           headers: { Authorization: `Bearer ${adminToken}` },
@@ -1028,7 +1064,7 @@ async function runTests() {
 
     // Capabilities probe advertises zero-copy GitHub streaming mode
     const capsRes = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/upload?phase=capabilities', {
+      new Request('https://zoya.voicehq.workers.dev/api/admin/upload?phase=capabilities', {
         headers: { Authorization: `Bearer ${adminToken}` },
       }),
       env,
@@ -1067,7 +1103,7 @@ async function runTests() {
 
     // Draft download must return 404 before publish
     const draftDlRes = await handleWorkerApiRequest(
-      new Request(`https://zoyalive.vercel.app/api/releases/download?id=${v103DraftId}`),
+      new Request(`https://zoya.voicehq.workers.dev/api/releases/download?id=${v103DraftId}`),
       env,
       mockCtx,
       { firestore: adapter, githubAdapter: githubMock.adapter, nowMsFn: () => fakeNowMs }
@@ -1108,7 +1144,7 @@ async function runTests() {
     // -------------------------------------------------------------------------
     // Register two FCM devices
     const regHealthy = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/devices/register', {
+      new Request('https://zoya.voicehq.workers.dev/api/devices/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1125,7 +1161,7 @@ async function runTests() {
     assert.equal(regHealthy.status, 200);
 
     await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/devices/register', {
+      new Request('https://zoya.voicehq.workers.dev/api/devices/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: staleFcmToken }),
@@ -1137,7 +1173,7 @@ async function runTests() {
 
     // GitHub read-only check endpoints (pass + unconfigured fail + secret redaction)
     const ghUnauth = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/github-test'),
+      new Request('https://zoya.voicehq.workers.dev/api/admin/github-test'),
       env,
       mockCtx,
       { firestore: adapter, fetchFn: mockFetchFn, nowMsFn: () => fakeNowMs }
@@ -1150,7 +1186,7 @@ async function runTests() {
       '/api/admin/releases?action=github-test',
     ]) {
       const ghRes = await handleWorkerApiRequest(
-        new Request(`https://zoyalive.vercel.app${ghPath}`, {
+        new Request(`https://zoya.voicehq.workers.dev${ghPath}`, {
           headers: { Authorization: `Bearer ${adminToken}` },
         }),
         env,
@@ -1169,7 +1205,7 @@ async function runTests() {
     // Happy-path GitHub Draft Release publish v1.0.3 + topic-first FCM release push
     sentFcmCalls.length = 0;
     const pubRes = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/publish', {
+      new Request('https://zoya.voicehq.workers.dev/api/admin/publish', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${adminToken}`,
@@ -1208,7 +1244,7 @@ async function runTests() {
 
     // Public endpoints reflect v1.0.3 cleanly and strip internal GitHub/storage keys
     const latestRes = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/releases/latest'),
+      new Request('https://zoya.voicehq.workers.dev/api/releases/latest'),
       env,
       mockCtx,
       { firestore: adapter, nowMsFn: () => fakeNowMs }
@@ -1223,7 +1259,7 @@ async function runTests() {
     assert.equal(latestJson.release.storageKey, undefined);
 
     const manifestRes = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/releases/manifest'),
+      new Request('https://zoya.voicehq.workers.dev/api/releases/manifest'),
       env,
       mockCtx,
       { firestore: adapter, nowMsFn: () => fakeNowMs }
@@ -1232,17 +1268,27 @@ async function runTests() {
     const manifestJson = (await manifestRes.json()) as any;
     assert.equal(manifestJson.latestRelease.versionCode, 103);
 
-    // GitHub CDN 302 redirect on /api/releases/download?id=...
+    // GitHub Releases streamed APK download on /api/releases/download?id=...
     const v103DlRes = await handleWorkerApiRequest(
-      new Request(`https://zoyalive.vercel.app/api/releases/download?id=${v103DraftId}`),
+      new Request(`https://zoya.voicehq.workers.dev/api/releases/download?id=${v103DraftId}`),
       env,
       mockCtx,
       { firestore: adapter, githubAdapter: githubMock.adapter, nowMsFn: () => fakeNowMs }
     );
-    assert.equal(v103DlRes.status, 302);
+    assert.equal(v103DlRes.status, 200);
+    assert.equal(v103DlRes.headers.get('content-type'), 'application/vnd.android.package-archive');
     assert.equal(
-      v103DlRes.headers.get('location'),
-      'https://release-assets.githubusercontent.com/riyajul-raja/Zoya-Releases/releases/download/v1.0.3-b103/zoya-assistant-1.0.3.apk'
+      v103DlRes.headers.get('content-disposition'),
+      'attachment; filename="zoya-assistant-1.0.3.apk"'
+    );
+    assert.equal(v103DlRes.headers.get('content-length'), String(v103Apk.byteLength));
+    assert.equal(v103DlRes.headers.get('x-release-id'), v103DraftId);
+    assert.equal(v103DlRes.headers.get('x-release-sha256'), fullSha256);
+    const downloadedBytes = new Uint8Array(await v103DlRes.arrayBuffer());
+    assert.equal(downloadedBytes.byteLength, v103Apk.byteLength);
+    assert.equal(
+      crypto.createHash('sha256').update(downloadedBytes).digest('hex'),
+      fullSha256
     );
 
     // Reverse compensation test: GitHub stream upload v1.0.4 + Firestore commit failure -> revertGitHubReleaseToDraft + lock released
@@ -1265,7 +1311,7 @@ async function runTests() {
 
     setBlockPublishSave(true, v104DraftId);
     const compPubRes = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/publish', {
+      new Request('https://zoya.voicehq.workers.dev/api/admin/publish', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${adminToken}`,
@@ -1293,7 +1339,7 @@ async function runTests() {
 
     // Admin releases list + delete draft cleans up unpublished GitHub Draft Release
     const listAdminRel = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/releases', {
+      new Request('https://zoya.voicehq.workers.dev/api/admin/releases', {
         headers: { Authorization: `Bearer ${adminToken}` },
       }),
       env,
@@ -1306,7 +1352,7 @@ async function runTests() {
     assert.equal(listAdminJson.releases.length, 3);
 
     const del104 = await handleWorkerApiRequest(
-      new Request(`https://zoyalive.vercel.app/api/admin/releases/${v104DraftId}`, {
+      new Request(`https://zoya.voicehq.workers.dev/api/admin/releases/${v104DraftId}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${adminToken}` },
       }),
@@ -1326,7 +1372,7 @@ async function runTests() {
   // -------------------------------------------------------------------------
   {
     const badNotify = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/notify', {
+      new Request('https://zoya.voicehq.workers.dev/api/admin/notify', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${adminToken}`,
@@ -1341,7 +1387,7 @@ async function runTests() {
     assert.equal(badNotify.status, 400);
 
     const goodNotify = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/admin/notify', {
+      new Request('https://zoya.voicehq.workers.dev/admin/notify', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${adminToken}`,
@@ -1359,7 +1405,7 @@ async function runTests() {
 
     // Duplicate send within 60s via ?action=notify alias -> 409 Conflict
     const dupNotify = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/releases?action=notify', {
+      new Request('https://zoya.voicehq.workers.dev/api/admin/releases?action=notify', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${adminToken}`,
@@ -1382,7 +1428,7 @@ async function runTests() {
   {
     // 6a. Create owner license for riyajulansari113b@gmail.com
     const createRes = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/licenses', {
+      new Request('https://zoya.voicehq.workers.dev/api/admin/licenses', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${adminToken}`,
@@ -1406,7 +1452,7 @@ async function runTests() {
 
     // Reveal key strictly requires POST (GET is rejected with 405)
     const getRevealRes = await handleWorkerApiRequest(
-      new Request(`https://zoyalive.vercel.app/api/admin/licenses/${ownerLicId}/key`, {
+      new Request(`https://zoya.voicehq.workers.dev/api/admin/licenses/${ownerLicId}/key`, {
         method: 'GET',
         headers: { Authorization: `Bearer ${adminToken}` },
       }),
@@ -1417,7 +1463,7 @@ async function runTests() {
     assert.equal(getRevealRes.status, 405);
 
     const revealRes = await handleWorkerApiRequest(
-      new Request(`https://zoyalive.vercel.app/api/admin/licenses/${ownerLicId}/key`, {
+      new Request(`https://zoya.voicehq.workers.dev/api/admin/licenses/${ownerLicId}/key`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${adminToken}` },
       }),
@@ -1430,7 +1476,7 @@ async function runTests() {
 
     // Reject FCM token registration before activation
     const preActFcm = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/licenses/fcm/register', {
+      new Request('https://zoya.voicehq.workers.dev/api/licenses/fcm/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1448,7 +1494,7 @@ async function runTests() {
 
     // Activate license on Realme P1 5G (RMX3870)
     const actRes = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/licenses/activate', {
+      new Request('https://zoya.voicehq.workers.dev/api/licenses/activate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1469,7 +1515,7 @@ async function runTests() {
 
     // Register device FCM token on active bound device
     const regFcmRes = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/licenses/fcm/register', {
+      new Request('https://zoya.voicehq.workers.dev/api/licenses/fcm/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1487,7 +1533,7 @@ async function runTests() {
 
     // List licenses must strip deviceFcmToken
     const adminListRes = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/admin/licenses', {
+      new Request('https://zoya.voicehq.workers.dev/api/admin/licenses', {
         headers: { Authorization: `Bearer ${adminToken}` },
       }),
       env,
@@ -1530,12 +1576,12 @@ async function runTests() {
 
     sentLicenseFcmEvents.length = 0;
     const userUnbindRes = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/account/license/unbind', {
+      new Request('https://zoya.voicehq.workers.dev/api/account/license/unbind', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Cookie: `${USER_SESSION_COOKIE_NAME}=${signedUserCookie}`,
-          Origin: 'https://zoyalive.vercel.app',
+          Origin: 'https://zoya.voicehq.workers.dev',
         },
         body: JSON.stringify({ licenseId: ownerLicId }),
       }),
@@ -1556,7 +1602,7 @@ async function runTests() {
 
     // 6c. Admin restore_device restores verified canonical owner Realme P1 5G binding
     const restoreRes = await handleWorkerApiRequest(
-      new Request(`https://zoyalive.vercel.app/api/admin/licenses/${ownerLicId}`, {
+      new Request(`https://zoya.voicehq.workers.dev/api/admin/licenses/${ownerLicId}`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${adminToken}`,
@@ -1580,7 +1626,7 @@ async function runTests() {
 
     // Re-register FCM token -> then Admin Rebind -> triggers license_unbound with initiatedBy='admin' & does NOT set user cooldown
     await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/licenses/fcm/register', {
+      new Request('https://zoya.voicehq.workers.dev/api/licenses/fcm/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1596,7 +1642,7 @@ async function runTests() {
 
     sentLicenseFcmEvents.length = 0;
     const adminRebindRes = await handleWorkerApiRequest(
-      new Request(`https://zoyalive.vercel.app/api/admin/licenses/${ownerLicId}`, {
+      new Request(`https://zoya.voicehq.workers.dev/api/admin/licenses/${ownerLicId}`, {
         method: 'PATCH',
         headers: {
           Authorization: `Bearer ${adminToken}`,
@@ -1622,7 +1668,7 @@ async function runTests() {
 
     // Activate on new phone -> register FCM -> Admin Revoke -> triggers license_revoked push
     await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/licenses/activate', {
+      new Request('https://zoya.voicehq.workers.dev/api/licenses/activate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1638,7 +1684,7 @@ async function runTests() {
       { firestore: adapter, nowMsFn: () => fakeNowMs }
     );
     await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/licenses/fcm/register', {
+      new Request('https://zoya.voicehq.workers.dev/api/licenses/fcm/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1654,7 +1700,7 @@ async function runTests() {
 
     sentLicenseFcmEvents.length = 0;
     const revokeRes = await handleWorkerApiRequest(
-      new Request(`https://zoyalive.vercel.app/api/admin/licenses/${ownerLicId}`, {
+      new Request(`https://zoya.voicehq.workers.dev/api/admin/licenses/${ownerLicId}`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${adminToken}`,
@@ -1682,7 +1728,7 @@ async function runTests() {
 
     // Subsequent FCM registration on revoked license -> 403 LICENSE_REVOKED
     const revokedFcm = await handleWorkerApiRequest(
-      new Request('https://zoyalive.vercel.app/api/licenses/fcm/register', {
+      new Request('https://zoya.voicehq.workers.dev/api/licenses/fcm/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

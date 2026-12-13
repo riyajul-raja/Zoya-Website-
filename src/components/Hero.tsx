@@ -132,7 +132,7 @@ export const Hero: React.FC<HeroProps> = ({
       ref={sectionRef}
       id="hero"
       aria-label="Zoya AI Assistant Overview"
-      className="relative overflow-hidden pt-20 pb-10 sm:pt-32 sm:pb-16 lg:pt-36 lg:pb-20"
+      className="relative overflow-hidden pt-22 pb-10 sm:pt-30 sm:pb-16 lg:pt-36 lg:pb-20"
     >
       {/* Subtle Animated Ambient Gradient Glow */}
       <div
@@ -147,7 +147,7 @@ export const Hero: React.FC<HeroProps> = ({
       />
 
       <motion.div
-        className="relative max-w-5xl mx-auto px-3 sm:px-6 lg:px-8"
+        className="relative max-w-5xl xl:max-w-6xl mx-auto px-3 sm:px-6 lg:px-8"
         style={
           shouldReduceMotion
             ? undefined
@@ -157,7 +157,7 @@ export const Hero: React.FC<HeroProps> = ({
         <motion.div
           onPointerMove={handlePanelPointerMove}
           onPointerLeave={handlePanelPointerLeave}
-          className="glass-panel rounded-2xl sm:rounded-3xl px-4 py-8 sm:px-10 sm:py-14 md:py-18 text-center flex flex-col items-center"
+          className="glass-panel rounded-2xl sm:rounded-3xl px-4 py-7 sm:px-10 sm:py-14 md:py-16 lg:py-18 text-center flex flex-col items-center"
           initial={shouldReduceMotion ? false : { opacity: 0, y: 18, scale: 0.985 }}
           whileInView={{ opacity: 1, y: 0, scale: 1 }}
           viewport={{ once: false, amount: 0.15 }}
@@ -196,7 +196,7 @@ export const Hero: React.FC<HeroProps> = ({
               <ZoyaLogo size="lg" showText={false} />
             </motion.div>
             <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-semibold tracking-wide text-zinc-500 tabular-nums">
-              <span className="text-pink-600">Zoyalive</span>
+              <span className="text-pink-600">Zoya Voice Assistant</span>
               <span aria-hidden="true" className="text-pink-300">·</span>
               <span className="text-zinc-600">Android Edition</span>
             </div>
@@ -204,7 +204,7 @@ export const Hero: React.FC<HeroProps> = ({
 
           {/* Exact Headline line-by-line / word-by-word staggered reveal */}
           <motion.h1
-            className="text-2xl sm:text-4xl lg:text-5xl font-extrabold tracking-tight text-zinc-900 leading-tight sm:leading-tight max-w-2xl text-balance"
+            className="text-fluid-hero font-extrabold tracking-tight text-zinc-900 max-w-2xl xl:max-w-3xl text-balance break-words"
             variants={headlineContainerVariants}
             initial={shouldReduceMotion ? false : 'hidden'}
             whileInView="visible"
@@ -225,7 +225,7 @@ export const Hero: React.FC<HeroProps> = ({
 
           {/* Exact Description */}
           <motion.p
-            className="mt-3.5 sm:mt-5 text-sm sm:text-base lg:text-lg text-zinc-600 max-w-xl leading-relaxed text-balance"
+            className="mt-3.5 sm:mt-5 text-fluid-lead text-zinc-600 max-w-xl xl:max-w-2xl text-balance"
             initial={shouldReduceMotion ? false : { opacity: 0, y: 12 }}
             whileInView={{ opacity: 1, y: 0 }}
             viewport={{ once: false, amount: 0.2 }}
@@ -254,7 +254,7 @@ export const Hero: React.FC<HeroProps> = ({
               <button
                 type="button"
                 onClick={handleScrollToDownloads}
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-3 min-h-[48px] rounded-xl font-semibold text-white bg-pink-600 hover:bg-pink-700 active:bg-pink-800 transition-colors duration-150 shadow-sm cursor-pointer text-sm sm:text-base whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pink-600"
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 sm:px-6 py-3 min-h-[48px] rounded-xl font-semibold text-white bg-pink-600 hover:bg-pink-700 active:bg-pink-800 transition-colors duration-150 shadow-sm cursor-pointer text-fluid-cta whitespace-normal sm:whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pink-600"
               >
                 <ArrowDown className="w-4 h-4 text-white shrink-0" aria-hidden="true" />
                 <span>Explore Downloads</span>
@@ -265,7 +265,7 @@ export const Hero: React.FC<HeroProps> = ({
               <button
                 type="button"
                 onClick={handleScrollToFeatures}
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-3 min-h-[48px] rounded-xl font-semibold text-pink-700 bg-pink-50 hover:bg-pink-100/90 active:bg-pink-200/80 border border-pink-200/80 transition-colors duration-150 shadow-xs cursor-pointer text-sm sm:text-base whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pink-600"
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 sm:px-6 py-3 min-h-[48px] rounded-xl font-semibold text-pink-700 bg-pink-50 hover:bg-pink-100/90 active:bg-pink-200/80 border border-pink-200/80 transition-colors duration-150 shadow-xs cursor-pointer text-fluid-cta whitespace-normal sm:whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pink-600"
               >
                 <Sparkles className="w-4 h-4 text-pink-600 shrink-0" aria-hidden="true" />
                 <span>Explore Features</span>

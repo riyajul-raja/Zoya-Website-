@@ -73,6 +73,8 @@ export interface GitHubStreamUploadInput {
   sha256: string;
   versionNameHint: string;
   versionCodeHint: number;
+  expectedVersionName?: string;
+  allowEqualVersion?: boolean;
   releaseNotes?: string;
   bodyStream: ReadableStream<Uint8Array>;
   latestPublishedVersionCode?: number;
@@ -88,6 +90,7 @@ export interface GitHubStreamUploadResult {
   githubDownloadUrl: string;
   verifiedSize: number;
   totalBytesReadForInspection: number;
+  serverSha256Verified: boolean;
 }
 
 export interface GitHubDraftAssetVerificationResult {
@@ -98,6 +101,24 @@ export interface GitHubDraftAssetVerificationResult {
   githubDownloadUrl: string;
   verifiedSize: number;
   reason?: string;
+}
+
+export interface GitHubAssetDownloadInput {
+  githubDownloadUrl?: string;
+  githubAssetId?: number;
+  method: 'GET' | 'HEAD';
+  rangeHeader?: string | null;
+}
+
+export interface GitHubAssetDownloadStreamResult {
+  status: number;
+  body: ReadableStream<Uint8Array> | null;
+  contentLength: string | null;
+  contentRange: string | null;
+  acceptRanges: string | null;
+  etag: string | null;
+  contentType: string | null;
+  resolvedUrl: string;
 }
 
 export interface GitHubReleasesAdapter {
@@ -128,6 +149,9 @@ export interface GitHubReleasesAdapter {
     githubDownloadUrl: string,
     method: 'GET' | 'HEAD'
   ): Promise<string>;
+  openAssetDownloadStream?(
+    input: GitHubAssetDownloadInput
+  ): Promise<GitHubAssetDownloadStreamResult>;
 }
 
 export interface GitHubReleasesServiceDeps {
@@ -810,17 +834,56 @@ export async function streamAndVerifyGitHubDraftApk(
     }
   }
 
-  // Zero-copy pipe to uploads.github.com
+  // Zero-copy pipe to uploads.github.com (and concurrently compute streaming SHA-256 via DigestStream when supported)
+  type DigestStreamConstructor = new (
+    algorithm: string
+  ) => WritableStream<Uint8Array> & { digest: Promise<ArrayBuffer> };
+  const DigestStreamCtor = (
+    globalThis as unknown as {
+      crypto?: { DigestStream?: DigestStreamConstructor };
+    }
+  ).crypto?.DigestStream;
+
+  let uploadStream: ReadableStream<Uint8Array> = input.bodyStream;
+  let hashPromise: Promise<string | null> = Promise.resolve(null);
+  if (typeof DigestStreamCtor === 'function') {
+    const [uploadBranch, hashBranch] = input.bodyStream.tee();
+    uploadStream = uploadBranch;
+    const digestWritable = new DigestStreamCtor('SHA-256');
+    hashPromise = hashBranch
+      .pipeTo(digestWritable)
+      .then(async () => {
+        const digestBuf = await digestWritable.digest;
+        const bytes = new Uint8Array(digestBuf);
+        let hex = '';
+        for (let i = 0; i < bytes.length; i++) {
+          hex += bytes[i].toString(16).padStart(2, '0');
+        }
+        return hex;
+      })
+      .catch(() => null);
+  }
+
   let uploaded: GitHubAssetRecord;
+  let computedSha256: string | null = null;
   if (typeof adapter.uploadReleaseAssetStream === 'function') {
-    uploaded = await adapter.uploadReleaseAssetStream({
-      releaseId: release.id,
-      assetName,
-      bodyStream: input.bodyStream,
-      contentLength: input.expectedFileSize,
-    });
+    const [uploadedRecord, shaHex] = await Promise.all([
+      adapter.uploadReleaseAssetStream({
+        releaseId: release.id,
+        assetName,
+        bodyStream: uploadStream,
+        contentLength: input.expectedFileSize,
+      }),
+      hashPromise,
+    ]);
+    uploaded = uploadedRecord;
+    computedSha256 = shaHex;
   } else {
-    const fallbackBytes = await readStreamIntoBytes(input.bodyStream);
+    const [fallbackBytes, shaHex] = await Promise.all([
+      readStreamIntoBytes(uploadStream),
+      hashPromise,
+    ]);
+    computedSha256 = shaHex;
     uploaded = await adapter.uploadReleaseAsset({
       releaseId: release.id,
       assetName,
@@ -846,7 +909,7 @@ export async function streamAndVerifyGitHubDraftApk(
     !uploaded ||
     actualState !== 'uploaded' ||
     actualSize !== input.expectedFileSize ||
-    !downloadUrl.startsWith('https://')
+    !isAllowedGitHubAssetUrl(downloadUrl)
   ) {
     await cleanupUploadedAsset();
     const isTruncated =
@@ -855,6 +918,16 @@ export async function streamAndVerifyGitHubDraftApk(
       `GitHub upload verification failed: expected state="uploaded" and exact size ${input.expectedFileSize} bytes, received state="${actualState}" and size=${actualSize}. Incomplete draft asset was automatically deleted.`,
       isTruncated ? 400 : 502,
       isTruncated ? 'GITHUB_UPLOAD_INCOMPLETE' : 'GITHUB_ASSET_VERIFICATION_FAILED'
+    );
+  }
+
+  const normalizedExpectedSha = input.sha256.trim().toLowerCase();
+  if (computedSha256 && computedSha256 !== normalizedExpectedSha) {
+    await cleanupUploadedAsset();
+    throw new GitHubReleasesError(
+      `Streamed APK SHA-256 mismatch: expected ${normalizedExpectedSha}, received ${computedSha256}. Draft asset was automatically deleted.`,
+      400,
+      'MIGRATION_CHECKSUM_MISMATCH'
     );
   }
 
@@ -953,6 +1026,19 @@ export async function streamAndVerifyGitHubDraftApk(
   }
 
   if (
+    input.expectedVersionName &&
+    apkMeta.versionName.trim() !== input.expectedVersionName.trim()
+  ) {
+    await cleanupUploadedAsset();
+    throw new GitHubReleasesError(
+      `APK manifest versionName (${apkMeta.versionName}) does not match expected release versionName (${input.expectedVersionName}). Draft asset was automatically deleted.`,
+      400,
+      'VERSION_METADATA_MISMATCH'
+    );
+  }
+
+  if (
+    !input.allowEqualVersion &&
     typeof input.latestPublishedVersionCode === 'number' &&
     input.latestPublishedVersionCode > 0 &&
     apkMeta.versionCode <= input.latestPublishedVersionCode
@@ -977,6 +1063,7 @@ export async function streamAndVerifyGitHubDraftApk(
     githubDownloadUrl: downloadUrl,
     verifiedSize: actualSize,
     totalBytesReadForInspection,
+    serverSha256Verified: Boolean(computedSha256),
   };
 }
 
@@ -1046,7 +1133,7 @@ export async function verifyGitHubDraftReleaseAssetForPublish(
   if (
     matched.state !== 'uploaded' ||
     actualSize !== params.expectedFileSize ||
-    !downloadUrl.startsWith('https://')
+    !isAllowedGitHubAssetUrl(downloadUrl)
   ) {
     return {
       valid: false,
@@ -1055,7 +1142,7 @@ export async function verifyGitHubDraftReleaseAssetForPublish(
       githubTagName: release.tag_name || '',
       githubDownloadUrl: downloadUrl,
       verifiedSize: actualSize,
-      reason: `GitHub draft asset verification failed: expected state="uploaded" and size=${params.expectedFileSize}, got state="${matched.state}" and size=${actualSize}.`,
+      reason: `GitHub draft asset verification failed: expected state="uploaded", size=${params.expectedFileSize}, and allowlisted download URL; got state="${matched.state}" and size=${actualSize}.`,
     };
   }
 
@@ -1169,6 +1256,305 @@ export async function resolveGitHubAssetRedirectUrl(
   }
 
   return cleanUrl;
+}
+
+const MAX_GITHUB_DOWNLOAD_REDIRECTS = 5;
+
+async function cancelBodyQuietly(res: Response): Promise<void> {
+  if (!res.body) return;
+  try {
+    await res.body.cancel();
+  } catch {
+    // Ignore stream cancellation errors
+  }
+}
+
+type GitHubAssetFetchOutcome =
+  | { kind: 'ok'; result: GitHubAssetDownloadStreamResult }
+  | { kind: 'not_found' };
+
+async function fetchGitHubAssetWithRedirects(params: {
+  initialUrl: string;
+  method: 'GET' | 'HEAD';
+  rangeHeader?: string | null;
+  token?: string;
+  useApiAuthOnFirstHop: boolean;
+  fetchFn: FetchLike;
+}): Promise<GitHubAssetFetchOutcome> {
+  let currentUrl = params.initialUrl;
+  const cleanRange =
+    typeof params.rangeHeader === 'string' && params.rangeHeader.trim()
+      ? params.rangeHeader.trim()
+      : null;
+
+  for (let hop = 0; hop <= MAX_GITHUB_DOWNLOAD_REDIRECTS; hop++) {
+    if (!isAllowedGitHubAssetUrl(currentUrl)) {
+      throw new GitHubReleasesError(
+        hop === 0
+          ? 'Invalid or non-allowlisted GitHub download URL.'
+          : 'Refused to follow GitHub redirect to a non-allowlisted host.',
+        502,
+        hop === 0 ? 'INVALID_GITHUB_DOWNLOAD_URL' : 'GITHUB_REDIRECT_HOST_BLOCKED'
+      );
+    }
+
+    const parsedCurrent = new URL(currentUrl);
+    const isGitHubApiHop =
+      hop === 0 &&
+      params.useApiAuthOnFirstHop &&
+      parsedCurrent.hostname.toLowerCase() === 'api.github.com' &&
+      Boolean(params.token);
+
+    const reqHeaders: Record<string, string> = isGitHubApiHop
+      ? buildGitHubHeaders(params.token!, {
+          Accept: 'application/octet-stream',
+        })
+      : {
+          'User-Agent': 'Zoya-Release-Downloader/1.0',
+        };
+
+    // Never forward Range to the api.github.com redirect hop; forward it to the asset/CDN host.
+    if (cleanRange && !isGitHubApiHop) {
+      reqHeaders.Range = cleanRange;
+    }
+
+    // Use GET on the api.github.com redirect hop because GitHub's asset API issues a 302
+    // to a signed CDN URL on GET with Accept: application/octet-stream.
+    const hopMethod: 'GET' | 'HEAD' = isGitHubApiHop ? 'GET' : params.method;
+
+    let res: Response;
+    try {
+      res = await params.fetchFn(currentUrl, {
+        method: hopMethod,
+        redirect: 'manual',
+        headers: reqHeaders,
+      });
+    } catch (err) {
+      throw new GitHubReleasesError(
+        redactGitHubSecrets(
+          `GitHub asset download request failed: ${err instanceof Error ? err.message : String(err)}`,
+          params.token
+        ),
+        502,
+        'GITHUB_UPSTREAM_ERROR'
+      );
+    }
+
+    if (
+      res.status === 301 ||
+      res.status === 302 ||
+      res.status === 303 ||
+      res.status === 307 ||
+      res.status === 308
+    ) {
+      const rawLocation = (res.headers.get('location') || '').trim();
+      await cancelBodyQuietly(res);
+      if (!rawLocation) {
+        throw new GitHubReleasesError(
+          'GitHub returned a redirect without a Location header.',
+          502,
+          'GITHUB_UPSTREAM_ERROR'
+        );
+      }
+
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(rawLocation, currentUrl).toString();
+      } catch {
+        throw new GitHubReleasesError(
+          'GitHub returned a malformed redirect Location URL.',
+          502,
+          'GITHUB_REDIRECT_HOST_BLOCKED'
+        );
+      }
+
+      if (!isAllowedGitHubAssetUrl(nextUrl)) {
+        throw new GitHubReleasesError(
+          'Refused to follow GitHub redirect to a non-allowlisted host.',
+          502,
+          'GITHUB_REDIRECT_HOST_BLOCKED'
+        );
+      }
+
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    if (res.status === 200 || res.status === 206) {
+      const contentLength = res.headers.get('content-length');
+      const contentRange = res.headers.get('content-range');
+      const acceptRanges = res.headers.get('accept-ranges');
+      const etag = res.headers.get('etag');
+      const contentType = res.headers.get('content-type');
+
+      if (params.method === 'HEAD') {
+        await cancelBodyQuietly(res);
+      }
+
+      return {
+        kind: 'ok',
+        result: {
+          status: res.status,
+          body: params.method === 'HEAD' ? null : res.body,
+          contentLength,
+          contentRange,
+          acceptRanges,
+          etag,
+          contentType,
+          resolvedUrl: currentUrl,
+        },
+      };
+    }
+
+    await cancelBodyQuietly(res);
+
+    if (res.status === 404) {
+      return { kind: 'not_found' };
+    }
+
+    if (res.status === 416) {
+      throw new GitHubReleasesError(
+        'Requested byte range is not satisfiable for this APK release.',
+        416,
+        'RANGE_NOT_SATISFIABLE'
+      );
+    }
+
+    if (res.status === 401 || res.status === 403) {
+      throw new GitHubReleasesError(
+        redactGitHubSecrets(
+          `GitHub rejected the release asset download request (HTTP ${res.status}).`,
+          params.token
+        ),
+        502,
+        'GITHUB_AUTH_FAILED'
+      );
+    }
+
+    throw new GitHubReleasesError(
+      redactGitHubSecrets(
+        `GitHub release asset download failed with upstream HTTP ${res.status}.`,
+        params.token
+      ),
+      res.status === 503 || res.status === 504 ? 503 : 502,
+      'GITHUB_UPSTREAM_ERROR'
+    );
+  }
+
+  throw new GitHubReleasesError(
+    'GitHub release asset download exceeded maximum redirect limit.',
+    502,
+    'GITHUB_REDIRECT_LIMIT_EXCEEDED'
+  );
+}
+
+/**
+ * Streams a GitHub Releases APK asset directly through the Worker without buffering
+ * the binary in Worker RAM. Prefers the allowlisted public `githubDownloadUrl` (zero
+ * GitHub API rate-limit cost) and falls back to authenticated GitHub Releases Asset API
+ * resolution via `githubAssetId` when needed (e.g. private repo or missing public URL).
+ */
+export async function streamGitHubReleaseAsset(
+  input: GitHubAssetDownloadInput,
+  deps: GitHubReleasesServiceDeps
+): Promise<GitHubAssetDownloadStreamResult> {
+  const cleanUrl = typeof input.githubDownloadUrl === 'string' ? input.githubDownloadUrl.trim() : '';
+  const validAssetId =
+    typeof input.githubAssetId === 'number' &&
+    Number.isInteger(input.githubAssetId) &&
+    input.githubAssetId > 0
+      ? input.githubAssetId
+      : undefined;
+
+  if (!cleanUrl && !validAssetId) {
+    throw new GitHubReleasesError(
+      'Release does not have a GitHub Releases asset configured.',
+      410,
+      'LEGACY_FIRESTORE_CHUNK_DOWNLOAD_UNSUPPORTED_ON_WORKER'
+    );
+  }
+
+  if (cleanUrl && !isAllowedGitHubAssetUrl(cleanUrl)) {
+    throw new GitHubReleasesError(
+      'Invalid or non-allowlisted GitHub download URL.',
+      502,
+      'INVALID_GITHUB_DOWNLOAD_URL'
+    );
+  }
+
+  if (deps.adapterOverride && typeof deps.adapterOverride.openAssetDownloadStream === 'function') {
+    return deps.adapterOverride.openAssetDownloadStream({
+      githubDownloadUrl: cleanUrl || undefined,
+      githubAssetId: validAssetId,
+      method: input.method,
+      rangeHeader: input.rangeHeader,
+    });
+  }
+
+  const config = getGitHubReleasesConfig(deps.env);
+  const fetchFn = deps.fetchFn ?? ((...args) => fetch(...args));
+
+  // Step 1: Try the public allowlisted GitHub Releases download URL first
+  if (cleanUrl) {
+    const directOutcome = await fetchGitHubAssetWithRedirects({
+      initialUrl: cleanUrl,
+      method: input.method,
+      rangeHeader: input.rangeHeader,
+      token: config.token || undefined,
+      useApiAuthOnFirstHop: false,
+      fetchFn,
+    });
+
+    if (directOutcome.kind === 'ok') {
+      return directOutcome.result;
+    }
+
+    // If not found and we do not have authenticated githubAssetId fallback, return 404
+    if (!validAssetId || !config.configured) {
+      throw new GitHubReleasesError(
+        'Release APK asset was not found on GitHub Releases.',
+        404,
+        'GITHUB_ASSET_NOT_FOUND'
+      );
+    }
+  }
+
+  // Step 2: Authenticated GitHub Releases Asset API fallback via githubAssetId
+  if (!validAssetId) {
+    throw new GitHubReleasesError(
+      'Release APK asset was not found on GitHub Releases.',
+      404,
+      'GITHUB_ASSET_NOT_FOUND'
+    );
+  }
+
+  if (!config.configured) {
+    throw new GitHubReleasesError(
+      'GitHub Releases credentials (GITHUB_RELEASES_TOKEN) are required to stream this release asset.',
+      503,
+      'GITHUB_STORAGE_NOT_CONFIGURED'
+    );
+  }
+
+  const apiAssetUrl = `https://api.github.com/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.repo)}/releases/assets/${validAssetId}`;
+  const apiOutcome = await fetchGitHubAssetWithRedirects({
+    initialUrl: apiAssetUrl,
+    method: input.method,
+    rangeHeader: input.rangeHeader,
+    token: config.token,
+    useApiAuthOnFirstHop: true,
+    fetchFn,
+  });
+
+  if (apiOutcome.kind === 'ok') {
+    return apiOutcome.result;
+  }
+
+  throw new GitHubReleasesError(
+    'Release APK asset was not found on GitHub Releases.',
+    404,
+    'GITHUB_ASSET_NOT_FOUND'
+  );
 }
 
 export interface GitHubConnectionTestResult {

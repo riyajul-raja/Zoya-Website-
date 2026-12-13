@@ -78,7 +78,7 @@ const TiltFeatureCard: React.FC<TiltFeatureCardProps> = ({
             }
           : undefined
       }
-      className="glass-card feature-card-hover rounded-2xl p-4 sm:p-6 flex flex-col justify-start min-w-0 max-w-full will-change-transform"
+      className="glass-card feature-card-hover rounded-2xl p-4 sm:p-5 lg:p-6 flex flex-col justify-start min-w-0 max-w-full will-change-transform"
       initial={shouldReduceMotion ? false : { opacity: 0, y: 22 }}
       whileInView={{ opacity: 1, y: 0 }}
       viewport={{ once: false, amount: 0.15 }}
@@ -92,11 +92,11 @@ const TiltFeatureCard: React.FC<TiltFeatureCardProps> = ({
         <Icon className="w-5 h-5" aria-hidden="true" />
       </div>
 
-      <h3 className="text-sm sm:text-base font-bold text-zinc-900 tracking-tight leading-snug break-words">
+      <h3 className="text-[15px] sm:text-base lg:text-[17px] font-bold text-zinc-900 tracking-tight leading-snug break-words">
         {card.title}
       </h3>
 
-      <p className="mt-1.5 sm:mt-2 text-xs sm:text-sm text-zinc-600 leading-relaxed break-words">
+      <p className="mt-1.5 sm:mt-2 text-[13px] sm:text-sm text-zinc-600 leading-relaxed break-words">
         {card.description}
       </p>
     </motion.article>
@@ -215,14 +215,14 @@ export const FeatureGrid: React.FC = () => {
       />
 
       <motion.div
-        className="max-w-6xl mx-auto px-3 sm:px-6 lg:px-8"
+        className="max-w-6xl xl:max-w-7xl mx-auto px-3 sm:px-6 lg:px-8"
         style={
           shouldReduceMotion
             ? undefined
             : { y: storyY, scale: storyScale, opacity: storyOpacity }
         }
       >
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-5 xl:gap-6">
           {cards.map((card, index) => (
             <TiltFeatureCard
               key={card.id}

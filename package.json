@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
-    "build": "vite build && node scripts/build-api.js",
+    "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js .wrangler",
     "lint": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
@@ -18,7 +18,9 @@
     "cf:test:licenses": "tsx scripts/test-worker-licenses.ts",
     "cf:test:trial": "tsx scripts/test-worker-trial.ts",
     "cf:test:phase1e": "tsx scripts/test-worker-phase1e.ts",
-    "cf:test:free-tier": "tsx scripts/test-worker-free-tier.ts"
+    "cf:test:free-tier": "tsx scripts/test-worker-free-tier.ts",
+    "cf:test:releases-download": "tsx scripts/test-worker-releases-download.ts",
+    "cf:test:v102-migration": "tsx scripts/test-worker-v102-migration.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

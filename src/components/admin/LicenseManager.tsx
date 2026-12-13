@@ -481,7 +481,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
   /**
    * Fetches the complete decrypted key from the authenticated admin backend endpoint.
    * Uses POST /api/admin/licenses/:id with { action: 'reveal' } for full compatibility
-   * with both Vercel rewrite routing and the server API handler.
+   * with both the Cloudflare Worker backend and the local server API handler.
    */
   const fetchDecryptedKey = async (lic: LicenseRecord): Promise<string | null> => {
     // 1. Return from in-memory cache if already available
@@ -900,13 +900,13 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
       )}
 
       {/* A. LICENSE OVERVIEW METRICS (Shown only when stats are available) */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-        <div className="p-4 rounded-xl bg-[#071319] border border-slate-800">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4">
+        <div className="p-3 sm:p-4 rounded-xl bg-[#071319] border border-slate-800 min-w-0">
           <div className="flex items-center justify-between text-xs text-slate-400 mb-1">
             <span>Total Licenses</span>
-            <Key className="w-4 h-4 text-teal-400" />
+            <Key className="w-4 h-4 text-teal-400 shrink-0" />
           </div>
-          <div className="text-2xl sm:text-3xl font-bold text-white font-mono tabular-nums">
+          <div className="text-xl sm:text-3xl font-bold text-white font-mono tabular-nums">
             {stats ? stats.total : '—'}
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
@@ -914,12 +914,12 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
           </div>
         </div>
 
-        <div className="p-4 rounded-xl bg-[#071319] border border-emerald-500/30">
+        <div className="p-3 sm:p-4 rounded-xl bg-[#071319] border border-emerald-500/30 min-w-0">
           <div className="flex items-center justify-between text-xs text-emerald-300 mb-1">
             <span>Activated</span>
-            <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
           </div>
-          <div className="text-2xl sm:text-3xl font-bold text-emerald-300 font-mono tabular-nums">
+          <div className="text-xl sm:text-3xl font-bold text-emerald-300 font-mono tabular-nums">
             {stats ? stats.activated : '—'}
           </div>
           <div className="text-[11px] text-slate-400 mt-1">
@@ -927,12 +927,12 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
           </div>
         </div>
 
-        <div className="p-4 rounded-xl bg-[#071319] border border-amber-500/30">
+        <div className="p-3 sm:p-4 rounded-xl bg-[#071319] border border-amber-500/30 min-w-0">
           <div className="flex items-center justify-between text-xs text-amber-300 mb-1">
             <span>Unactivated</span>
-            <Clock className="w-4 h-4 text-amber-400" />
+            <Clock className="w-4 h-4 text-amber-400 shrink-0" />
           </div>
-          <div className="text-2xl sm:text-3xl font-bold text-amber-300 font-mono tabular-nums">
+          <div className="text-xl sm:text-3xl font-bold text-amber-300 font-mono tabular-nums">
             {stats ? stats.unactivated : '—'}
           </div>
           <div className="text-[11px] text-slate-400 mt-1">
@@ -940,12 +940,12 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
           </div>
         </div>
 
-        <div className="p-4 rounded-xl bg-[#071319] border border-red-500/30">
+        <div className="p-3 sm:p-4 rounded-xl bg-[#071319] border border-red-500/30 min-w-0">
           <div className="flex items-center justify-between text-xs text-red-300 mb-1">
             <span>Revoked</span>
-            <Ban className="w-4 h-4 text-red-400" />
+            <Ban className="w-4 h-4 text-red-400 shrink-0" />
           </div>
-          <div className="text-2xl sm:text-3xl font-bold text-red-300 font-mono tabular-nums">
+          <div className="text-xl sm:text-3xl font-bold text-red-300 font-mono tabular-nums">
             {stats ? stats.revoked : '—'}
           </div>
           <div className="text-[11px] text-slate-400 mt-1">
@@ -1152,13 +1152,13 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search by customer name, email, key, or device..."
-                  className="w-full pl-9 pr-3.5 py-2 bg-slate-900 border border-slate-700 rounded-xl text-xs text-white placeholder-slate-500 focus-visible:outline-teal-400"
+                  className="w-full pl-9 pr-3.5 py-2 min-h-[44px] sm:min-h-[38px] bg-slate-900 border border-slate-700 rounded-xl text-xs text-white placeholder-slate-500 focus-visible:outline-teal-400"
                 />
               </div>
               <button
                 type="button"
                 onClick={fetchLicenses}
-                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-teal-300 font-semibold cursor-pointer shrink-0"
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 min-h-[44px] sm:min-h-[38px] rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-teal-300 font-semibold cursor-pointer shrink-0"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
                 <span>Refresh</span>
@@ -1179,7 +1179,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                   key={tab.id}
                   type="button"
                   onClick={() => setStatusFilter(tab.id)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                  className={`px-3 py-1.5 min-h-[40px] sm:min-h-[34px] rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                     statusFilter === tab.id
                       ? 'bg-teal-500/20 text-teal-300 border border-teal-500/40'
                       : 'text-slate-400 hover:text-white bg-slate-900/60 border border-transparent'
@@ -1231,8 +1231,8 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                           const displayedKey = isRevealed && fullKey ? fullKey : 'ZOYA-XXXX-XXXX-XXXX';
                           return (
                             <div className="flex flex-wrap items-center gap-2">
-                              <div className="flex items-center gap-1.5">
-                                <code className="font-mono text-xs sm:text-sm font-bold text-teal-300 tracking-wider">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <code className="font-mono text-xs sm:text-sm font-bold text-teal-300 tracking-wider break-all">
                                   {displayedKey}
                                 </code>
 
@@ -1249,7 +1249,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                                         ? 'Hide license key'
                                         : 'Reveal complete license key'
                                   }
-                                  className={`p-1 rounded-md transition-colors cursor-pointer shrink-0 disabled:opacity-60 ${
+                                  className={`p-1.5 min-h-[38px] min-w-[38px] sm:min-h-[28px] sm:min-w-[28px] inline-flex items-center justify-center rounded-md transition-colors cursor-pointer shrink-0 disabled:opacity-60 ${
                                     isRevealed
                                       ? 'text-teal-300 bg-teal-500/20 hover:bg-teal-500/30'
                                       : 'text-slate-400 hover:text-teal-300 hover:bg-slate-800/60'
@@ -1275,7 +1275,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                                       ? 'Decrypting and copying...'
                                       : 'Copy license key to clipboard'
                                   }
-                                  className="p-1 rounded-md text-slate-400 hover:text-teal-300 hover:bg-slate-800/60 transition-colors cursor-pointer shrink-0 disabled:opacity-60"
+                                  className="p-1.5 min-h-[38px] min-w-[38px] sm:min-h-[28px] sm:min-w-[28px] inline-flex items-center justify-center rounded-md text-slate-400 hover:text-teal-300 hover:bg-slate-800/60 transition-colors cursor-pointer shrink-0 disabled:opacity-60"
                                 >
                                   {copiedRowId === lic.id ? (
                                     <Check className="w-3.5 h-3.5 text-teal-400" />
@@ -1333,7 +1333,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                           e.stopPropagation();
                           handleSelectLicense(lic.id);
                         }}
-                        className="text-teal-400/90 hover:text-teal-300 inline-flex items-center gap-1 font-medium cursor-pointer"
+                        className="text-teal-400/90 hover:text-teal-300 inline-flex items-center gap-1 font-medium cursor-pointer py-1 min-h-[36px] sm:min-h-0"
                       >
                         <Eye className="w-3 h-3" />
                         <span>Inspect Details</span>
@@ -1350,10 +1350,10 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
         {selectedLicense && (
           <div
             data-testid="license-record-details-card"
-            className="p-4 sm:p-6 rounded-2xl bg-[#071319] border border-teal-500/30 space-y-4 animate-fade-in"
+            className="p-4 sm:p-6 rounded-2xl bg-[#071319] border border-teal-500/30 space-y-4 animate-fade-in min-w-0"
           >
             <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800 pb-3">
-              <div>
+              <div className="min-w-0">
                 <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400 block mb-1">
                   License Record Details
                 </span>
@@ -1362,8 +1362,8 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                   const isRevealed = Boolean(revealedKeyIds[selectedLicense.id]);
                   const displayedKey = isRevealed && fullKey ? fullKey : 'ZOYA-XXXX-XXXX-XXXX';
                   return (
-                    <div className="flex items-center gap-1.5">
-                      <code className="font-mono text-base font-bold text-teal-300 tracking-wider">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <code className="font-mono text-sm sm:text-base font-bold text-teal-300 tracking-wider break-all">
                         {displayedKey}
                       </code>
 
@@ -1380,7 +1380,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                               ? 'Hide license key'
                               : 'Reveal complete license key'
                         }
-                        className={`p-1 rounded-md transition-colors cursor-pointer shrink-0 disabled:opacity-60 ${
+                        className={`p-1.5 min-h-[40px] min-w-[40px] sm:min-h-[32px] sm:min-w-[32px] inline-flex items-center justify-center rounded-md transition-colors cursor-pointer shrink-0 disabled:opacity-60 ${
                           isRevealed
                             ? 'text-teal-300 bg-teal-500/20 hover:bg-teal-500/30'
                             : 'text-slate-400 hover:text-teal-300 hover:bg-slate-800/60'
@@ -1406,7 +1406,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                             ? 'Decrypting and copying...'
                             : 'Copy license key to clipboard'
                         }
-                        className="p-1 rounded-md text-slate-400 hover:text-teal-300 hover:bg-slate-800/60 transition-colors cursor-pointer shrink-0 disabled:opacity-60"
+                        className="p-1.5 min-h-[40px] min-w-[40px] sm:min-h-[32px] sm:min-w-[32px] inline-flex items-center justify-center rounded-md text-slate-400 hover:text-teal-300 hover:bg-slate-800/60 transition-colors cursor-pointer shrink-0 disabled:opacity-60"
                       >
                         {copiedRowId === selectedLicense.id ? (
                           <Check className="w-4 h-4 text-teal-400" />
@@ -1425,14 +1425,14 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                 })()}
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
                 {renderStatusBadge(selectedLicense.status)}
                 <button
                   type="button"
                   onClick={handleCloseLicenseDetails}
                   data-testid="close-license-details-button"
                   aria-label="Close license details"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold text-slate-300 hover:text-white bg-slate-900 hover:bg-slate-800 border border-slate-700/80 transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[34px] rounded-lg text-xs font-semibold text-slate-300 hover:text-white bg-slate-900 hover:bg-slate-800 border border-slate-700/80 transition-colors cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                   <span>Close Details</span>
@@ -1525,31 +1525,31 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
 
               {selectedLicense.linkedDevice ? (
                 <div className="space-y-1.5 text-slate-300 text-[11px] font-mono">
-                  <div className="flex justify-between border-b border-slate-800/60 pb-1">
-                    <span className="text-slate-400">Phone Model:</span>
-                    <strong className="text-white">{selectedLicense.linkedDevice.deviceModel}</strong>
+                  <div className="flex justify-between gap-2 border-b border-slate-800/60 pb-1">
+                    <span className="text-slate-400 shrink-0">Phone Model:</span>
+                    <strong className="text-white text-right break-words">{selectedLicense.linkedDevice.deviceModel}</strong>
                   </div>
-                  <div className="flex justify-between border-b border-slate-800/60 pb-1">
-                    <span className="text-slate-400">Device ID:</span>
-                    <span className="text-teal-300 truncate max-w-[200px]" title={selectedLicense.linkedDevice.deviceId}>
+                  <div className="flex justify-between gap-2 border-b border-slate-800/60 pb-1">
+                    <span className="text-slate-400 shrink-0">Device ID:</span>
+                    <span className="text-teal-300 truncate max-w-[170px] sm:max-w-[240px]" title={selectedLicense.linkedDevice.deviceId}>
                       {selectedLicense.linkedDevice.deviceId}
                     </span>
                   </div>
                   {selectedLicense.linkedDevice.androidVersion && (
-                    <div className="flex justify-between border-b border-slate-800/60 pb-1">
-                      <span className="text-slate-400">Android:</span>
-                      <span className="text-slate-200">{selectedLicense.linkedDevice.androidVersion}</span>
+                    <div className="flex justify-between gap-2 border-b border-slate-800/60 pb-1">
+                      <span className="text-slate-400 shrink-0">Android:</span>
+                      <span className="text-slate-200 text-right">{selectedLicense.linkedDevice.androidVersion}</span>
                     </div>
                   )}
                   {selectedLicense.linkedDevice.appVersion && (
-                    <div className="flex justify-between border-b border-slate-800/60 pb-1">
-                      <span className="text-slate-400">App Version:</span>
-                      <span className="text-slate-200">{selectedLicense.linkedDevice.appVersion}</span>
+                    <div className="flex justify-between gap-2 border-b border-slate-800/60 pb-1">
+                      <span className="text-slate-400 shrink-0">App Version:</span>
+                      <span className="text-slate-200 text-right">{selectedLicense.linkedDevice.appVersion}</span>
                     </div>
                   )}
-                  <div className="flex justify-between text-slate-400 text-[10px] pt-0.5">
-                    <span>Bound At:</span>
-                    <span>{formatTimestamp(selectedLicense.linkedDevice.linkedAt)}</span>
+                  <div className="flex justify-between gap-2 text-slate-400 text-[10px] pt-0.5">
+                    <span className="shrink-0">Bound At:</span>
+                    <span className="text-right">{formatTimestamp(selectedLicense.linkedDevice.linkedAt)}</span>
                   </div>
                 </div>
               ) : selectedLicense.lastUnboundDeviceId ? (
@@ -1616,7 +1616,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                   type="button"
                   disabled={submittingAction}
                   onClick={() => openActionConfirmDialog('rebind', selectedLicense)}
-                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[40px] rounded-xl font-semibold text-xs text-amber-300 bg-amber-950/30 hover:bg-amber-900/40 border border-amber-500/30 transition-colors cursor-pointer disabled:opacity-50"
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] sm:min-h-[40px] rounded-xl font-semibold text-xs text-amber-300 bg-amber-950/30 hover:bg-amber-900/40 border border-amber-500/30 transition-colors cursor-pointer disabled:opacity-50"
                 >
                   <Smartphone className="w-3.5 h-3.5 shrink-0" />
                   <span>Unbind / Rebind</span>
@@ -1629,7 +1629,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                   type="button"
                   disabled={submittingAction}
                   onClick={() => openActionConfirmDialog('restore_device', selectedLicense)}
-                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[40px] rounded-xl font-semibold text-xs text-teal-200 bg-teal-950/40 hover:bg-teal-900/50 border border-teal-400/40 transition-colors cursor-pointer disabled:opacity-50"
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] sm:min-h-[40px] rounded-xl font-semibold text-xs text-teal-200 bg-teal-950/40 hover:bg-teal-900/50 border border-teal-400/40 transition-colors cursor-pointer disabled:opacity-50"
                 >
                   <RefreshCw className="w-3.5 h-3.5 shrink-0" />
                   <span>Restore Owner Device (Realme P1 5G)</span>
@@ -1642,7 +1642,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                   type="button"
                   disabled={submittingAction}
                   onClick={() => openActionConfirmDialog('revoke', selectedLicense)}
-                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[40px] rounded-xl font-semibold text-xs text-red-300 bg-red-950/40 hover:bg-red-900/50 border border-red-500/30 transition-colors cursor-pointer disabled:opacity-50"
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] sm:min-h-[40px] rounded-xl font-semibold text-xs text-red-300 bg-red-950/40 hover:bg-red-900/50 border border-red-500/30 transition-colors cursor-pointer disabled:opacity-50"
                 >
                   <Ban className="w-3.5 h-3.5 shrink-0" />
                   <span>Revoke License</span>
@@ -1700,11 +1700,11 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
           aria-modal="true"
           aria-labelledby="license-action-confirm-title"
           onClick={closeActionConfirmDialog}
-          className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-fade-in"
+          className="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-4 bg-black/75 backdrop-blur-sm animate-fade-in"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className={`w-full max-w-md rounded-2xl bg-[#071319] border p-5 sm:p-6 shadow-2xl space-y-4 ${
+            className={`w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-2xl bg-[#071319] border p-4 sm:p-6 shadow-2xl space-y-4 ${
               confirmDialog.action === 'revoke'
                 ? 'border-red-500/40'
                 : confirmDialog.action === 'restore_device'
@@ -1713,7 +1713,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
             }`}
           >
             <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
                 <div
                   className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
                     confirmDialog.action === 'revoke'
@@ -1731,10 +1731,10 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                     <Smartphone className="w-4 h-4" />
                   )}
                 </div>
-                <div>
+                <div className="min-w-0">
                   <h4
                     id="license-action-confirm-title"
-                    className="text-sm sm:text-base font-bold text-white"
+                    className="text-sm sm:text-base font-bold text-white break-words"
                   >
                     {confirmDialog.action === 'rebind'
                       ? 'Confirm Unbind / Rebind'
@@ -1742,7 +1742,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                         ? 'Confirm Restore Owner Device (Realme P1 5G)'
                         : 'Confirm Revoke License'}
                   </h4>
-                  <p className="text-[11px] font-mono text-slate-400">
+                  <p className="text-[11px] font-mono text-slate-400 break-all">
                     {confirmDialog.license.maskedKey} · {confirmDialog.license.customerEmail}
                   </p>
                 </div>
@@ -1753,7 +1753,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                 disabled={submittingAction}
                 onClick={closeActionConfirmDialog}
                 aria-label="Close confirmation dialog"
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800/70 transition-colors cursor-pointer disabled:opacity-50"
+                className="p-2 min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-slate-800/70 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1833,14 +1833,14 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                   type="button"
                   disabled={submittingAction}
                   onClick={closeActionConfirmDialog}
-                  className="px-4 py-2.5 min-h-[40px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs transition-colors cursor-pointer disabled:opacity-50"
+                  className="px-4 py-2.5 min-h-[44px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs transition-colors cursor-pointer disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={submittingAction}
-                  className={`inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[40px] rounded-xl font-bold text-xs transition-colors cursor-pointer disabled:opacity-50 ${
+                  className={`inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[44px] rounded-xl font-bold text-xs transition-colors cursor-pointer disabled:opacity-50 ${
                     confirmDialog.action === 'revoke'
                       ? 'bg-red-600 hover:bg-red-500 text-white'
                       : confirmDialog.action === 'restore_device'
@@ -1860,12 +1860,12 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
       {/* ANDROID VALIDATION API SPECIFICATION FOOTER */}
       <div className="p-4 sm:p-5 rounded-2xl bg-[#071319] border border-slate-800 space-y-2 text-xs text-slate-300">
         <div className="flex items-center gap-2 font-bold text-white">
-          <FileText className="w-4 h-4 text-teal-400" />
+          <FileText className="w-4 h-4 text-teal-400 shrink-0" />
           <span>Zoya Android App Integration — One-Phone Lifetime License API</span>
         </div>
-        <p className="text-slate-400 leading-relaxed">
+        <p className="text-slate-400 leading-relaxed break-words">
           The Zoya Android client activates and validates lifetime keys via <code className="text-teal-300 font-mono">POST /api/licenses/validate</code> or <code className="text-teal-300 font-mono">POST /api/licenses/activate</code> with JSON payload{' '}
-          <code className="text-slate-200 font-mono">{`{ "licenseKey": "ZOYA-XXXX-XXXX-XXXX", "deviceInfo": { "deviceId", "deviceModel", "androidVersion", "appVersion" } }`}</code>.
+          <code className="text-slate-200 font-mono break-all">{`{ "licenseKey": "ZOYA-XXXX-XXXX-XXXX", "deviceInfo": { "deviceId", "deviceModel", "androidVersion", "appVersion" } }`}</code>.
           On first activation, the key binds permanently to the phone&apos;s device ID. Any other phone receives <code className="text-red-300 font-mono">403 DEVICE_MISMATCH</code>. The authenticated phone receives a cryptographically signed entitlement token containing its bound device ID with 30-day offline grace during cloud outages.
         </p>
       </div>

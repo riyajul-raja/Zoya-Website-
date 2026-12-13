@@ -137,7 +137,7 @@ function buildAdminSessionCookie(
   maxAgeSeconds: number
 ): string {
   const isSecure =
-    isHttpsRequest(req) || Boolean(process.env.VERCEL) || process.env.NODE_ENV === 'production';
+    isHttpsRequest(req) || process.env.NODE_ENV === 'production';
   const parts = [
     `zoya_admin_token=${tokenValue}`,
     'Path=/',
@@ -223,7 +223,7 @@ export function sendError(res: ServerResponse, status: number, message: string, 
 async function parseJsonBody<T>(req: IncomingMessage): Promise<T> {
   const anyReq = req as any;
 
-  // 1. If body has already been parsed by Vercel Serverless / Express / body-parser
+  // 1. If body has already been parsed by Express / body-parser middleware
   if (anyReq.body !== undefined && anyReq.body !== null) {
     if (Buffer.isBuffer(anyReq.body) || anyReq.body instanceof Uint8Array) {
       try {
@@ -303,7 +303,7 @@ async function parseJsonBody<T>(req: IncomingMessage): Promise<T> {
 async function readBinaryBody(req: IncomingMessage): Promise<Buffer> {
   const anyReq = req as any;
 
-  // 1. Check if Vercel/Express already buffered the body
+  // 1. Check if Express / middleware already buffered the body
   if (Buffer.isBuffer(anyReq.body)) {
     return anyReq.body;
   }
@@ -701,7 +701,7 @@ export async function handleApiRequest(
           if (authResult.hadCookie && !authResult.storageUnavailable) {
             clearUserSessionCookie(req, res);
           }
-          sendError(res, 401, 'Authentication required to access your Zoyalive account.', 'UNAUTHENTICATED');
+          sendError(res, 401, 'Authentication required to access your Zoya Voice Assistant account.', 'UNAUTHENTICATED');
           return true;
         }
 

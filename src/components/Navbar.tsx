@@ -161,8 +161,8 @@ export const Navbar: React.FC<NavbarProps> = ({
         />
       </div>
 
-      <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="flex items-center justify-between gap-6 h-16">
+      <div className="max-w-6xl xl:max-w-7xl mx-auto px-3 sm:px-6 lg:px-8">
+        <div className="flex items-center justify-between gap-2.5 sm:gap-6 h-16">
           {/* Brand Wordmark with hidden 2-second press-and-hold admin entry point */}
           <ZoyaBrandLink
             size="md"
@@ -172,9 +172,9 @@ export const Navbar: React.FC<NavbarProps> = ({
           />
 
           {/* Desktop Navigation links + Google Login / Account */}
-          <div className="hidden md:flex items-center gap-3">
+          <div className="hidden md:flex items-center gap-2.5 lg:gap-3 shrink-0">
             <nav
-              className="flex items-center gap-2 text-sm font-medium text-zinc-600"
+              className="flex items-center gap-1.5 lg:gap-2 text-sm font-medium text-zinc-600"
               aria-label="Main Navigation"
             >
               {navLinks.map((link) => {
@@ -188,7 +188,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                         e.preventDefault();
                         handleLinkClick(link.href);
                       }}
-                      className={`relative inline-flex items-center px-3.5 py-2 rounded-xl transition-colors duration-200 whitespace-nowrap shrink-0 focus-visible:outline-pink-600 ${
+                      className={`relative inline-flex items-center px-3 lg:px-3.5 py-2 min-h-[40px] rounded-xl transition-colors duration-200 whitespace-nowrap shrink-0 focus-visible:outline-pink-600 ${
                         isActive
                           ? 'text-pink-600 font-semibold bg-pink-50/70'
                           : 'text-zinc-600 hover:text-pink-600 hover:bg-pink-50/40'
@@ -220,7 +220,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                   type="button"
                   onClick={handleAuthAction}
                   className="inline-flex items-center gap-2 pl-1.5 pr-3.5 py-1.5 min-h-[40px] rounded-xl bg-white/90 hover:bg-pink-50/90 border border-pink-200/85 hover:border-pink-300 shadow-xs text-sm font-semibold text-zinc-800 hover:text-pink-700 transition-all duration-200 whitespace-nowrap cursor-pointer focus-visible:outline-pink-600"
-                  aria-label="Open Zoyalive Account Dashboard"
+                  aria-label="Open Zoya Voice Assistant Account Dashboard"
                 >
                   <span className="w-7 h-7 rounded-lg overflow-hidden bg-gradient-to-br from-pink-500 to-rose-500 flex items-center justify-center text-xs font-bold text-white shrink-0">
                     {authUser.picture && !avatarFailed ? (
@@ -292,10 +292,10 @@ export const Navbar: React.FC<NavbarProps> = ({
             {/* Frosted Pink-Glass Drawer Panel */}
             <div
               ref={menuRef}
-              className="relative z-10 w-full max-w-[290px] h-full bg-white/95 backdrop-blur-xl border-l border-pink-200/80 shadow-2xl flex flex-col justify-between overflow-y-auto animate-drawer-slide"
+              className="relative z-10 w-[min(86vw,310px)] max-w-full h-full bg-white/95 backdrop-blur-xl border-l border-pink-200/80 shadow-2xl flex flex-col justify-between overflow-y-auto animate-drawer-slide"
             >
               {/* Drawer Header */}
-              <div className="flex items-center justify-between px-5 py-4 border-b border-pink-100">
+              <div className="flex items-center justify-between gap-2 px-4 sm:px-5 py-4 border-b border-pink-100">
                 <ZoyaBrandLink
                   size="sm"
                   href="#hero"
@@ -309,7 +309,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <button
                   type="button"
                   onClick={() => setMobileMenuOpen(false)}
-                  className="p-2.5 min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-600 hover:text-pink-600 hover:bg-pink-50 border border-pink-200/70 focus-visible:outline-pink-600 transition-colors cursor-pointer"
+                  className="p-2.5 min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-600 hover:text-pink-600 hover:bg-pink-50 border border-pink-200/70 focus-visible:outline-pink-600 transition-colors cursor-pointer shrink-0"
                   aria-label="Close navigation menu"
                 >
                   <X className="w-5 h-5" aria-hidden="true" />

@@ -4,4 +4,4 @@ Allow: /
 # Disallow private administrative and API endpoints
 Disallow: /api/
 
-Sitemap: https://zoyalive.vercel.app/sitemap.xml
+Sitemap: https://zoya.voicehq.workers.dev/sitemap.xml

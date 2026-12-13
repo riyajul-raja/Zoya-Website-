@@ -216,7 +216,7 @@ export default function App() {
           setActiveView('home');
           window.history.replaceState({ view: 'home' }, '', '/');
           if (!authErrorParam) {
-            setLoginError('Please sign in with Google to access your Zoyalive account dashboard.');
+            setLoginError('Please sign in with Google to access your Zoya Voice Assistant account dashboard.');
           }
           setLoginOpen(true);
         }
@@ -256,7 +256,7 @@ export default function App() {
         } else {
           setActiveView('home');
           window.history.replaceState({ view: 'home' }, '', '/');
-          setLoginError('Please sign in with Google to access your Zoyalive account dashboard.');
+          setLoginError('Please sign in with Google to access your Zoya Voice Assistant account dashboard.');
           setLoginOpen(true);
         }
       } else {
@@ -332,7 +332,7 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-pink-ambient text-zinc-900 flex flex-col font-sans selection:bg-pink-500/15 selection:text-pink-700 relative">
+    <div className="min-h-screen w-full min-w-0 overflow-x-clip bg-pink-ambient text-zinc-900 flex flex-col font-sans selection:bg-pink-500/15 selection:text-pink-700 relative">
       {/* Lightweight Living Particle & Flowing-Light Background */}
       <LivingBackground />
 
@@ -346,7 +346,7 @@ export default function App() {
           <div className="relative z-10 flex-1 min-h-screen flex flex-col items-center justify-center p-6 text-center gap-3">
             <Loader2 className="w-8 h-8 text-pink-600 animate-spin" aria-hidden="true" />
             <p className="text-sm font-medium text-zinc-600">
-              Verifying your Zoyalive session...
+              Verifying your Zoya Voice Assistant session...
             </p>
           </div>
         ) : authUser ? (
@@ -375,7 +375,7 @@ export default function App() {
           />
 
           {/* Main Content Sections */}
-          <main className="relative z-10 flex-1">
+          <main className="relative z-10 flex-1 min-w-0">
             {/* Hero Section */}
             <Hero
               latestRelease={latestRelease}

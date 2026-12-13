@@ -15,6 +15,7 @@ import {
 import {
   OAUTH_TX_COOKIE_NAME,
   USER_SESSION_COOKIE_NAME,
+  resolveWorkerRequestOrigin,
 } from '../server/worker/auth/userAuth';
 import type { WorkerFirestoreAdapter } from '../server/worker/firestore/adapter';
 import { resetWorkerRateLimits } from '../server/worker/rateLimit';
@@ -158,8 +159,9 @@ async function runTests(): Promise<void> {
     GOOGLE_CLIENT_ID: 'worker-client-id.apps.googleusercontent.com',
     GOOGLE_CLIENT_SECRET: 'worker-client-secret-value-never-exposed',
     SESSION_SECRET: sessionSecret,
-    PUBLIC_SITE_URL: 'https://zoyalive.vercel.app',
+    PUBLIC_SITE_URL: 'https://zoya.voicehq.workers.dev',
   };
+  assert.equal(resolveWorkerRequestOrigin(new Request('about:blank'), {}), 'https://zoya.voicehq.workers.dev');
 
   // Generate RSA keypairs for Google OIDC JWKS verification + key rotation test
   const rsaKey1 = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -229,7 +231,7 @@ async function runTests(): Promise<void> {
       state: 'state_abc_1234567890123456789012345678',
       nonce: 'nonce_abc_1234567890123456789012345678',
       codeVerifier: 'verifier_abc_1234567890123456789012345678',
-      redirectUri: 'https://zoyalive.vercel.app/api/auth/google/callback',
+      redirectUri: 'https://zoya.voicehq.workers.dev/api/auth/google/callback',
       mode: 'redirect' as const,
       createdAt: Math.floor(fakeNowMs / 1000),
       exp: Math.floor(Date.now() / 1000) + 600,

@@ -100,8 +100,8 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     >
       {/* Full-Width Top Navigation Header */}
       <header className="w-full border-b border-slate-800/90 bg-[#071319]/95 backdrop-blur-md shrink-0">
-        <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 lg:px-8 py-3.5 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="max-w-7xl mx-auto w-full px-3 sm:px-6 lg:px-8 py-3 sm:py-3.5 flex items-center justify-between gap-2 sm:gap-3">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <ZoyaLogo size="sm" showText={false} />
             <div className="min-w-0">
               <h2
@@ -125,10 +125,11 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                 <button
                   type="button"
                   onClick={handleLogout}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 hover:text-white transition-colors cursor-pointer"
+                  aria-label="Sign out of Admin Portal"
+                  className="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3 py-2 min-h-[44px] sm:min-h-[38px] min-w-[44px] sm:min-w-0 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 hover:text-white transition-colors cursor-pointer"
                 >
-                  <LogOut className="w-3.5 h-3.5 text-teal-400" aria-hidden="true" />
-                  <span>Sign Out</span>
+                  <LogOut className="w-3.5 h-3.5 text-teal-400 shrink-0" aria-hidden="true" />
+                  <span className="hidden min-[380px]:inline">Sign Out</span>
                 </button>
               </div>
             )}
@@ -136,10 +137,10 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
             <button
               type="button"
               onClick={handleClose}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 hover:text-white transition-colors cursor-pointer"
+              className="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3.5 py-2 min-h-[44px] sm:min-h-[38px] min-w-[44px] sm:min-w-0 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 hover:text-white transition-colors cursor-pointer"
               aria-label="Close Admin Portal and return to website"
             >
-              <ArrowLeft className="w-3.5 h-3.5 text-teal-400 hidden sm:inline" aria-hidden="true" />
+              <ArrowLeft className="w-3.5 h-3.5 text-teal-400 hidden sm:inline shrink-0" aria-hidden="true" />
               <span className="hidden sm:inline">Back to Website</span>
               <X className="w-4 h-4 sm:hidden" aria-hidden="true" />
             </button>
@@ -148,8 +149,8 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
       </header>
 
       {/* Full-Viewport Scrollable Workspace */}
-      <main className="flex-1 w-full overflow-y-auto overscroll-contain">
-        <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+      <main className="flex-1 w-full overflow-y-auto overscroll-contain min-w-0">
+        <div className="max-w-7xl mx-auto w-full px-3 sm:px-6 lg:px-8 py-5 sm:py-8">
           {token && user ? (
             <ReleaseManager
               token={token}
@@ -157,7 +158,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
               onUnauthorized={handleLogout}
             />
           ) : (
-            <div className="min-h-[65vh] flex items-center justify-center py-6">
+            <div className="min-h-[65vh] flex items-center justify-center py-4 sm:py-6">
               <div className="w-full max-w-md">
                 <AdminLoginForm
                   onSuccess={(newToken, loggedInUser) => {

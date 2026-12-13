@@ -186,7 +186,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       if (!popup || popup.closed) {
         setIsSubmitting(false);
         setErrorMessage(
-          'Your browser blocked the Google sign-in window. Please allow popups for Zoyalive and try again.'
+          'Your browser blocked the Google sign-in window. Please allow popups for Zoya Voice Assistant and try again.'
         );
         return;
       }
@@ -203,7 +203,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       }, 600);
     } catch {
       setIsSubmitting(false);
-      setErrorMessage('Network error while connecting to Zoyalive sign-in. Please try again.');
+      setErrorMessage('Network error while connecting to Zoya Voice Assistant sign-in. Please try again.');
     }
   };
 
@@ -218,7 +218,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
           animate={{ opacity: 1 }}
           exit={shouldReduceMotion ? { opacity: 0 } : { opacity: 0 }}
           transition={{ duration: 0.2 }}
-          className="fixed inset-0 z-[115] flex items-center justify-center p-4 bg-[#07050c]/75 backdrop-blur-md"
+          className="fixed inset-0 z-[115] flex items-center justify-center p-3 sm:p-4 bg-[#07050c]/75 backdrop-blur-md"
           onClick={() => {
             if (!isSubmitting) onClose();
           }}
@@ -242,7 +242,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
             }
             transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
             onClick={(e) => e.stopPropagation()}
-            className="relative w-full max-w-[420px] rounded-[28px] overflow-hidden bg-[#110c1b]/94 backdrop-blur-2xl border border-pink-300/20 shadow-[0_28px_90px_-15px_rgba(219,39,119,0.34),0_0_0_1px_rgba(168,85,247,0.14)] text-zinc-100"
+            className="relative w-full max-w-[420px] max-h-[92dvh] overflow-y-auto rounded-[24px] sm:rounded-[28px] bg-[#110c1b]/94 backdrop-blur-2xl border border-pink-300/20 shadow-[0_28px_90px_-15px_rgba(219,39,119,0.34),0_0_0_1px_rgba(168,85,247,0.14)] text-zinc-100"
           >
             {/* Subtle Pink & Purple Ambient Glow */}
             <div
@@ -265,14 +265,14 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                 if (!isSubmitting) onClose();
               }}
               disabled={isSubmitting}
-              className="absolute top-4 right-4 z-20 p-2 min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-zinc-400 hover:text-white hover:bg-white/10 transition-colors focus-visible:outline-pink-400 cursor-pointer disabled:opacity-50"
+              className="absolute top-3.5 right-3.5 sm:top-4 sm:right-4 z-20 p-2 min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-400 hover:text-white hover:bg-white/10 transition-colors focus-visible:outline-pink-400 cursor-pointer disabled:opacity-50"
               aria-label="Close sign-in dialog"
             >
               <X className="w-5 h-5" aria-hidden="true" />
             </button>
 
             {/* Card Body */}
-            <div className="relative z-10 px-6 sm:px-8 pt-9 pb-7 flex flex-col items-center text-center">
+            <div className="relative z-10 px-5 sm:px-8 pt-8 sm:pt-9 pb-6 sm:pb-7 flex flex-col items-center text-center">
               {/* 1. Official Zoya Logo */}
               <div className="relative mb-3">
                 <div
@@ -285,16 +285,16 @@ export const LoginModal: React.FC<LoginModalProps> = ({
               </div>
 
               {/* 2. Brand Name */}
-              <span className="text-xs font-semibold uppercase tracking-[0.22em] text-pink-300/90 mb-2">
-                Zoyalive
+              <span className="text-[11px] sm:text-xs font-semibold uppercase tracking-[0.22em] text-pink-300/90 mb-2">
+                Zoya Voice Assistant
               </span>
 
               {/* 3. Heading */}
               <h2
                 id="zoyalive-login-heading"
-                className="text-2xl sm:text-[26px] font-bold tracking-tight text-white"
+                className="text-fluid-h3 sm:text-[26px] font-bold tracking-tight text-white text-balance"
               >
-                Welcome to Zoyalive
+                Welcome to Zoya Voice Assistant
               </h2>
 
               {/* 4. Subtitle */}
@@ -345,11 +345,11 @@ export const LoginModal: React.FC<LoginModalProps> = ({
               </p>
 
               {/* 7. Footer Links */}
-              <div className="mt-7 pt-5 w-full border-t border-white/10 flex items-center justify-center gap-3 text-xs text-zinc-400">
+              <div className="mt-6 pt-4 w-full border-t border-white/10 flex items-center justify-center gap-2 text-xs text-zinc-400">
                 <button
                   type="button"
                   onClick={onOpenPrivacy}
-                  className="hover:text-pink-300 transition-colors cursor-pointer py-1"
+                  className="hover:text-pink-300 transition-colors cursor-pointer min-h-[44px] inline-flex items-center px-2"
                 >
                   Privacy Policy
                 </button>
@@ -359,7 +359,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                 <button
                   type="button"
                   onClick={onOpenTerms}
-                  className="hover:text-pink-300 transition-colors cursor-pointer py-1"
+                  className="hover:text-pink-300 transition-colors cursor-pointer min-h-[44px] inline-flex items-center px-2"
                 >
                   Terms of Service
                 </button>

@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import * as nodeEntitlement from '../server/entitlementSigning';
 import * as nodeLicenses from '../server/licenses';
 import { hashSessionId, signSessionCookieValue } from '../server/worker/auth/crypto';
-import { USER_SESSION_COOKIE_NAME } from '../server/worker/auth/userAuth';
+import { USER_SESSION_COOKIE_NAME, resolveWorkerRequestOrigin } from '../server/worker/auth/userAuth';
 import type { WorkerFirestoreAdapter } from '../server/worker/firestore/adapter';
 import {
   decryptLicenseKey as workerDecryptLicenseKey,
@@ -232,7 +232,7 @@ async function runTests(): Promise<void> {
   const sessionSecret = crypto.randomBytes(32).toString('hex');
 
   const baseEnv: WorkerEnv = {
-    PUBLIC_SITE_URL: 'https://zoyalive.vercel.app',
+    PUBLIC_SITE_URL: 'https://zoya.voicehq.workers.dev',
     SESSION_SECRET: sessionSecret,
     LICENSE_KEY_ENCRYPTION_SECRET: encryptionSecret,
     ENTITLEMENT_ES256_PRIVATE_KEY: ecPair1Pkcs8Pem,
@@ -297,7 +297,10 @@ async function runTests(): Promise<void> {
     // TEST 2: ES256 Signing (PKCS#8 + SEC1), P1363 64-byte Format, JWKS & Rotation
     // -------------------------------------------------------------------------
     {
-      assert.equal(ENTITLEMENT_ISSUER, 'https://zoyalive.vercel.app');
+      assert.equal(ENTITLEMENT_ISSUER, 'https://zoya.voicehq.workers.dev');
+      assert.equal(nodeEntitlement.ENTITLEMENT_ISSUER, 'https://zoya.voicehq.workers.dev');
+      assert.equal((nodeEntitlement as Record<string, unknown>).LEGACY_ENTITLEMENT_ISSUER, undefined);
+      assert.equal((nodeEntitlement as Record<string, unknown>).ALLOWED_ENTITLEMENT_ISSUERS, undefined);
       assert.equal(ENTITLEMENT_AUDIENCE, 'com.riyajul.zoya');
       assert.equal(ENTITLEMENT_GRACE_TTL_SECONDS, 30 * 24 * 60 * 60);
 
@@ -345,7 +348,7 @@ async function runTests(): Promise<void> {
       const { header, payload, sigBytes } = decodeJwtParts(workerToken);
       assert.deepEqual(header, { alg: 'ES256', typ: 'JWT', kid: 'zoya-es256-test-v1' });
       assert.equal(sigBytes.byteLength, 64, 'ES256 signature must be 64-byte IEEE P1363');
-      assert.equal(payload.iss, 'https://zoyalive.vercel.app');
+      assert.equal(payload.iss, 'https://zoya.voicehq.workers.dev');
       assert.equal(payload.aud, 'com.riyajul.zoya');
       assert.equal(payload.exp, nowSec + ENTITLEMENT_GRACE_TTL_SECONDS);
 
@@ -410,6 +413,168 @@ async function runTests(): Promise<void> {
       assert.equal((await workerVerifyEs256(hs256Fake, baseEnv, { nowSec })).valid, false);
 
       console.log('  ✓ Test 2: ES256 IEEE P1363 signing, SEC1/PKCS#8 parity, JWKS, and key rotation verified.');
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 2b: Exclusive Cloudflare JWT Issuer & Strict Non-Cloudflare Rejection
+    // -------------------------------------------------------------------------
+    {
+      const nowSec = Math.floor(fakeNowMs / 1000);
+      const migKey = workerGenerateLicenseKey();
+      const migKeyHash = await workerHashLicenseKey(migKey);
+      const migDeviceId = 'android_migration_device_01';
+
+      const signWithCustomIssuer = (issValue: unknown, keyObj = ecPair1.privateKey, kid = 'zoya-es256-test-v1') => {
+        const headerB64 = Buffer.from(
+          JSON.stringify({ alg: 'ES256', typ: 'JWT', kid }),
+          'utf-8'
+        ).toString('base64url');
+        const claimsObj: Record<string, unknown> = {
+          aud: ENTITLEMENT_AUDIENCE,
+          licenseId: 'lic_issuer_mig_001',
+          bindingVersion: 1,
+          status: 'active',
+          deviceId: migDeviceId,
+          maskedKey: 'ZOYA-••••-••••-MIG1',
+          kh: migKeyHash,
+          act: new Date(fakeNowMs).toISOString(),
+          iat: nowSec,
+          exp: nowSec + ENTITLEMENT_GRACE_TTL_SECONDS,
+        };
+        if (issValue !== undefined) {
+          claimsObj.iss = issValue;
+        }
+        const payloadB64 = Buffer.from(JSON.stringify(claimsObj), 'utf-8').toString('base64url');
+        const signingInput = `${headerB64}.${payloadB64}`;
+        const sig = crypto.sign('sha256', Buffer.from(signingInput, 'utf-8'), {
+          key: keyObj,
+          dsaEncoding: 'ieee-p1363',
+        });
+        return `${signingInput}.${sig.toString('base64url')}`;
+      };
+
+      // 1. Newly signed Worker & Node JWTs exclusively emit the Cloudflare issuer
+      const freshWorkerToken = await workerSignEs256(
+        {
+          licenseId: 'lic_issuer_mig_001',
+          keyHash: migKeyHash,
+          maskedKey: 'ZOYA-••••-••••-MIG1',
+          activatedAt: new Date(fakeNowMs).toISOString(),
+          deviceId: migDeviceId,
+          bindingVersion: 1,
+        },
+        baseEnv,
+        nowSec
+      );
+      assert.equal(decodeJwtParts(freshWorkerToken).payload.iss, 'https://zoya.voicehq.workers.dev');
+      const freshWorkerVerified = await workerVerifyEs256(freshWorkerToken, baseEnv, {
+        expectedKeyHash: migKeyHash,
+        expectedDeviceId: migDeviceId,
+        expectedLicenseId: 'lic_issuer_mig_001',
+        expectedBindingVersion: 1,
+        nowSec: nowSec + 60,
+      });
+      assert.equal(freshWorkerVerified.valid, true);
+      assert.equal(freshWorkerVerified.payload?.iss, 'https://zoya.voicehq.workers.dev');
+
+      const freshNodeToken = nodeEntitlement.signEs256EntitlementToken(
+        {
+          licenseId: 'lic_issuer_mig_001',
+          keyHash: migKeyHash,
+          maskedKey: 'ZOYA-••••-••••-MIG1',
+          activatedAt: new Date(fakeNowMs).toISOString(),
+          deviceId: migDeviceId,
+          bindingVersion: 1,
+        },
+        nowSec
+      );
+      assert.equal(decodeJwtParts(freshNodeToken).payload.iss, 'https://zoya.voicehq.workers.dev');
+
+      // 2. Canonical Cloudflare token works in POST /api/licenses/validate offline grace fallback during Firestore outage
+      const cfOfflineGraceRes = await handleWorkerApiRequest(
+        new Request('https://zoya.voicehq.workers.dev/api/licenses/validate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            licenseKey: migKey,
+            entitlementToken: freshWorkerToken,
+            deviceInfo: {
+              deviceId: migDeviceId,
+              deviceModel: 'Pixel 8',
+              androidVersion: '14',
+              appVersion: '1.0.3',
+            },
+          }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: null, nowMsFn: () => fakeNowMs + 60_000 }
+      );
+      assert.equal(cfOfflineGraceRes.status, 200);
+      const cfOfflineGraceJson = (await cfOfflineGraceRes.json()) as any;
+      assert.equal(cfOfflineGraceJson.valid, true);
+      assert.equal(cfOfflineGraceJson.isOfflineGrace, true);
+
+      // 3. Retired/non-Cloudflare, trailing-slash, HTTP, empty, missing, and unknown issuers MUST ALL fail verification & offline grace
+      const nonCloudflareIssuers: unknown[] = [
+        'https://zoyalive.example.app',
+        'https://legacy-origin.example.com',
+        'https://zoyalive.workers.dev',
+        'https://evil.example.com',
+        'https://zoya.voicehq.workers.dev/',
+        'http://zoya.voicehq.workers.dev',
+        'https://zoya.voicehq.workers.dev.evil.com',
+        'HTTPS://ZOYA.VOICEHQ.WORKERS.DEV',
+        '',
+        '   ',
+        null,
+        undefined,
+        12345,
+      ];
+      for (const badIss of nonCloudflareIssuers) {
+        const badIssToken = signWithCustomIssuer(badIss);
+        const wRes = await workerVerifyEs256(badIssToken, baseEnv, {
+          expectedKeyHash: migKeyHash,
+          expectedDeviceId: migDeviceId,
+          nowSec: nowSec + 10,
+        });
+        assert.equal(wRes.valid, false, `Worker must reject non-Cloudflare issuer ${JSON.stringify(badIss)}`);
+        assert.match(wRes.reason || '', /issuer \(iss\) mismatch/i);
+
+        const nRes = nodeEntitlement.verifyEs256EntitlementToken(badIssToken, {
+          expectedKeyHash: migKeyHash,
+          expectedDeviceId: migDeviceId,
+          nowSec: nowSec + 10,
+        });
+        assert.equal(nRes.valid, false, `Node must reject non-Cloudflare issuer ${JSON.stringify(badIss)}`);
+        assert.match(nRes.reason || '', /issuer \(iss\) mismatch/i);
+      }
+
+      const rejectedOfflineGraceRes = await handleWorkerApiRequest(
+        new Request('https://zoya.voicehq.workers.dev/api/licenses/validate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            licenseKey: migKey,
+            entitlementToken: signWithCustomIssuer('https://zoyalive.example.app'),
+            deviceInfo: {
+              deviceId: migDeviceId,
+              deviceModel: 'Pixel 8',
+              androidVersion: '14',
+              appVersion: '1.0.2',
+            },
+          }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: null, nowMsFn: () => fakeNowMs + 60_000 }
+      );
+      assert.equal(rejectedOfflineGraceRes.status, 503, 'Non-Cloudflare issuer must never pass offline grace validation');
+
+      // 4. Default origin resolver points exclusively to Cloudflare Workers
+      assert.equal(resolveWorkerRequestOrigin(new Request('about:blank'), {}), 'https://zoya.voicehq.workers.dev');
+
+      console.log('  ✓ Test 2b: Exclusive Cloudflare JWT issuer, strict non-Cloudflare rejection & offline grace enforcement verified.');
     }
 
     // -------------------------------------------------------------------------

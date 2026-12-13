@@ -65,11 +65,11 @@ export const AdminLoginForm: React.FC<AdminLoginFormProps> = ({ onSuccess }) => 
   };
 
   return (
-    <div className="max-w-sm mx-auto p-6 sm:p-8 bg-white border border-pink-200/80 rounded-2xl shadow-2xl text-left">
-      <div className="flex items-center gap-3 mb-6 pb-4 border-b border-pink-200/60">
+    <div className="max-w-sm mx-auto p-5 sm:p-8 bg-white border border-pink-200/80 rounded-2xl shadow-2xl text-left">
+      <div className="flex items-center gap-3 mb-5 sm:mb-6 pb-4 border-b border-pink-200/60">
         <ZoyaLogo size="md" showText={false} />
-        <div>
-          <h3 className="text-lg font-bold text-zinc-900 tracking-tight">Admin PIN Login</h3>
+        <div className="min-w-0">
+          <h3 className="text-base sm:text-lg font-bold text-zinc-900 tracking-tight">Admin PIN Login</h3>
           <p className="text-xs text-zinc-500">Zoya Release Management Portal</p>
         </div>
       </div>

@@ -289,7 +289,7 @@ export function resolveRequestOrigin(req: IncomingMessage): string {
     return `${proto}://${host}`;
   }
 
-  return (process.env.PUBLIC_SITE_URL || 'https://zoyalive.vercel.app').replace(/\/+$/, '');
+  return (process.env.PUBLIC_SITE_URL || 'https://zoya.voicehq.workers.dev').replace(/\/+$/, '');
 }
 
 export function isHttpsRequest(req: IncomingMessage): boolean {
@@ -1002,10 +1002,10 @@ export function buildPopupCallbackHtml(options: {
 <head>
   <meta charset="utf-8" />
   <meta name="robots" content="noindex, nofollow" />
-  <title>Zoyalive Sign-In</title>
+  <title>Zoya Voice Assistant Sign-In</title>
 </head>
 <body style="background:#0d0a14;color:#f4f4f5;font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;">
-  <p style="font-size:14px;opacity:0.85;">${options.success ? 'Sign-in complete. Returning to Zoyalive...' : 'Unable to complete sign-in. Returning to Zoyalive...'}</p>
+  <p style="font-size:14px;opacity:0.85;">${options.success ? 'Sign-in complete. Returning to Zoya Voice Assistant...' : 'Unable to complete sign-in. Returning to Zoya Voice Assistant...'}</p>
   <script>
     (function () {
       try {

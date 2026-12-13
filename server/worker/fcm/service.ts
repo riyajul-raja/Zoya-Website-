@@ -21,7 +21,7 @@ import {
 } from '../releases/storage';
 
 export const DEFAULT_FCM_TOPIC = 'zoya_releases';
-export const DEFAULT_PRODUCTION_SITE_URL = 'https://zoyalive.vercel.app';
+export const DEFAULT_PRODUCTION_SITE_URL = 'https://zoya.voicehq.workers.dev';
 export const FCM_DEVICES_COUNT_CACHE_TTL_MS = 60_000;
 export const MAX_MANUAL_TITLE_LENGTH = 60;
 export const MAX_MANUAL_MESSAGE_LENGTH = 200;

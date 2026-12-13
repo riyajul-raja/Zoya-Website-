@@ -10,7 +10,7 @@
 import { registerFcmDeviceToken } from '../fcm/service';
 import type { WorkerRequestContext } from '../types';
 import { OFFICIAL_ZOYA_PACKAGE } from './apkParser';
-import { GitHubReleasesError, resolveGitHubAssetRedirectUrl } from './githubReleases';
+import { GitHubReleasesError, streamGitHubReleaseAsset } from './githubReleases';
 import {
   type ReleaseManifest,
   type ReleaseMetadata,
@@ -23,6 +23,27 @@ import {
 
 export const PUBLIC_RELEASE_CACHE_CONTROL =
   'public, max-age=30, s-maxage=60, stale-while-revalidate=120';
+
+const RELEASE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export function isValidReleaseId(id: string): boolean {
+  if (!id || id.length > 128 || id.includes('..')) {
+    return false;
+  }
+  return RELEASE_ID_PATTERN.test(id);
+}
+
+function sanitizeDownloadFilename(fileName: string | undefined, versionName: string | undefined): string {
+  const rawBase = String(fileName || '').trim().split(/[/\\]/).pop() || '';
+  const cleaned = rawBase.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^_+/, '');
+  if (cleaned && cleaned.toLowerCase().endsWith('.apk')) {
+    return cleaned;
+  }
+  const safeVersion = String(versionName || 'latest')
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]/g, '-');
+  return `zoya-assistant-${safeVersion || 'latest'}.apk`;
+}
 
 const PUBLIC_RELEASE_PATHS = new Set([
   '/api/releases/latest',
@@ -184,63 +205,119 @@ export async function handleWorkerReleaseRoutes(
         return writeError(headers, 405, `Method ${method} Not Allowed. Expected GET or HEAD.`);
       }
 
-      const releaseId = url.searchParams.get('id');
+      const hasExplicitId = url.searchParams.has('id');
+      const rawReleaseId = hasExplicitId ? (url.searchParams.get('id') || '').trim() : '';
       let targetRelease: ReleaseMetadata | null = null;
 
-      if (releaseId) {
-        targetRelease = await getReleaseById(services.firestore, releaseId);
+      if (hasExplicitId) {
+        if (!isValidReleaseId(rawReleaseId)) {
+          return writeError(
+            headers,
+            400,
+            'Invalid release ID format.',
+            'INVALID_RELEASE_ID'
+          );
+        }
+        targetRelease = await getReleaseById(services.firestore, rawReleaseId);
       } else {
         targetRelease = await getLatestPublishedRelease(services.firestore);
       }
 
       if (!targetRelease || !targetRelease.isPublished) {
-        return writeError(headers, 404, 'Release not found.');
+        return writeError(headers, 404, 'Release not found.', 'RELEASE_NOT_FOUND');
       }
 
-      // 1. Primary path: GitHub Releases CDN 302 redirect (zero bytes proxied through Worker)
       const githubDownloadUrl =
         typeof targetRelease.githubDownloadUrl === 'string'
           ? targetRelease.githubDownloadUrl.trim()
           : '';
-      if (githubDownloadUrl.startsWith('https://')) {
-        const redirectLocation = await resolveGitHubAssetRedirectUrl(
-          githubDownloadUrl,
-          method === 'HEAD' ? 'HEAD' : 'GET',
-          {
-            env,
-            fetchFn,
-            adapterOverride: context.githubAdapter,
-          }
-        );
+      const githubAssetId =
+        typeof targetRelease.githubAssetId === 'number' &&
+        Number.isInteger(targetRelease.githubAssetId) &&
+        targetRelease.githubAssetId > 0
+          ? targetRelease.githubAssetId
+          : undefined;
 
-        headers.set('Location', redirectLocation);
-        headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
-        headers.set('X-Content-Type-Options', 'nosniff');
-        return new Response(null, { status: 302, headers });
+      // Never reassemble legacy Firestore apk_chunks in Cloudflare Worker RAM/CPU,
+      // and never redirect to retired legacy origins.
+      if (!githubDownloadUrl && !githubAssetId) {
+        return writeJson(
+          headers,
+          410,
+          {
+            success: false,
+            code: 'LEGACY_FIRESTORE_CHUNK_DOWNLOAD_UNSUPPORTED_ON_WORKER',
+            error:
+              'This release does not have a GitHub Releases APK asset (stored only in legacy Firestore apk_chunks) and cannot be served by Cloudflare Workers. Migrate or re-upload the release via GitHub Releases.',
+            releaseId: targetRelease.id,
+          },
+          'no-store, no-cache, must-revalidate'
+        );
       }
 
-      // 2. Safe non-crashing legacy Firestore apk_chunks fallback:
-      // Never reassemble 55+ Firestore chunks in Cloudflare Worker Free-tier RAM/CPU.
-      // Existing v1.0.2 APK clients remain served by https://zoyalive.vercel.app.
-      const legacyOrigin = String(
-        env.LEGACY_VERCEL_DOWNLOAD_ORIGIN || 'https://zoyalive.vercel.app'
-      )
-        .trim()
-        .replace(/\/+$/, '');
-      return writeJson(
-        headers,
-        410,
+      const streamResult = await streamGitHubReleaseAsset(
         {
-          success: false,
-          code: 'LEGACY_FIRESTORE_CHUNK_DOWNLOAD_UNSUPPORTED_ON_WORKER',
-          error:
-            'This legacy release binary is stored only in Firestore apk_chunks and is not reassembled on Cloudflare Workers Free tier. Re-upload via GitHub Releases streaming or download from the legacy Vercel origin.',
-          legacyDownloadUrl: `${legacyOrigin}/api/releases/download?id=${encodeURIComponent(
-            targetRelease.id
-          )}`,
+          githubDownloadUrl: githubDownloadUrl || undefined,
+          githubAssetId,
+          method: method === 'HEAD' ? 'HEAD' : 'GET',
+          rangeHeader: request.headers.get('range'),
         },
-        'no-store, no-cache, must-revalidate'
+        {
+          env,
+          fetchFn,
+          adapterOverride: context.githubAdapter,
+        }
       );
+
+      const safeFilename = sanitizeDownloadFilename(
+        targetRelease.fileName,
+        targetRelease.versionName
+      );
+      headers.set('Content-Type', 'application/vnd.android.package-archive');
+      headers.set('Content-Disposition', `attachment; filename="${safeFilename}"`);
+      headers.set('Accept-Ranges', streamResult.acceptRanges || 'bytes');
+      headers.set(
+        'Cache-Control',
+        hasExplicitId ? 'public, max-age=300' : 'no-store, no-cache, must-revalidate'
+      );
+      headers.set('X-Content-Type-Options', 'nosniff');
+      headers.set('X-Release-Id', targetRelease.id);
+      if (targetRelease.versionName) {
+        headers.set('X-Release-Version', targetRelease.versionName);
+      }
+      if (targetRelease.sha256) {
+        headers.set('X-Release-Sha256', targetRelease.sha256);
+      }
+      if (streamResult.etag) {
+        headers.set('ETag', streamResult.etag);
+      } else if (targetRelease.sha256) {
+        headers.set('ETag', `"${targetRelease.sha256}"`);
+      }
+
+      if (streamResult.contentLength && /^\d+$/.test(streamResult.contentLength.trim())) {
+        headers.set('Content-Length', streamResult.contentLength.trim());
+      } else if (
+        streamResult.status === 200 &&
+        typeof targetRelease.fileSize === 'number' &&
+        Number.isInteger(targetRelease.fileSize) &&
+        targetRelease.fileSize > 0
+      ) {
+        headers.set('Content-Length', String(targetRelease.fileSize));
+      }
+
+      if (streamResult.status === 206 && streamResult.contentRange) {
+        headers.set('Content-Range', streamResult.contentRange);
+      }
+
+      headers.set(
+        'Access-Control-Expose-Headers',
+        'Content-Disposition, Content-Length, Content-Range, Accept-Ranges, ETag, X-Release-Id, X-Release-Version, X-Release-Sha256'
+      );
+
+      return new Response(method === 'HEAD' ? null : streamResult.body, {
+        status: streamResult.status,
+        headers,
+      });
     }
 
     // 4. POST /api/devices/register

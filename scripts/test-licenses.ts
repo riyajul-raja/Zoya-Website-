@@ -435,9 +435,9 @@ async function runTests() {
       method: 'POST',
       url: '/api/admin/login',
       headers: {
-        host: 'zoyalive.vercel.app',
+        host: 'zoya.voicehq.workers.dev',
         'x-forwarded-proto': 'https',
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: { pin: TEST_ADMIN_PIN },
     });
@@ -453,7 +453,7 @@ async function runTests() {
     );
     assert.equal(
       pinLoginSuccess.headers['access-control-allow-origin'],
-      'https://zoyalive.vercel.app',
+      'https://zoya.voicehq.workers.dev',
       'Admin API CORS must reflect only the legitimate website origin'
     );
     const adminToken: string = pinLoginSuccess.json.token;
@@ -464,7 +464,7 @@ async function runTests() {
       method: 'GET',
       url: '/api/admin/session',
       headers: {
-        host: 'zoyalive.vercel.app',
+        host: 'zoya.voicehq.workers.dev',
         'x-forwarded-proto': 'https',
         origin: 'https://evil-attacker.example',
       },
@@ -488,7 +488,7 @@ async function runTests() {
       method: 'POST',
       url: '/api/admin/licenses',
       headers: {
-        host: 'zoyalive.vercel.app',
+        host: 'zoya.voicehq.workers.dev',
         'x-forwarded-proto': 'https',
         origin: 'https://evil-attacker.example',
         cookie: adminCookiePair,
@@ -503,7 +503,7 @@ async function runTests() {
       method: 'POST',
       url: '/api/admin/logout',
       headers: {
-        host: 'zoyalive.vercel.app',
+        host: 'zoya.voicehq.workers.dev',
         'x-forwarded-proto': 'https',
         origin: 'https://evil-attacker.example',
         cookie: adminCookiePair,
@@ -524,9 +524,9 @@ async function runTests() {
       method: 'POST',
       url: '/api/admin/logout',
       headers: {
-        host: 'zoyalive.vercel.app',
+        host: 'zoya.voicehq.workers.dev',
         'x-forwarded-proto': 'https',
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
         Authorization: `Bearer ${adminToken}`,
       },
     });
@@ -1139,27 +1139,27 @@ async function runTests() {
     assert.ok(fetchedRel);
     assert.equal(fetchedRel?.versionName, '2.5.0');
 
-    // Verify canonical production domain https://zoyalive.vercel.app and generated release links
+    // Verify canonical production domain https://zoya.voicehq.workers.dev and generated release links
     assert.equal(
       DEFAULT_PRODUCTION_SITE_URL,
-      'https://zoyalive.vercel.app',
-      'DEFAULT_PRODUCTION_SITE_URL must be https://zoyalive.vercel.app'
+      'https://zoya.voicehq.workers.dev',
+      'DEFAULT_PRODUCTION_SITE_URL must be https://zoya.voicehq.workers.dev'
     );
     assert.equal(
       getPublicSiteOrigin(),
-      'https://zoyalive.vercel.app',
-      'getPublicSiteOrigin() must return https://zoyalive.vercel.app'
+      'https://zoya.voicehq.workers.dev',
+      'getPublicSiteOrigin() must return https://zoya.voicehq.workers.dev'
     );
     const notifContent = buildReleaseNotificationContent(testRelease);
     assert.equal(
       notifContent.data.downloadUrl,
-      `https://zoyalive.vercel.app/api/releases/download?id=${testReleaseId}`,
-      'Generated FCM downloadUrl must use https://zoyalive.vercel.app without duplicate slashes'
+      `https://zoya.voicehq.workers.dev/api/releases/download?id=${testReleaseId}`,
+      'Generated FCM downloadUrl must use https://zoya.voicehq.workers.dev without duplicate slashes'
     );
     assert.equal(
       notifContent.data.manifestUrl,
-      'https://zoyalive.vercel.app/api/releases/manifest',
-      'Generated FCM manifestUrl must use https://zoyalive.vercel.app'
+      'https://zoya.voicehq.workers.dev/api/releases/manifest',
+      'Generated FCM manifestUrl must use https://zoya.voicehq.workers.dev'
     );
 
     await deleteRelease(testReleaseId);
@@ -1694,7 +1694,7 @@ async function runTests() {
     // ---------------------------------------------------------
     // 12. STAGE 2 — FAST ACTIVE (/api/licenses/activate) & SEPARATE READ-ONLY VERIFICATION (/api/licenses/verify)
     // ---------------------------------------------------------
-    console.log('Test 12: Stage 2 Fast Active (/api/licenses/activate), Read-Only Verify (/api/licenses/verify) & Vercel routing...');
+    console.log('Test 12: Stage 2 Fast Active (/api/licenses/activate), Read-Only Verify (/api/licenses/verify) & __route routing...');
     resetRateLimits();
 
     const s2Key = generateCryptographicLicenseKey();
@@ -1924,25 +1924,9 @@ async function runTests() {
     assert.equal(verifyOutageRes.statusCode, 503);
     assert.equal(verifyOutageRes.json?.code, 'STORAGE_UNAVAILABLE');
 
-    // 12h. Vercel rewrite routing check (/api/devices/register?__route=...) + vercel.json assertions
-    const vercelConfig = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf-8'));
-    const rewrites = vercelConfig.rewrites as Array<{ source: string; destination: string }>;
-    assert.ok(
-      rewrites.some(
-        (r) =>
-          r.source === '/api/licenses/activate' &&
-          r.destination === '/api/devices/register?__route=/api/licenses/activate'
-      ),
-      'vercel.json must rewrite /api/licenses/activate'
-    );
-    assert.ok(
-      rewrites.some(
-        (r) =>
-          r.source === '/api/licenses/verify' &&
-          r.destination === '/api/devices/register?__route=/api/licenses/verify'
-      ),
-      'vercel.json must rewrite /api/licenses/verify'
-    );
+    // 12h. Legacy hosting config removal & __route query dispatch check (/api/devices/register?__route=...)
+    assert.equal(fs.existsSync(path.resolve(process.cwd(), 'scripts', 'build-api.js')), false);
+    assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api')), false);
 
     const rewrittenActivateRes = await invokeHandler({
       method: 'POST',
@@ -2053,7 +2037,7 @@ async function runTests() {
       'Repeated /api/licenses/validate must not push routine validated entries to auditLog'
     );
 
-    console.log('  ✓ Passed Stage 2 Fast Active, Read-Only Verify, cache bypass & Vercel rewrite checks.');
+    console.log('  ✓ Passed Stage 2 Fast Active, Read-Only Verify, cache bypass & __route checks.');
 
     // ---------------------------------------------------------
     // 13. LICENSE LOGOUT / DEVICE UNBIND (ADMIN TRANSACTION, COOLDOWN BYPASS, PREVIOUS-DEVICE GUARD & CONCURRENCY)
@@ -2266,23 +2250,8 @@ async function runTests() {
       return { ok: true, messageId: `projects/zoya-updates/messages/test_${capturedFcmPayloads.length}` };
     });
 
-    // 14a. Verify Vercel rewrite and 8-function serverless limit
-    const vercelCfgFcm = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf-8'));
-    assert.ok(
-      (vercelCfgFcm.rewrites as Array<{ source: string; destination: string }>).some(
-        (r) =>
-          r.source === '/api/licenses/fcm/register' &&
-          r.destination === '/api/devices/register?__route=/api/licenses/fcm/register'
-      ),
-      'vercel.json must rewrite /api/licenses/fcm/register to /api/devices/register'
-    );
-    const apiDir = path.resolve(process.cwd(), 'api');
-    const collectFiles = (dir: string): string[] =>
-      fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-        const full = path.join(dir, entry.name);
-        return entry.isDirectory() ? collectFiles(full) : [full];
-      });
-    assert.equal(collectFiles(apiDir).length, 8, 'Vercel serverless function count under api/ must remain 8');
+    // 14a. Confirm obsolete multi-wrapper serverless build files remain removed
+    assert.equal(fs.existsSync(path.resolve(process.cwd(), 'api')), false);
 
     // Create a fresh license for FCM tests
     const fcmCreateRes = await invokeHandler({
@@ -2402,7 +2371,7 @@ async function runTests() {
     assert.equal(regMismatch.statusCode, 403);
     assert.equal(regMismatch.json?.code, 'DEVICE_MISMATCH');
 
-    // 14e. Valid FCM token registration via Vercel rewrite route & token replacement
+    // 14e. Valid FCM token registration via __route query dispatch & token replacement
     const regValid1 = await invokeHandler({
       method: 'POST',
       url: '/api/devices/register?__route=/api/licenses/fcm/register',
@@ -2683,7 +2652,7 @@ async function runTests() {
     console.log('Test 15: ES256 asymmetric entitlement signing, strict claim verification, HMAC rejection, JWKS & rotation...');
     resetRateLimits();
 
-    // 15a. Public JWKS endpoint (direct + Vercel rewrite + method enforcement + zero private fields)
+    // 15a. Public JWKS endpoint (direct + __route query dispatch + method enforcement + zero private fields)
     const jwksMethodErr = await invokeHandler({
       method: 'POST',
       url: '/api/licenses/jwks',
@@ -2715,7 +2684,7 @@ async function runTests() {
       method: 'GET',
       url: '/api/devices/register?__route=/api/licenses/jwks',
     });
-    assert.equal(jwksRewriteRes.statusCode, 200, 'Vercel rewrite route for /api/licenses/jwks must return 200');
+    assert.equal(jwksRewriteRes.statusCode, 200, '__route dispatch for /api/licenses/jwks must return 200');
     assert.deepEqual(jwksRewriteRes.json, jwksRes.json);
 
     // 15b. Fresh license: unactivated check returns NO active token; activation returns ES256 token verifiable with public JWK
@@ -3262,7 +3231,7 @@ async function runTests() {
     assert.equal(preSeededDraft.assets[0].size, v103Apk.length);
     assert.equal(await verifyStoredChunks(v103StorageKey, 1), true, 'Firestore chunks must NOT be deleted on publish');
 
-    // 16e. Verify GET /api/releases/download?id=... issues a 302 redirect to GitHub CDN without streaming bytes from Vercel
+    // 16e. Verify GET /api/releases/download?id=... issues a 302 redirect to GitHub CDN without streaming bytes locally
     const ghDownloadGetRes = await invokeHandler({
       method: 'GET',
       url: `/api/releases/download?id=${v103DraftId}`,
@@ -3273,7 +3242,7 @@ async function runTests() {
         ghDownloadGetRes.headers['location'].startsWith('https://objects.githubusercontent.com/'),
       '302 Location header must point to resolved GitHub asset CDN URL'
     );
-    assert.equal(ghDownloadGetRes.rawBody.length, 0, '302 redirect response must transfer 0 APK binary bytes from Vercel');
+    assert.equal(ghDownloadGetRes.rawBody.length, 0, '302 redirect response must transfer 0 APK binary bytes locally');
 
     // Verify GET /api/releases/latest strips all internal GitHub fields & never exposes token
     process.env.GITHUB_RELEASES_TOKEN = 'ghp_SUPER_SECRET_TEST_TOKEN_DO_NOT_LEAK_12345';

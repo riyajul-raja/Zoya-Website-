@@ -4,7 +4,7 @@ import path from 'path';
 import { defineConfig, Plugin } from 'vite';
 
 const PRODUCTION_API_ORIGIN = (
-  process.env.PUBLIC_SITE_URL || 'https://zoyalive.vercel.app'
+  process.env.PUBLIC_SITE_URL || 'https://zoya.voicehq.workers.dev'
 ).replace(/\/+$/, '');
 
 function hasLocalFirebaseAdminCredentials(): boolean {
@@ -18,7 +18,7 @@ interface ProxyRouteRule {
   pattern: RegExp;
 }
 
-// Strict allowlist of Admin Portal endpoints proxied to the live Vercel backend
+// Strict allowlist of Admin Portal endpoints proxied to the live Cloudflare Worker backend
 // when FIREBASE_SERVICE_ACCOUNT_JSON is not configured in the local container.
 // Public routes (/api/devices/register, /api/licenses/validate, /api/releases/*)
 // and unknown routes are NEVER proxied to avoid unintended production mutations.
@@ -62,7 +62,7 @@ function apiDevMiddleware(): Plugin {
             const pathname = parsedUrl.pathname.replace(/\/+$/, '') || '/';
             const method = (req.method || 'GET').toUpperCase();
 
-            // Proxy to live Vercel backend ONLY if local Firebase Admin credentials
+            // Proxy to live Cloudflare Worker backend ONLY if local Firebase Admin credentials
             // are missing AND the requested route is on the strict Admin allowlist.
             if (!hasLocalFirebaseAdminCredentials() && isAllowedAdminProxyRoute(method, pathname)) {
               const targetUrl = `${PRODUCTION_API_ORIGIN}${req.url}`;

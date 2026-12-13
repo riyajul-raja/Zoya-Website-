@@ -306,7 +306,7 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
         setRevealedKey(null);
         setRevealError(null);
       } catch {
-        setError('Network error while loading your Zoyalive account. Please check your connection.');
+        setError('Network error while loading your Zoya Voice Assistant account. Please check your connection.');
       } finally {
         setLoading(false);
         setRefreshing(false);
@@ -538,31 +538,31 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
     <div className="min-h-screen flex flex-col relative z-10">
       {/* Top Account Navigation Bar */}
       <header className="sticky top-0 z-40 bg-white/80 backdrop-blur-xl border-b border-pink-200/75 shadow-[0_8px_30px_rgba(219,39,119,0.05)]">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="max-w-5xl xl:max-w-6xl mx-auto px-3 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2.5 sm:gap-4">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={onBackHome}
-              className="inline-flex items-center gap-2 px-3 py-2 min-h-[42px] rounded-xl text-sm font-medium text-zinc-700 hover:text-pink-600 hover:bg-pink-50/70 border border-pink-200/70 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 sm:gap-2 px-3 py-2 min-h-[44px] rounded-xl text-xs sm:text-sm font-medium text-zinc-700 hover:text-pink-600 hover:bg-pink-50/70 border border-pink-200/70 transition-colors cursor-pointer shrink-0"
             >
               <ArrowLeft className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span className="hidden sm:inline">Back to Website</span>
               <span className="sm:hidden">Home</span>
             </button>
-            <div className="hidden sm:flex items-center gap-2 pl-2 border-l border-pink-100">
+            <div className="hidden md:flex items-center gap-2 pl-2 border-l border-pink-100 min-w-0">
               <ZoyaLogo size="xs" showText={false} />
-              <span className="text-sm font-bold text-zinc-900 tracking-tight">
-                Zoyalive Account
+              <span className="text-sm font-bold text-zinc-900 tracking-tight truncate">
+                Zoya Voice Assistant Account
               </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
             <button
               type="button"
               onClick={() => fetchDashboard(true)}
               disabled={refreshing || loading}
-              className="inline-flex items-center justify-center p-2.5 min-h-[42px] min-w-[42px] rounded-xl text-zinc-600 hover:text-pink-600 hover:bg-pink-50/80 border border-pink-200/70 transition-colors cursor-pointer disabled:opacity-50"
+              className="inline-flex items-center justify-center p-2.5 min-h-[44px] min-w-[44px] rounded-xl text-zinc-600 hover:text-pink-600 hover:bg-pink-50/80 border border-pink-200/70 transition-colors cursor-pointer disabled:opacity-50"
               aria-label="Refresh account status"
               title="Refresh account status"
             >
@@ -576,7 +576,7 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
               type="button"
               onClick={handleSignOutClick}
               disabled={signingOut}
-              className="inline-flex items-center gap-2 px-3.5 py-2 min-h-[42px] rounded-xl text-xs sm:text-sm font-semibold text-rose-700 bg-rose-50/80 hover:bg-rose-100/90 border border-rose-200/80 transition-colors cursor-pointer disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-3.5 py-2 min-h-[44px] rounded-xl text-xs sm:text-sm font-semibold text-rose-700 bg-rose-50/80 hover:bg-rose-100/90 border border-rose-200/80 transition-colors cursor-pointer disabled:opacity-60"
             >
               {signingOut ? (
                 <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
@@ -590,7 +590,7 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
       </header>
 
       {/* Main Dashboard Content */}
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-12">
+      <main className="flex-1 max-w-5xl xl:max-w-6xl w-full mx-auto px-3 sm:px-6 lg:px-8 py-6 sm:py-10 lg:py-12 min-w-0">
         <motion.div
           initial={shouldReduceMotion ? { opacity: 1, y: 0 } : { opacity: 0, y: 12 }}
           animate={{ opacity: 1, y: 0 }}
@@ -599,18 +599,18 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
         >
           {/* Welcome Header */}
           <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
-            <div>
-              <p className="text-xs font-semibold uppercase tracking-[0.18em] text-pink-600 mb-1.5">
-                Zoyalive Account Dashboard
+            <div className="min-w-0">
+              <p className="text-[11px] sm:text-xs font-semibold uppercase tracking-[0.18em] text-pink-600 mb-1.5">
+                Zoya Voice Assistant Account Dashboard
               </p>
-              <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-zinc-900">
+              <h1 className="text-fluid-h2 font-extrabold tracking-tight text-zinc-900 break-words">
                 Welcome back, {dashboardUser.name}
               </h1>
-              <p className="mt-1 text-sm text-zinc-600">
+              <p className="mt-1 text-[13px] sm:text-sm text-zinc-600">
                 Manage your verified Google account details and inspect your Zoya AI license status.
               </p>
             </div>
-            <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-2xl bg-white/80 border border-pink-200/75 text-xs font-medium text-zinc-700 self-start sm:self-auto">
+            <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-2xl bg-white/80 border border-pink-200/75 text-xs font-medium text-zinc-700 self-start sm:self-auto shrink-0">
               <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
               <span>Verified Google Session</span>
             </div>
@@ -619,17 +619,19 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
           {error && (
             <div
               role="alert"
-              className="rounded-2xl bg-rose-50/95 border border-rose-200 p-4 flex items-start gap-3 text-sm text-rose-800"
+              className="rounded-2xl bg-rose-50/95 border border-rose-200 p-4 flex flex-col sm:flex-row sm:items-center gap-3 text-sm text-rose-800"
             >
-              <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
-              <div className="flex-1">
-                <p className="font-semibold">Unable to refresh account data</p>
-                <p className="text-xs text-rose-700 mt-0.5">{error}</p>
+              <div className="flex items-start gap-3 flex-1 min-w-0">
+                <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="min-w-0">
+                  <p className="font-semibold">Unable to refresh account data</p>
+                  <p className="text-xs text-rose-700 mt-0.5 break-words">{error}</p>
+                </div>
               </div>
               <button
                 type="button"
                 onClick={() => fetchDashboard(true)}
-                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-white text-rose-700 border border-rose-200 hover:bg-rose-100/60 transition-colors cursor-pointer"
+                className="px-3.5 py-2 min-h-[44px] sm:min-h-[38px] rounded-xl text-xs font-semibold bg-white text-rose-700 border border-rose-200 hover:bg-rose-100/60 transition-colors cursor-pointer shrink-0 self-start sm:self-auto"
               >
                 Retry
               </button>
@@ -637,11 +639,11 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
           )}
 
           {/* Grid: Profile Card + License Management Card */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6">
             {/* 1. Account Profile Card */}
             <section
               aria-labelledby="account-profile-heading"
-              className="lg:col-span-5 glass-panel rounded-3xl p-6 sm:p-7 flex flex-col justify-between"
+              className="lg:col-span-5 glass-panel rounded-2xl sm:rounded-3xl p-4 sm:p-6 lg:p-7 flex flex-col justify-between min-w-0"
             >
               <div>
                 <div className="flex items-center justify-between gap-2 pb-4 border-b border-pink-100">
@@ -731,7 +733,7 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
             {/* 2. License Management Card */}
             <section
               aria-labelledby="license-management-heading"
-              className="lg:col-span-7 glass-panel rounded-3xl p-6 sm:p-7 flex flex-col justify-between"
+              className="lg:col-span-7 glass-panel rounded-2xl sm:rounded-3xl p-4 sm:p-6 lg:p-7 flex flex-col justify-between min-w-0"
             >
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-pink-100">
@@ -754,16 +756,16 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                     <p className="text-sm font-medium">Verifying your Zoya AI license status...</p>
                   </div>
                 ) : licenseSummary && licenseSummary.license ? (
-                  <div className="mt-6 space-y-5">
+                  <div className="mt-5 sm:mt-6 space-y-5">
                     {/* License Overview */}
-                    <div className="rounded-2xl bg-gradient-to-br from-[#140e21] via-[#1c132d] to-[#130d1f] text-white p-5 sm:p-6 border border-pink-400/20 shadow-lg relative overflow-hidden">
+                    <div className="rounded-2xl bg-gradient-to-br from-[#140e21] via-[#1c132d] to-[#130d1f] text-white p-4 sm:p-6 border border-pink-400/20 shadow-lg relative overflow-hidden">
                       <div
                         aria-hidden="true"
                         className="pointer-events-none absolute -top-12 -right-12 w-40 h-40 rounded-full bg-pink-500/20 blur-2xl"
                       />
-                      <div className="relative z-10 flex flex-col gap-4">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold uppercase tracking-[0.16em] text-pink-300">
+                      <div className="relative z-10 flex flex-col gap-3.5 sm:gap-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] sm:text-xs font-semibold uppercase tracking-[0.16em] text-pink-300">
                             Zoya AI · {licenseSummary.license.licenseType} License
                           </span>
                           <span className="text-[11px] text-zinc-400">
@@ -775,18 +777,18 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                         </div>
 
                         {/* License Key Row */}
-                        <div className="flex flex-wrap items-center justify-between gap-3 bg-white/[0.06] border border-white/10 rounded-xl px-4 py-3">
-                          <code className="font-mono text-sm sm:text-base tracking-wider text-white select-all">
+                        <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 bg-white/[0.06] border border-white/10 rounded-xl px-3 sm:px-4 py-2.5 sm:py-3">
+                          <code className="font-mono text-[13px] min-[375px]:text-sm sm:text-base tracking-wider text-white select-all break-all min-w-0">
                             {revealedKey || licenseSummary.license.maskedKey}
                           </code>
 
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 shrink-0">
                             {licenseSummary.license.canRevealKey && (
                               <button
                                 type="button"
                                 onClick={handleToggleRevealKey}
                                 disabled={revealingKey}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer disabled:opacity-60"
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[38px] rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer disabled:opacity-60"
                               >
                                 {revealingKey ? (
                                   <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
@@ -803,7 +805,7 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                               <button
                                 type="button"
                                 onClick={() => handleCopyKey(revealedKey)}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-pink-500/80 hover:bg-pink-500 text-white transition-colors cursor-pointer"
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[38px] rounded-lg text-xs font-semibold bg-pink-500/80 hover:bg-pink-500 text-white transition-colors cursor-pointer"
                               >
                                 {copiedKey ? (
                                   <Check className="w-3.5 h-3.5" aria-hidden="true" />
@@ -974,7 +976,7 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                                 onClick={handleOpenUnlinkModal}
                                 disabled={unlinkingDevice || cooldownUiState.active}
                                 aria-disabled={unlinkingDevice || cooldownUiState.active}
-                                className="inline-flex items-center justify-center gap-2 px-3.5 py-2 min-h-[38px] rounded-xl text-xs font-semibold text-rose-700 bg-white hover:bg-rose-50 border border-rose-200/90 transition-colors cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-white"
+                                className="inline-flex items-center justify-center gap-2 px-3.5 py-2 min-h-[44px] sm:min-h-[40px] rounded-xl text-xs font-semibold text-rose-700 bg-white hover:bg-rose-50 border border-rose-200/90 transition-colors cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-white"
                               >
                                 <Unlink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                                 <span>Unlink This Device</span>
@@ -993,14 +995,14 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                   </div>
                 ) : (
                   /* No License Linked / Not Purchased */
-                  <div className="mt-6 rounded-2xl bg-pink-50/45 border border-pink-100 p-6 sm:p-7 text-center">
+                  <div className="mt-6 rounded-2xl bg-pink-50/45 border border-pink-100 p-5 sm:p-7 text-center">
                     <div className="w-12 h-12 rounded-2xl bg-white border border-pink-200/80 shadow-xs mx-auto flex items-center justify-center mb-4">
                       <KeyRound className="w-6 h-6 text-pink-500" aria-hidden="true" />
                     </div>
                     <h3 className="text-base sm:text-lg font-bold text-zinc-900">
                       No Zoya AI License Linked Yet
                     </h3>
-                    <p className="mt-2 text-xs sm:text-sm text-zinc-600 max-w-md mx-auto leading-relaxed">
+                    <p className="mt-2 text-xs sm:text-sm text-zinc-600 max-w-md mx-auto leading-relaxed break-words">
                       We checked your verified Google account ({dashboardUser.email}) and did not
                       find an active Zoya AI Lifetime License linked to it yet.
                     </p>
@@ -1015,13 +1017,13 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
               {/* Footer Security Note */}
               <div className="mt-6 pt-4 border-t border-pink-100 flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500">
                 <span className="inline-flex items-center gap-1.5">
-                  <ShieldCheck className="w-3.5 h-3.5 text-pink-500" aria-hidden="true" />
-                  <span>License records are verified directly on the Zoyalive server.</span>
+                  <ShieldCheck className="w-3.5 h-3.5 text-pink-500 shrink-0" aria-hidden="true" />
+                  <span>License records are verified directly on the Zoya Voice Assistant server.</span>
                 </span>
                 <button
                   type="button"
                   onClick={onBackHome}
-                  className="font-semibold text-pink-600 hover:text-pink-700 hover:underline cursor-pointer"
+                  className="font-semibold text-pink-600 hover:text-pink-700 hover:underline cursor-pointer min-h-[44px] sm:min-h-[36px] inline-flex items-center"
                 >
                   Download Zoya APK →
                 </button>
@@ -1039,26 +1041,26 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
           aria-labelledby="unlink-android-device-modal-title"
           data-testid="unlink-device-confirm-backdrop"
           onClick={handleCloseUnlinkModal}
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/60 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-zinc-950/60 backdrop-blur-xs"
         >
           <div
             data-testid="unlink-device-confirm-modal"
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-3xl bg-white border border-pink-200/90 p-5 sm:p-6 shadow-2xl space-y-4 text-zinc-900"
+            className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-2xl sm:rounded-3xl bg-white border border-pink-200/90 p-4 sm:p-6 shadow-2xl space-y-4 text-zinc-900"
           >
             <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-3 min-w-0">
                 <div className="w-10 h-10 rounded-2xl bg-rose-50 border border-rose-200 flex items-center justify-center text-rose-600 shrink-0">
                   <Unlink className="w-5 h-5" aria-hidden="true" />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <h3
                     id="unlink-android-device-modal-title"
                     className="text-base sm:text-lg font-bold text-zinc-900"
                   >
                     Unlink Android Device?
                   </h3>
-                  <p className="text-xs text-zinc-500">
+                  <p className="text-xs text-zinc-500 break-words">
                     Bound Device:{' '}
                     <strong
                       data-testid="unlink-modal-device-model"
@@ -1076,7 +1078,7 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                 onClick={handleCloseUnlinkModal}
                 disabled={unlinkingDevice}
                 aria-label="Close confirmation dialog"
-                className="p-1.5 rounded-xl text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 transition-colors cursor-pointer disabled:opacity-50"
+                className="p-2 min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
               >
                 <X className="w-4 h-4" aria-hidden="true" />
               </button>
@@ -1085,7 +1087,7 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
             <div className="p-3.5 rounded-2xl bg-pink-50/60 border border-pink-100 text-xs text-zinc-700 space-y-2 leading-relaxed">
               <div className="flex items-center justify-between gap-2 pb-2 border-b border-pink-100">
                 <span className="text-zinc-500">Currently Bound Model</span>
-                <strong className="font-semibold text-zinc-900">
+                <strong className="font-semibold text-zinc-900 text-right break-words">
                   {licenseSummary.license.linkedDevice.deviceModel}
                 </strong>
               </div>
@@ -1139,7 +1141,7 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                 data-testid="cancel-unlink-device-button"
                 onClick={handleCloseUnlinkModal}
                 disabled={unlinkingDevice}
-                className="px-4 py-2.5 min-h-[40px] rounded-xl text-xs font-semibold text-zinc-700 bg-zinc-100 hover:bg-zinc-200/80 transition-colors cursor-pointer disabled:opacity-50"
+                className="px-4 py-2.5 min-h-[44px] rounded-xl text-xs font-semibold text-zinc-700 bg-zinc-100 hover:bg-zinc-200/80 transition-colors cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
@@ -1148,7 +1150,7 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                 data-testid="confirm-unlink-device-button"
                 onClick={handleConfirmUnlinkDevice}
                 disabled={unlinkingDevice}
-                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[40px] rounded-xl text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 transition-colors cursor-pointer disabled:opacity-60"
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 transition-colors cursor-pointer disabled:opacity-60"
               >
                 {unlinkingDevice ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />

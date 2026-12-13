@@ -47,6 +47,7 @@ import {
   deleteGitHubReleaseForDraft,
   finalizeGitHubReleasePublication,
   getGitHubReleasesConfig,
+  isAllowedGitHubAssetUrl,
   revertGitHubReleaseToDraft,
   streamAndVerifyGitHubDraftApk,
   verifyGitHubDraftReleaseAssetForPublish,
@@ -54,17 +55,20 @@ import {
 } from '../releases/githubReleases';
 import {
   type ReleaseMetadata,
+  ReleaseMigrationConflictError,
   WorkerReleaseStorageError,
   acquireReleasePublishLock,
   deleteRelease,
   getAllReleases,
   getLatestPublishedRelease,
   getReleaseById,
+  migrateReleaseGitHubMetadata,
   releaseReleasePublishLock,
   resolveReleaseBinaryVerified,
   saveRelease,
   updateReleaseNotificationMetadata,
 } from '../releases/storage';
+import { isValidReleaseId } from '../releases/routes';
 import type { WorkerRequestContext } from '../types';
 import {
   AdminAuthConfigurationError,
@@ -697,8 +701,12 @@ export async function handleWorkerAdminRoutes(
 
         // Step 2: Flip GitHub Draft Release to live published (draft: false)
         let githubPublishedLive = false;
+        let publishedGitHubRelease = null;
         try {
-          await finalizeGitHubReleasePublication(ghAssetCheck.githubReleaseId, ghDeps);
+          publishedGitHubRelease = await finalizeGitHubReleasePublication(
+            ghAssetCheck.githubReleaseId,
+            ghDeps
+          );
           githubPublishedLive = true;
         } catch (ghErr) {
           if (ghErr instanceof GitHubReleasesError) {
@@ -713,6 +721,41 @@ export async function handleWorkerAdminRoutes(
           );
         }
 
+        // Resolve canonical post-publish GitHub asset metadata (GitHub may update
+        // browser_download_url from an untagged draft URL to the published tag URL).
+        const publishedAssets = Array.isArray(publishedGitHubRelease?.assets)
+          ? publishedGitHubRelease.assets
+          : [];
+        const publishedAsset =
+          publishedAssets.find((a) => a && a.id === ghAssetCheck.githubAssetId) ||
+          publishedAssets.find(
+            (a) => a && typeof a.name === 'string' && a.name.toLowerCase().endsWith('.apk')
+          );
+        const publishedAssetUrl = String(publishedAsset?.browser_download_url || '').trim();
+        const canonicalGitHubDownloadUrl = isAllowedGitHubAssetUrl(publishedAssetUrl)
+          ? publishedAssetUrl
+          : ghAssetCheck.githubDownloadUrl || draft.githubDownloadUrl || '';
+        const canonicalGitHubAssetId =
+          typeof publishedAsset?.id === 'number' && publishedAsset.id > 0
+            ? publishedAsset.id
+            : ghAssetCheck.githubAssetId;
+        const canonicalGitHubTagName =
+          (publishedGitHubRelease?.tag_name || '').trim() ||
+          ghAssetCheck.githubTagName ||
+          draft.githubTagName;
+
+        if (!canonicalGitHubAssetId || !isAllowedGitHubAssetUrl(canonicalGitHubDownloadUrl)) {
+          if (githubPublishedLive) {
+            await revertGitHubReleaseToDraft(ghAssetCheck.githubReleaseId, ghDeps);
+          }
+          return writeError(
+            headers,
+            502,
+            'Published GitHub Release is missing a verified APK asset download URL. Release was reverted to draft.',
+            'GITHUB_ASSET_VERIFICATION_FAILED'
+          );
+        }
+
         // Step 3: Commit isPublished: true to Cloud Firestore with 3x retry & atomic rollback
         const publishMs = nowMsFn();
         const nowIso = new Date(publishMs).toISOString();
@@ -724,15 +767,16 @@ export async function handleWorkerAdminRoutes(
           versionCode,
           applicationId,
           fileSize: ghAssetCheck.verifiedSize,
+          downloadUrl: draft.downloadUrl || `/api/releases/download?id=${draft.id}`,
           releaseNotes: cleanReleaseNotes,
           releaseDate: serverReleaseDate,
           isPublished: true,
           binaryVerified: true,
           storageBackend: 'github',
           githubReleaseId: ghAssetCheck.githubReleaseId,
-          githubAssetId: ghAssetCheck.githubAssetId,
-          githubTagName: ghAssetCheck.githubTagName || draft.githubTagName,
-          githubDownloadUrl: ghAssetCheck.githubDownloadUrl || draft.githubDownloadUrl,
+          githubAssetId: canonicalGitHubAssetId,
+          githubTagName: canonicalGitHubTagName,
+          githubDownloadUrl: canonicalGitHubDownloadUrl,
           publishedAt: nowIso,
           updatedAt: nowIso,
         };
@@ -796,6 +840,372 @@ export async function handleWorkerAdminRoutes(
         });
       } finally {
         await releaseReleasePublishLock(services.firestore, draftId, lock.lockToken);
+      }
+    }
+
+    // 8b. POST /api/admin/releases/:id/migrate-github (In-place migration of legacy published release)
+    if (
+      pathname.startsWith('/api/admin/releases/') &&
+      pathname.endsWith('/migrate-github')
+    ) {
+      if (method !== 'POST') {
+        return writeError(
+          headers,
+          405,
+          `Method ${method} Not Allowed on /api/admin/releases/:id/migrate-github. Expected POST.`
+        );
+      }
+
+      const rawId = pathname
+        .slice('/api/admin/releases/'.length, -'/migrate-github'.length)
+        .replace(/\/+$/, '')
+        .trim();
+      if (!isValidReleaseId(rawId)) {
+        return writeError(headers, 400, 'Invalid release ID format.', 'INVALID_RELEASE_ID');
+      }
+
+      if (!services.firestore) {
+        return writeError(
+          headers,
+          503,
+          'Persistent storage (Cloud Firestore) is unavailable.',
+          'STORAGE_UNAVAILABLE'
+        );
+      }
+
+      const ghConfig = getGitHubReleasesConfig(env);
+      const githubReady = Boolean(context.githubAdapter || ghConfig.configured);
+      if (!githubReady) {
+        return writeError(
+          headers,
+          503,
+          'GitHub Releases storage credentials (GITHUB_RELEASES_TOKEN) are not configured on this Worker.',
+          'GITHUB_STORAGE_NOT_CONFIGURED'
+        );
+      }
+
+      assertProductionGitHubTargetSafe(env);
+
+      const rawFilename = (request.headers.get('x-filename') || '').trim();
+      const rawBase = rawFilename.split(/[/\\]/).pop() || '';
+      const safeFileName = rawBase.replace(/[^a-zA-Z0-9._-]/g, '_');
+      if (!safeFileName || !safeFileName.toLowerCase().endsWith('.apk')) {
+        return writeError(
+          headers,
+          400,
+          'Invalid APK filename: x-filename header must end with .apk.',
+          'INVALID_APK_FILENAME'
+        );
+      }
+
+      const rawFileSize = (request.headers.get('x-file-size') || '').trim();
+      const expectedFileSize = Number(rawFileSize);
+      if (
+        !rawFileSize ||
+        !Number.isInteger(expectedFileSize) ||
+        expectedFileSize < GITHUB_STREAM_MIN_APK_FILE_SIZE ||
+        expectedFileSize > GITHUB_STREAM_MAX_APK_FILE_SIZE
+      ) {
+        return writeError(
+          headers,
+          400,
+          `Invalid x-file-size header: expected an integer between ${GITHUB_STREAM_MIN_APK_FILE_SIZE} and ${GITHUB_STREAM_MAX_APK_FILE_SIZE} bytes.`,
+          'INVALID_APK_SIZE'
+        );
+      }
+
+      const contentLengthHeader = (request.headers.get('content-length') || '').trim();
+      if (contentLengthHeader) {
+        const parsedContentLength = Number(contentLengthHeader);
+        if (!Number.isInteger(parsedContentLength) || parsedContentLength !== expectedFileSize) {
+          return writeError(
+            headers,
+            400,
+            `Content-Length (${contentLengthHeader}) does not match declared x-file-size (${expectedFileSize}).`,
+            'CONTENT_LENGTH_MISMATCH'
+          );
+        }
+      }
+
+      const expectedSha256 = (request.headers.get('x-file-sha256') || '').trim().toLowerCase();
+      if (!/^[a-f0-9]{64}$/.test(expectedSha256)) {
+        return writeError(
+          headers,
+          400,
+          'Valid 64-character lowercase SHA-256 hex digest is required in x-file-sha256 header.',
+          'INVALID_SHA256'
+        );
+      }
+
+      const versionNameHint = (request.headers.get('x-version-name') || '').trim();
+      const versionCodeHint = Number((request.headers.get('x-version-code') || '').trim());
+      if (!versionNameHint || !Number.isInteger(versionCodeHint) || versionCodeHint <= 0) {
+        return writeError(
+          headers,
+          400,
+          'Valid x-version-name and positive integer x-version-code headers are required.',
+          'INVALID_VERSION_HEADERS'
+        );
+      }
+
+      if (!request.body) {
+        return writeError(
+          headers,
+          400,
+          'Empty request body: raw APK binary stream is required.',
+          'EMPTY_UPLOAD_BODY'
+        );
+      }
+
+      const lock = await acquireReleasePublishLock(
+        services.firestore,
+        rawId,
+        adminUser.email,
+        nowMsFn()
+      );
+      if (!lock.acquired) {
+        return writeError(
+          headers,
+          409,
+          'Release migration/publication is already in progress for this release.',
+          'PUBLISH_IN_PROGRESS'
+        );
+      }
+
+      try {
+        const existing = await getReleaseById(services.firestore, rawId);
+        if (!existing) {
+          return writeError(headers, 404, 'Target release record not found.', 'RELEASE_NOT_FOUND');
+        }
+        if (!existing.isPublished) {
+          return writeError(
+            headers,
+            400,
+            'Only published legacy releases can be migrated in place.',
+            'RELEASE_NOT_PUBLISHED'
+          );
+        }
+
+        const alreadyMigrated = Boolean(
+          existing.storageBackend === 'github' &&
+            ((typeof existing.githubDownloadUrl === 'string' &&
+              isAllowedGitHubAssetUrl(existing.githubDownloadUrl)) ||
+              (typeof existing.githubAssetId === 'number' && existing.githubAssetId > 0))
+        );
+        if (alreadyMigrated) {
+          return writeError(
+            headers,
+            409,
+            `Release ${existing.id} is already backed by GitHub Releases.`,
+            'ALREADY_MIGRATED_TO_GITHUB'
+          );
+        }
+
+        if (existing.applicationId !== OFFICIAL_ZOYA_PACKAGE) {
+          return writeError(
+            headers,
+            400,
+            `Target release applicationId "${existing.applicationId}" does not match "${OFFICIAL_ZOYA_PACKAGE}".`,
+            'INVALID_PACKAGE_NAME'
+          );
+        }
+
+        if (expectedFileSize !== Number(existing.fileSize)) {
+          return writeError(
+            headers,
+            409,
+            `APK file size (${expectedFileSize} bytes) does not match existing release size (${existing.fileSize} bytes).`,
+            'MIGRATION_SIZE_MISMATCH'
+          );
+        }
+
+        const existingSha256 = String(existing.sha256 || '').trim().toLowerCase();
+        if (!existingSha256 || expectedSha256 !== existingSha256) {
+          return writeError(
+            headers,
+            409,
+            `APK SHA-256 (${expectedSha256}) does not match existing release checksum (${existingSha256}). Migration aborted.`,
+            'MIGRATION_CHECKSUM_MISMATCH'
+          );
+        }
+
+        if (
+          versionNameHint !== String(existing.versionName || '').trim() ||
+          versionCodeHint !== Number(existing.versionCode)
+        ) {
+          return writeError(
+            headers,
+            409,
+            `APK version (${versionNameHint} / ${versionCodeHint}) does not match existing release (${existing.versionName} / ${existing.versionCode}).`,
+            'MIGRATION_VERSION_MISMATCH'
+          );
+        }
+
+        const ghDeps = {
+          env,
+          fetchFn,
+          adapterOverride: context.githubAdapter,
+        };
+
+        const streamed = await streamAndVerifyGitHubDraftApk(
+          {
+            fileName: safeFileName,
+            expectedFileSize,
+            sha256: existingSha256,
+            versionNameHint: existing.versionName,
+            versionCodeHint: existing.versionCode,
+            expectedVersionName: existing.versionName,
+            allowEqualVersion: true,
+            releaseNotes: existing.releaseNotes || '',
+            bodyStream: request.body,
+          },
+          ghDeps
+        );
+
+        const ghAssetCheck = await verifyGitHubDraftReleaseAssetForPublish(
+          {
+            githubReleaseId: streamed.githubReleaseId,
+            githubAssetId: streamed.githubAssetId,
+            expectedFileSize: existing.fileSize,
+            expectedAssetName: streamed.githubAssetName,
+          },
+          ghDeps
+        );
+        if (!ghAssetCheck.valid) {
+          await deleteGitHubReleaseForDraft(
+            streamed.githubReleaseId,
+            streamed.githubTagName,
+            ghDeps
+          );
+          return writeError(
+            headers,
+            400,
+            `Cannot migrate release: ${ghAssetCheck.reason || 'GitHub draft APK asset failed verification.'}`,
+            'GITHUB_ASSET_VERIFICATION_FAILED'
+          );
+        }
+
+        let githubPublishedLive = false;
+        let publishedGitHubRelease = null;
+        try {
+          publishedGitHubRelease = await finalizeGitHubReleasePublication(
+            ghAssetCheck.githubReleaseId,
+            ghDeps
+          );
+          githubPublishedLive = true;
+        } catch (ghErr) {
+          if (ghErr instanceof GitHubReleasesError) {
+            return writeError(headers, ghErr.status, ghErr.message, ghErr.code);
+          }
+          return writeError(
+            headers,
+            502,
+            ghErr instanceof Error
+              ? ghErr.message
+              : 'Failed to publish GitHub Release for migration.'
+          );
+        }
+
+        const publishedAssets = Array.isArray(publishedGitHubRelease?.assets)
+          ? publishedGitHubRelease.assets
+          : [];
+        const publishedAsset =
+          publishedAssets.find((a) => a && a.id === ghAssetCheck.githubAssetId) ||
+          publishedAssets.find(
+            (a) => a && typeof a.name === 'string' && a.name.toLowerCase().endsWith('.apk')
+          );
+        const publishedAssetUrl = String(publishedAsset?.browser_download_url || '').trim();
+        const canonicalGitHubDownloadUrl = isAllowedGitHubAssetUrl(publishedAssetUrl)
+          ? publishedAssetUrl
+          : ghAssetCheck.githubDownloadUrl;
+        const canonicalGitHubAssetId =
+          typeof publishedAsset?.id === 'number' && publishedAsset.id > 0
+            ? publishedAsset.id
+            : ghAssetCheck.githubAssetId;
+        const canonicalGitHubTagName =
+          (publishedGitHubRelease?.tag_name || '').trim() ||
+          ghAssetCheck.githubTagName ||
+          streamed.githubTagName;
+
+        if (!canonicalGitHubAssetId || !isAllowedGitHubAssetUrl(canonicalGitHubDownloadUrl)) {
+          if (githubPublishedLive) {
+            await revertGitHubReleaseToDraft(ghAssetCheck.githubReleaseId, ghDeps);
+          }
+          return writeError(
+            headers,
+            502,
+            'Published GitHub Release is missing a verified APK asset download URL. Release was reverted to draft.',
+            'GITHUB_ASSET_VERIFICATION_FAILED'
+          );
+        }
+
+        let migratedRelease: ReleaseMetadata | null = null;
+        let lastFirestoreErr: unknown = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            migratedRelease = await migrateReleaseGitHubMetadata(
+              services.firestore,
+              existing.id,
+              {
+                versionName: existing.versionName,
+                versionCode: existing.versionCode,
+                fileSize: existing.fileSize,
+                sha256: existingSha256,
+              },
+              {
+                githubReleaseId: ghAssetCheck.githubReleaseId,
+                githubAssetId: canonicalGitHubAssetId,
+                githubTagName: canonicalGitHubTagName,
+                githubDownloadUrl: canonicalGitHubDownloadUrl,
+              },
+              nowMsFn()
+            );
+            break;
+          } catch (fsErr) {
+            if (fsErr instanceof ReleaseMigrationConflictError) {
+              if (githubPublishedLive) {
+                await revertGitHubReleaseToDraft(ghAssetCheck.githubReleaseId, ghDeps);
+              }
+              return writeError(headers, fsErr.status, fsErr.message, fsErr.code);
+            }
+            lastFirestoreErr = fsErr;
+            if (attempt < 3) {
+              await new Promise((resolve) => setTimeout(resolve, 150 * attempt));
+            }
+          }
+        }
+
+        if (!migratedRelease) {
+          if (githubPublishedLive) {
+            await revertGitHubReleaseToDraft(ghAssetCheck.githubReleaseId, ghDeps);
+          }
+          console.error(
+            'Firestore commit failed during release migration; reverted GitHub release to draft:',
+            lastFirestoreErr
+          );
+          return writeError(
+            headers,
+            503,
+            'Failed to attach GitHub asset metadata to Cloud Firestore. GitHub release was safely reverted to draft; existing release data is unchanged.',
+            'STORAGE_UNAVAILABLE'
+          );
+        }
+
+        return writeJson(headers, 200, {
+          success: true,
+          message: `Release ${migratedRelease.versionName} (${migratedRelease.id}) migrated cleanly to GitHub Releases without altering release ID, version, checksum, or publication date.`,
+          release: migratedRelease,
+          verification: {
+            storageBackend: 'github',
+            bytesReadForInspection: streamed.totalBytesReadForInspection,
+            serverSha256Verified: streamed.serverSha256Verified,
+            githubReleaseId: canonicalGitHubAssetId ? ghAssetCheck.githubReleaseId : 0,
+            githubAssetId: canonicalGitHubAssetId,
+            githubTagName: canonicalGitHubTagName,
+          },
+        });
+      } finally {
+        await releaseReleasePublishLock(services.firestore, rawId, lock.lockToken);
       }
     }
 

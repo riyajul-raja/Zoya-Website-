@@ -30,7 +30,7 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({
     <div className="relative z-10 flex-1 min-h-screen flex flex-col">
       {/* Sticky Top Header */}
       <header className="sticky top-0 z-40 bg-white/85 backdrop-blur-xl border-b border-pink-200/75 shadow-[0_8px_30px_rgba(219,39,119,0.05)]">
-        <div className="max-w-5xl mx-auto px-3 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+        <div className="max-w-5xl xl:max-w-6xl mx-auto px-3 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2.5 sm:gap-3">
           <ZoyaBrandLink
             size="md"
             href="/"
@@ -44,26 +44,27 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({
               e.preventDefault();
               onBackHome();
             }}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-xl bg-white hover:bg-pink-50 border border-pink-200/85 text-xs sm:text-sm font-semibold text-zinc-800 hover:text-pink-700 transition-colors cursor-pointer focus-visible:outline-pink-600 shrink-0"
+            className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 min-h-[44px] rounded-xl bg-white hover:bg-pink-50 border border-pink-200/85 text-xs sm:text-sm font-semibold text-zinc-800 hover:text-pink-700 transition-colors cursor-pointer focus-visible:outline-pink-600 shrink-0"
           >
             <ArrowLeft className="w-4 h-4 text-pink-600 shrink-0" aria-hidden="true" />
-            <span>Back to Zoyalive</span>
+            <span className="sm:hidden">Home</span>
+            <span className="hidden sm:inline">Back to Zoya Voice Assistant</span>
           </a>
         </div>
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 py-6 sm:py-12 px-3 sm:px-6 lg:px-8">
-        <div className="max-w-4xl mx-auto">
-          <article className="glass-panel rounded-2xl sm:rounded-3xl p-4 sm:p-8 md:p-10 text-left">
+      <main className="flex-1 py-6 sm:py-12 px-3 sm:px-6 lg:px-8 min-w-0">
+        <div className="max-w-4xl xl:max-w-5xl mx-auto min-w-0">
+          <article className="glass-panel rounded-2xl sm:rounded-3xl p-4 sm:p-8 md:p-10 text-left min-w-0">
             {/* Page Title & Metadata */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-5 border-b border-pink-200/70">
-              <div className="flex items-start sm:items-center gap-3">
+              <div className="flex items-start sm:items-center gap-3 min-w-0">
                 <div className="mt-0.5 sm:mt-0 shrink-0">
                   <ZoyaLogo size="sm" showText={false} />
                 </div>
-                <div>
-                  <h1 className="text-xl sm:text-2xl md:text-3xl font-bold text-zinc-900 tracking-tight">
+                <div className="min-w-0">
+                  <h1 className="text-fluid-h3 sm:text-2xl md:text-3xl font-bold text-zinc-900 tracking-tight break-words">
                     Zoya AI Assistant – Privacy Policy
                   </h1>
                   <p className="text-xs sm:text-sm text-zinc-500 mt-1">
@@ -71,14 +72,14 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({
                   </p>
                 </div>
               </div>
-              <span className="self-start sm:self-center inline-flex items-center px-3 py-1 rounded-xl bg-pink-50 border border-pink-200/80 text-xs font-mono font-medium text-pink-700 shrink-0">
-                zoyalive.vercel.app/ploecy
+              <span className="self-start sm:self-center inline-flex items-center px-3 py-1 rounded-xl bg-pink-50 border border-pink-200/80 text-[11px] sm:text-xs font-mono font-medium text-pink-700 max-w-full break-all sm:shrink-0">
+                zoya.voicehq.workers.dev/ploecy
               </span>
             </div>
 
             {/* Introduction */}
             <p className="mt-5 text-xs sm:text-sm text-zinc-600 leading-relaxed">
-              This Privacy Policy explains how <strong>Zoyalive</strong> (<code className="font-mono text-pink-700">https://zoyalive.vercel.app</code>) and the <strong>Zoya AI Assistant</strong> Android application (<code className="font-mono text-pink-700">com.riyajul.zoya</code>), created and operated by <strong>Riyajul Ansari</strong>, collect, use, store, and protect information when you visit our website, sign in to your account dashboard, activate a Lifetime license, or use the Zoya Android app.
+              This Privacy Policy explains how <strong>Zoya Voice Assistant</strong> (<code className="font-mono text-pink-700">https://zoya.voicehq.workers.dev</code>) and the <strong>Zoya AI Assistant</strong> Android application (<code className="font-mono text-pink-700">com.riyajul.zoya</code>), created and operated by <strong>Riyajul Ansari</strong>, collect, use, store, and protect information when you visit our website, sign in to your account dashboard, activate a Lifetime license, or use the Zoya Android app.
             </p>
 
             {/* 10 Policy Sections */}
@@ -90,11 +91,11 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({
                   <span>1. Information We Collect</span>
                 </h2>
                 <p>
-                  We collect only the information required to operate the Zoyalive website, authenticate your account, verify your Lifetime license, and provide customer support:
+                  We collect only the information required to operate the Zoya Voice Assistant website, authenticate your account, verify your Lifetime license, and provide customer support:
                 </p>
                 <ul className="list-disc pl-5 space-y-1.5">
                   <li>
-                    <strong>Website Account &amp; Sign-In Information:</strong> When you sign in to the Zoyalive Account Dashboard using Google Sign-In (OAuth 2.0 / OpenID Connect), we receive and store your immutable Google account identifier (<code className="font-mono text-zinc-800">sub</code>), verified email address, display name, profile picture URL (if provided by Google), and login timestamps. We also record a hashed server session identifier and a truncated SHA-256 hash of your browser user-agent to maintain your signed-in session.
+                    <strong>Website Account &amp; Sign-In Information:</strong> When you sign in to the Zoya Voice Assistant Account Dashboard using Google Sign-In (OAuth 2.0 / OpenID Connect), we receive and store your immutable Google account identifier (<code className="font-mono text-zinc-800">sub</code>), verified email address, display name, profile picture URL (if provided by Google), and login timestamps. We also record a hashed server session identifier and a truncated SHA-256 hash of your browser user-agent to maintain your signed-in session.
                   </li>
                   <li>
                     <strong>Email &amp; Support Inquiries:</strong> When you contact the creator via email, WhatsApp, or phone, or use the &ldquo;Report an Issue&rdquo; link, we receive the contact details (such as your email address or phone number) and message content that you voluntarily send.
@@ -103,7 +104,7 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({
                     <strong>License &amp; Device Verification Identifiers:</strong> If you hold a Zoya Lifetime license, our system stores your customer name, customer email, license status, cryptographic key hash and authenticated encrypted key payload, binding version, self-unlink cooldown timestamps, and audit history. When you activate or validate a license on Android, we collect the bound device metadata submitted by the app: a unique Android device identifier (<code className="font-mono text-zinc-800">deviceId</code>), device model name (<code className="font-mono text-zinc-800">deviceModel</code>), Android OS version, installed Zoya app version, and an optional Firebase Cloud Messaging (FCM) registration token used to deliver release updates and real-time license status notifications.
                   </li>
                   <li>
-                    <strong>Payment Information:</strong> The Zoyalive website and Zoya Android app do <strong>not</strong> embed an automated payment checkout and do <strong>not</strong> collect or store credit/debit card numbers, bank account credentials, or UPI PINs on our servers. Lifetime licenses are issued directly by the administrator for verified customers.
+                    <strong>Payment Information:</strong> The Zoya Voice Assistant website and Zoya Android app do <strong>not</strong> embed an automated payment checkout and do <strong>not</strong> collect or store credit/debit card numbers, bank account credentials, or UPI PINs on our servers. Lifetime licenses are issued directly by the administrator for verified customers.
                   </li>
                   <li>
                     <strong>Technical &amp; Security Logs:</strong> We do not run Google Analytics or Firebase Analytics inside the Zoya Android app. On the website and API server, standard request metadata (such as IP address and request timestamps) is processed transiently for rate-limiting, abuse prevention, and server security.
@@ -119,7 +120,7 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({
                 </h2>
                 <ul className="list-disc pl-5 space-y-1.5">
                   <li>
-                    <strong>Operating Website &amp; Zoya Services:</strong> To host and deliver official Zoya Android APK releases, verify package integrity (SHA-256 checksums), and authenticate access to your Zoyalive Account Dashboard.
+                    <strong>Operating Website &amp; Zoya Services:</strong> To host and deliver official Zoya Android APK releases, verify package integrity (SHA-256 checksums), and authenticate access to your Zoya Voice Assistant Account Dashboard.
                   </li>
                   <li>
                     <strong>License Activation &amp; Device Verification:</strong> To bind your Lifetime license to your authorized Android phone, issue cryptographically signed offline entitlement tokens, enforce the one-device binding policy, and process self-service device unlinks (including enforcing the 24-hour cooldown between user-initiated unlinks).
@@ -155,7 +156,7 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({
                     </ul>
                   </li>
                   <li>
-                    <strong>No Zoyalive Voice Recording Storage:</strong> Zoyalive&apos;s web servers and Cloud Firestore database do not receive, record, or store your live voice conversations or Gemini API key. Processing of audio and prompts sent to the Gemini API is governed by Google&apos;s Gemini API terms and privacy policies associated with your API key.
+                    <strong>No Zoya Voice Assistant Voice Recording Storage:</strong> Zoya Voice Assistant&apos;s web servers and Cloud Firestore database do not receive, record, or store your live voice conversations or Gemini API key. Processing of audio and prompts sent to the Gemini API is governed by Google&apos;s Gemini API terms and privacy policies associated with your API key.
                   </li>
                 </ul>
               </section>
@@ -199,10 +200,10 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({
                 </h2>
                 <ul className="list-disc pl-5 space-y-1.5">
                   <li>
-                    <strong>Stored Locally on Your Android Device:</strong> Your configured Gemini API key, conversation history, saved long-term memories (people, notes, past context, and personal preferences), custom taught routines/macros, Voice Guardian voice profile, and cached ES256 offline license entitlement token are stored locally inside the Zoya app&apos;s private storage on your Android phone. They are not synced or backed up to Zoyalive&apos;s cloud servers.
+                    <strong>Stored Locally on Your Android Device:</strong> Your configured Gemini API key, conversation history, saved long-term memories (people, notes, past context, and personal preferences), custom taught routines/macros, Voice Guardian voice profile, and cached ES256 offline license entitlement token are stored locally inside the Zoya app&apos;s private storage on your Android phone. They are not synced or backed up to Zoya Voice Assistant&apos;s cloud servers.
                   </li>
                   <li>
-                    <strong>Stored in Zoyalive Cloud Storage (Google Cloud Firestore):</strong> Only your website Google sign-in profile (<code className="font-mono text-zinc-800">users</code>), active website session records (<code className="font-mono text-zinc-800">user_sessions</code>), Lifetime license &amp; bound device verification records (<code className="font-mono text-zinc-800">licenses</code>), official APK release packages (<code className="font-mono text-zinc-800">releases</code>, <code className="font-mono text-zinc-800">apk_chunks</code>), and push notification registration records (<code className="font-mono text-zinc-800">fcm_devices</code>, <code className="font-mono text-zinc-800">fcm_notifications</code>) are stored in Cloud Firestore.
+                    <strong>Stored in Zoya Voice Assistant Cloud Storage (Google Cloud Firestore):</strong> Only your website Google sign-in profile (<code className="font-mono text-zinc-800">users</code>), active website session records (<code className="font-mono text-zinc-800">user_sessions</code>), Lifetime license &amp; bound device verification records (<code className="font-mono text-zinc-800">licenses</code>), official APK release packages (<code className="font-mono text-zinc-800">releases</code>, <code className="font-mono text-zinc-800">apk_chunks</code>), and push notification registration records (<code className="font-mono text-zinc-800">fcm_devices</code>, <code className="font-mono text-zinc-800">fcm_notifications</code>) are stored in Cloud Firestore.
                   </li>
                 </ul>
               </section>
@@ -214,20 +215,20 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({
                   <span>6. Data Sharing &amp; Third-Party Services</span>
                 </h2>
                 <p>
-                  We do not sell or rent your personal information. Data is shared only with the infrastructure and AI services necessary to operate Zoya and the Zoyalive website:
+                  We do not sell or rent your personal information. Data is shared only with the infrastructure and AI services necessary to operate Zoya and the Zoya Voice Assistant website:
                 </p>
                 <ul className="list-disc pl-5 space-y-1.5">
                   <li>
                     <strong>Google Gemini API:</strong> Receives voice audio and text prompts directly from your Android device using your configured Gemini API key to generate assistant responses.
                   </li>
                   <li>
-                    <strong>Google OAuth 2.0 / OpenID Connect:</strong> Authenticates your Google account when you sign in to the Zoyalive Account Dashboard.
+                    <strong>Google OAuth 2.0 / OpenID Connect:</strong> Authenticates your Google account when you sign in to the Zoya Voice Assistant Account Dashboard.
                   </li>
                   <li>
                     <strong>Google Firebase (Cloud Firestore &amp; Firebase Cloud Messaging):</strong> Provides database storage (in Google Cloud region <code className="font-mono text-zinc-800">asia-south2</code>) for website user accounts, sessions, license device bindings, and APK releases, and delivers push notifications to registered Android devices via FCM HTTP v1.
                   </li>
                   <li>
-                    <strong>Vercel:</strong> Hosts the Zoyalive web application (<code className="font-mono text-zinc-800">zoyalive.vercel.app</code>) and executes serverless API routes (<code className="font-mono text-zinc-800">/api/*</code>).
+                    <strong>Cloudflare Workers:</strong> Hosts the Zoya Voice Assistant web application (<code className="font-mono text-zinc-800">zoya.voicehq.workers.dev</code>) and executes edge API routes (<code className="font-mono text-zinc-800">/api/*</code>).
                   </li>
                 </ul>
               </section>
@@ -274,7 +275,7 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({
                     <strong>Account &amp; Lifetime License Records:</strong> Your Google account profile and Lifetime license records are retained in Cloud Firestore for as long as your account or Lifetime license remains active so that you can view your license key, verify your device, and manage device unlinks. Stale or unregistered FCM tokens are automatically removed when reported invalid by Firebase Cloud Messaging.
                   </li>
                   <li>
-                    <strong>Requesting Data Deletion:</strong> You may request deletion of your Zoyalive website account record or associated customer support records at any time by contacting the creator via the email or WhatsApp details in Section 10. Please note that deleting a license record permanently disables the associated Lifetime license key.
+                    <strong>Requesting Data Deletion:</strong> You may request deletion of your Zoya Voice Assistant website account record or associated customer support records at any time by contacting the creator via the email or WhatsApp details in Section 10. Please note that deleting a license record permanently disables the associated Lifetime license key.
                   </li>
                 </ul>
               </section>
@@ -286,7 +287,7 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({
                   <span>9. Changes to Privacy Policy</span>
                 </h2>
                 <p>
-                  We may update this Privacy Policy from time to time to reflect changes in Zoya&apos;s features, Android permissions, or legal requirements. When we make changes, we will update the &ldquo;Last Updated&rdquo; date at the top of this page (<code className="font-mono text-pink-700">https://zoyalive.vercel.app/ploecy</code>). Continued use of the Zoyalive website or Zoya AI Assistant after an update constitutes acceptance of the revised policy.
+                  We may update this Privacy Policy from time to time to reflect changes in Zoya&apos;s features, Android permissions, or legal requirements. When we make changes, we will update the &ldquo;Last Updated&rdquo; date at the top of this page (<code className="font-mono text-pink-700">https://zoya.voicehq.workers.dev/ploecy</code>). Continued use of the Zoya Voice Assistant website or Zoya AI Assistant after an update constitutes acceptance of the revised policy.
                 </p>
               </section>
 
@@ -331,7 +332,7 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({
                 <div className="pt-1 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
                   <a
                     href="mailto:riyajulansari113b@gmail.com?subject=Zoya%20Privacy%20Inquiry"
-                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[42px] rounded-xl text-xs sm:text-sm font-semibold text-white bg-gradient-to-r from-pink-600 to-rose-500 hover:from-pink-500 hover:to-rose-500 transition-all text-center focus-visible:outline-pink-600"
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl text-xs sm:text-sm font-semibold text-white bg-gradient-to-r from-pink-600 to-rose-500 hover:from-pink-500 hover:to-rose-500 transition-all text-center focus-visible:outline-pink-600"
                   >
                     <Mail className="w-4 h-4 shrink-0" aria-hidden="true" />
                     <span>Send Email</span>
@@ -340,14 +341,14 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({
                     href="https://wa.me/918825316434"
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[42px] rounded-xl text-xs sm:text-sm font-semibold text-pink-700 bg-white hover:bg-pink-100/70 border border-pink-200/90 transition-all text-center focus-visible:outline-pink-600"
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl text-xs sm:text-sm font-semibold text-pink-700 bg-white hover:bg-pink-100/70 border border-pink-200/90 transition-all text-center focus-visible:outline-pink-600"
                   >
                     <MessageCircle className="w-4 h-4 text-pink-600 shrink-0" aria-hidden="true" />
                     <span>WhatsApp (+91 8825316434)</span>
                   </a>
                   <a
                     href="tel:+918825316434"
-                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[42px] rounded-xl text-xs sm:text-sm font-semibold text-pink-700 bg-white hover:bg-pink-100/70 border border-pink-200/90 transition-all text-center focus-visible:outline-pink-600"
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl text-xs sm:text-sm font-semibold text-pink-700 bg-white hover:bg-pink-100/70 border border-pink-200/90 transition-all text-center focus-visible:outline-pink-600"
                   >
                     <PhoneCall className="w-4 h-4 text-pink-600 shrink-0" aria-hidden="true" />
                     <span>Call Creator</span>
@@ -359,7 +360,7 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({
             {/* Bottom Navigation Action */}
             <div className="mt-7 pt-5 border-t border-pink-200/70 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
               <span className="text-xs text-zinc-500">
-                Zoyalive — Zoya AI Assistant Privacy Policy
+                Zoya Voice Assistant — Privacy Policy
               </span>
               <a
                 href="/"
@@ -370,7 +371,7 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({
                 className="inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[44px] rounded-xl text-xs sm:text-sm font-semibold text-white bg-gradient-to-r from-pink-600 to-rose-500 hover:from-pink-500 hover:to-rose-500 transition-all cursor-pointer focus-visible:outline-pink-600 text-center"
               >
                 <ArrowLeft className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>Back to Zoyalive</span>
+                <span>Back to Zoya Voice Assistant</span>
               </a>
             </div>
           </article>

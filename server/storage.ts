@@ -9,7 +9,7 @@ import {
   extractBinaryBuffer,
 } from './firebase';
 
-// 512 KB per chunk — safely under Firestore's 1 MiB document limit and Vercel's 4.5 MB request limit
+// 512 KB per chunk — safely under Firestore's 1 MiB document limit
 export const APK_CHUNK_SIZE = 524288;
 
 export interface ReleaseMetadata {
@@ -63,9 +63,8 @@ export interface ReleaseManifest {
   publishedAt: string;
 }
 
-// Detect serverless environment (Vercel, AWS Lambda)
+// Detect serverless runtime environment (AWS Lambda)
 const IS_SERVERLESS = Boolean(
-  process.env.VERCEL ||
   process.env.AWS_LAMBDA_FUNCTION_NAME ||
   process.env.LAMBDA_TASK_ROOT
 );
@@ -239,7 +238,7 @@ export async function saveRelease(release: ReleaseMetadata): Promise<void> {
   }
 
   // 3. Save to local storage file as backup ONLY in non-serverless local development
-  // (never scan Firestore via getAllReleases() and never write /tmp backup on Vercel/serverless)
+  // (never scan Firestore via getAllReleases() and never write /tmp backup on serverless)
   if (!IS_SERVERLESS) {
     try {
       ensureDataDirs();
@@ -790,7 +789,7 @@ export async function hasApkBinary(release: ReleaseMetadata | null | undefined):
     logStorageNotice('hasApkBinary Firestore notice', err);
   }
 
-  // 2. Check local disk only when not on Vercel serverless (or if bundled in repo)
+  // 2. Check local disk only when not on serverless (or if bundled in repo)
   const bundledFile = path.resolve(process.cwd(), '.data', 'apks', release.storageKey);
   if (fs.existsSync(bundledFile)) {
     return true;
@@ -900,7 +899,7 @@ export async function storeApkBuffer(
 }
 
 /**
- * Retrieves APK binary buffer persistently across Vercel serverless invocations.
+ * Retrieves APK binary buffer persistently across serverless invocations.
  * Checks local cache first, then reassembles binary chunks from Cloud Firestore `apk_chunks`
  * in controlled concurrent batches.
  */
@@ -939,7 +938,7 @@ export async function getApkBuffer(
     }
   }
 
-  // 2. Download permanently from Cloud Firestore `apk_chunks` across separate Vercel Lambdas
+  // 2. Download permanently from Cloud Firestore `apk_chunks` across separate instances
   try {
     let total = chunkCount && chunkCount > 0 ? chunkCount : 0;
 

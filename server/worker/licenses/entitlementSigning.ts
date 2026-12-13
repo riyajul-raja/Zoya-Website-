@@ -3,7 +3,7 @@
  * signing, verification, and public JWKS generation for Cloudflare Workers.
  *
  * Byte-for-byte wire-compatible with `server/entitlementSigning.ts`:
- * - ENTITLEMENT_ISSUER = 'https://zoyalive.vercel.app' (preserved verbatim)
+ * - ENTITLEMENT_ISSUER = 'https://zoya.voicehq.workers.dev' (exclusive Cloudflare issuer for signing and verification)
  * - ENTITLEMENT_AUDIENCE = 'com.riyajul.zoya'
  * - ENTITLEMENT_GRACE_TTL_SECONDS = 30 * 24 * 60 * 60 (30 days)
  * - Compact JWS signature strictly 64-byte IEEE P1363 (r || s)
@@ -18,7 +18,7 @@ import {
 } from '../auth/crypto';
 import type { WorkerEnv } from '../types';
 
-export const ENTITLEMENT_ISSUER = 'https://zoyalive.vercel.app';
+export const ENTITLEMENT_ISSUER = 'https://zoya.voicehq.workers.dev';
 export const ENTITLEMENT_AUDIENCE = 'com.riyajul.zoya';
 export const ENTITLEMENT_ALGORITHM = 'ES256';
 export const ENTITLEMENT_GRACE_TTL_SECONDS = 30 * 24 * 60 * 60; // 30-day offline grace policy (unchanged)

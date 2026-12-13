@@ -11,7 +11,7 @@ import {
 import { ReleaseMetadata, resolveReleaseBinaryVerified } from './storage';
 
 export const DEFAULT_FCM_TOPIC = 'zoya_releases';
-export const DEFAULT_PRODUCTION_SITE_URL = 'https://zoyalive.vercel.app';
+export const DEFAULT_PRODUCTION_SITE_URL = 'https://zoya.voicehq.workers.dev';
 export const FCM_DEVICES_COUNT_CACHE_TTL_MS = 60_000;
 
 interface ServiceAccountCredentials {

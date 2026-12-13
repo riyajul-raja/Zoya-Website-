@@ -105,7 +105,7 @@ export const Faq: React.FC<FaqProps> = ({ apkConfig }) => {
       ref={sectionRef}
       id="faq"
       aria-label="Frequently Asked Questions"
-      className="relative py-14 sm:py-20"
+      className="relative section-py"
     >
       {/* Dynamic Section Atmospheric Blending */}
       <div
@@ -114,16 +114,16 @@ export const Faq: React.FC<FaqProps> = ({ apkConfig }) => {
       />
 
       <motion.div
-        className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8"
+        className="max-w-3xl xl:max-w-4xl mx-auto px-3 sm:px-6 lg:px-8"
         style={
           shouldReduceMotion
             ? undefined
             : { y: storyY, scale: storyScale, opacity: storyOpacity }
         }
       >
-        <div className="text-center mb-10 sm:mb-12">
+        <div className="text-center mb-8 sm:mb-12">
           <motion.div
-            className="text-xs font-semibold text-pink-600 mb-2"
+            className="text-xs sm:text-[13px] font-semibold text-pink-600 mb-2"
             initial={shouldReduceMotion ? false : { opacity: 0, y: 10 }}
             whileInView={{ opacity: 1, y: 0 }}
             viewport={{ once: false, amount: 0.2 }}
@@ -135,7 +135,7 @@ export const Faq: React.FC<FaqProps> = ({ apkConfig }) => {
             FAQ
           </motion.div>
           <motion.h2
-            className="text-2xl sm:text-3xl lg:text-4xl font-bold text-zinc-900 tracking-tight text-balance"
+            className="text-fluid-h2 font-bold text-zinc-900 tracking-tight text-balance"
             variants={headingContainerVariants}
             initial={shouldReduceMotion ? false : 'hidden'}
             whileInView="visible"
@@ -183,9 +183,9 @@ export const Faq: React.FC<FaqProps> = ({ apkConfig }) => {
                     aria-expanded={isOpen}
                     aria-controls={answerId}
                     onClick={() => toggleFaq(faq.id)}
-                    className="w-full py-4 px-5 sm:px-6 text-left flex items-center justify-between gap-4 cursor-pointer focus-visible:outline-pink-600 min-h-[52px] transition-colors duration-150 hover:bg-pink-50/35"
+                    className="w-full py-3.5 sm:py-4 px-4 sm:px-6 text-left flex items-center justify-between gap-3 sm:gap-4 cursor-pointer focus-visible:outline-pink-600 min-h-[52px] transition-colors duration-150 hover:bg-pink-50/35"
                   >
-                    <span className="text-sm sm:text-base font-semibold text-zinc-900 tracking-tight">
+                    <span className="text-sm sm:text-base font-semibold text-zinc-900 tracking-tight min-w-0 break-words">
                       {faq.question}
                     </span>
                     <div
@@ -221,7 +221,7 @@ export const Faq: React.FC<FaqProps> = ({ apkConfig }) => {
                       }}
                       className="overflow-hidden"
                     >
-                      <div className="px-5 sm:px-6 pb-5 pt-2.5 text-xs sm:text-sm text-zinc-600 leading-relaxed border-t border-pink-100/90">
+                      <div className="px-4 sm:px-6 pb-4 sm:pb-5 pt-2.5 text-[13px] sm:text-sm text-zinc-600 leading-relaxed border-t border-pink-100/90">
                         <p>{faq.answer}</p>
                       </div>
                     </motion.div>

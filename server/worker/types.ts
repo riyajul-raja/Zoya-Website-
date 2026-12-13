@@ -49,7 +49,6 @@ export interface FirestoreWorkerEnv {
   // Production-only deployment environment safety controls
   ZOYA_ENVIRONMENT?: string;
   ALLOW_STAGING_RELEASE_PUBLISH?: string;
-  LEGACY_VERCEL_DOWNLOAD_ORIGIN?: string;
 }
 
 export interface WorkerAssetsFetcher {

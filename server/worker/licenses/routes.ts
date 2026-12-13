@@ -176,7 +176,7 @@ export async function handleWorkerAccountRoutes(
         return writeError(
           headers,
           401,
-          'Authentication required to access your Zoyalive account.',
+          'Authentication required to access your Zoya Voice Assistant account.',
           'UNAUTHENTICATED'
         );
       }

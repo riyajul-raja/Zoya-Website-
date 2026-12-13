@@ -85,6 +85,19 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  // In-place Legacy Release -> GitHub Releases Migration State
+  const [migratingReleaseId, setMigratingReleaseId] = useState<string | null>(null);
+  const [migrationFile, setMigrationFile] = useState<File | null>(null);
+  const [migrationInspecting, setMigrationInspecting] = useState(false);
+  const [migrationMeta, setMigrationMeta] = useState<ClientApkMetadata | null>(null);
+  const [migrationBuffer, setMigrationBuffer] = useState<ArrayBuffer | null>(null);
+  const [migrationError, setMigrationError] = useState<string | null>(null);
+  const [migrationUploading, setMigrationUploading] = useState(false);
+  const [migrationProgress, setMigrationProgress] = useState(0);
+  const [migrationStatusText, setMigrationStatusText] = useState('');
+  const [migrationSuccess, setMigrationSuccess] = useState<string | null>(null);
+  const migrationFileInputRef = useRef<HTMLInputElement>(null);
+
   // Read-only GitHub Releases connection & Contents Read/Write permission verification state
   const [ghTesting, setGhTesting] = useState(false);
   const [ghTestResult, setGhTestResult] = useState<{
@@ -102,6 +115,190 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
   } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const isLegacyMigrationCandidate = (rel: ReleaseMetadata): boolean =>
+    Boolean(
+      rel.isPublished &&
+        rel.storageBackend !== 'github' &&
+        !rel.githubDownloadUrl &&
+        !rel.githubAssetId
+    );
+
+  const resetMigrationState = (nextReleaseId: string | null = null) => {
+    setMigratingReleaseId(nextReleaseId);
+    setMigrationFile(null);
+    setMigrationInspecting(false);
+    setMigrationMeta(null);
+    setMigrationBuffer(null);
+    setMigrationError(null);
+    setMigrationUploading(false);
+    setMigrationProgress(0);
+    setMigrationStatusText('');
+    if (migrationFileInputRef.current) {
+      migrationFileInputRef.current.value = '';
+    }
+  };
+
+  const handleMigrationFileSelect = async (rel: ReleaseMetadata, file: File | null) => {
+    setMigrationFile(file);
+    setMigrationMeta(null);
+    setMigrationBuffer(null);
+    setMigrationError(null);
+    setMigrationSuccess(null);
+    setMigrationProgress(0);
+    setMigrationStatusText('');
+
+    if (!file) return;
+
+    setMigrationInspecting(true);
+    try {
+      const { metadata, arrayBuffer } = await inspectApkFile(file);
+      setMigrationMeta(metadata);
+
+      if (metadata.packageName !== (rel.applicationId || OFFICIAL_ZOYA_PACKAGE)) {
+        setMigrationError(
+          `Package mismatch: selected APK is "${metadata.packageName}", expected "${rel.applicationId || OFFICIAL_ZOYA_PACKAGE}".`
+        );
+        return;
+      }
+
+      if (metadata.versionName.trim() !== String(rel.versionName || '').trim()) {
+        setMigrationError(
+          `Version name mismatch: selected APK is v${metadata.versionName}, expected v${rel.versionName}.`
+        );
+        return;
+      }
+
+      if (metadata.versionCode !== Number(rel.versionCode)) {
+        setMigrationError(
+          `Version code mismatch: selected APK is build ${metadata.versionCode}, expected build ${rel.versionCode}.`
+        );
+        return;
+      }
+
+      if (metadata.fileSize !== Number(rel.fileSize)) {
+        setMigrationError(
+          `Exact file size mismatch: selected APK is ${metadata.fileSize.toLocaleString()} bytes, expected ${Number(rel.fileSize).toLocaleString()} bytes.`
+        );
+        return;
+      }
+
+      if (metadata.sha256.toLowerCase() !== String(rel.sha256 || '').trim().toLowerCase()) {
+        setMigrationError(
+          `SHA-256 checksum mismatch: selected APK has ${metadata.sha256}, expected ${rel.sha256}. Refusing migration.`
+        );
+        return;
+      }
+
+      setMigrationBuffer(arrayBuffer);
+    } catch (err: unknown) {
+      setMigrationError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to inspect APK file for migration. Ensure it is the original uncorrupted APK.'
+      );
+    } finally {
+      setMigrationInspecting(false);
+    }
+  };
+
+  const handleMigrateLegacyRelease = async (rel: ReleaseMetadata) => {
+    if (
+      !migrationFile ||
+      !migrationMeta ||
+      !migrationBuffer ||
+      migrationError ||
+      migrationUploading
+    ) {
+      return;
+    }
+
+    setMigrationUploading(true);
+    setMigrationError(null);
+    setMigrationSuccess(null);
+    setMigrationProgress(2);
+    setMigrationStatusText(
+      `Streaming verified ${migrationMeta.fileSizeFormatted} APK to GitHub Releases (${rel.id})...`
+    );
+
+    try {
+      const totalBytes = migrationBuffer.byteLength;
+      const result = await new Promise<{ status: number; data: any }>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open(
+          'POST',
+          `/api/admin/releases/${encodeURIComponent(rel.id)}/migrate-github`,
+          true
+        );
+        xhr.withCredentials = true;
+        xhr.timeout = 300000;
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+        xhr.setRequestHeader('Content-Type', 'application/vnd.android.package-archive');
+        xhr.setRequestHeader('x-filename', migrationFile.name);
+        xhr.setRequestHeader('x-file-size', String(totalBytes));
+        xhr.setRequestHeader('x-file-sha256', migrationMeta.sha256.toLowerCase());
+        xhr.setRequestHeader('x-version-name', migrationMeta.versionName);
+        xhr.setRequestHeader('x-version-code', String(migrationMeta.versionCode));
+
+        xhr.upload.onprogress = (ev) => {
+          const loaded = Math.min(totalBytes, ev.lengthComputable ? ev.loaded : 0);
+          const pct = Math.min(92, Math.max(4, Math.round((loaded / totalBytes) * 92)));
+          setMigrationProgress(pct);
+          setMigrationStatusText(
+            `Uploading to GitHub Draft Release (${(loaded / (1024 * 1024)).toFixed(2)} MB / ${(totalBytes / (1024 * 1024)).toFixed(2)} MB)...`
+          );
+        };
+
+        xhr.upload.onload = () => {
+          setMigrationProgress(96);
+          setMigrationStatusText(
+            'Verifying GitHub asset, AndroidManifest.xml, and updating Firestore metadata...'
+          );
+        };
+
+        xhr.onload = () => {
+          let parsed: any = {};
+          try {
+            parsed = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+          } catch {
+            // handled below
+          }
+          resolve({ status: xhr.status, data: parsed });
+        };
+
+        xhr.onerror = () => reject(new Error('Network error during GitHub Releases migration upload.'));
+        xhr.ontimeout = () => reject(new Error('Upload timed out during GitHub Releases migration.'));
+
+        xhr.send(
+          new Blob([migrationBuffer], { type: 'application/vnd.android.package-archive' })
+        );
+      });
+
+      if (result.status === 401) {
+        onUnauthorized?.();
+        throw new Error('Unauthorized (HTTP 401): Your admin session expired. Please sign in again.');
+      }
+
+      if (result.status < 200 || result.status >= 300 || !result.data?.success) {
+        throw new Error(
+          result.data?.error || `Migration failed with HTTP ${result.status}.`
+        );
+      }
+
+      setMigrationProgress(100);
+      setMigrationSuccess(
+        result.data.message ||
+          `Release ${rel.versionName} (${rel.id}) is now backed by GitHub Releases.`
+      );
+      resetMigrationState(null);
+      await fetchReleases();
+      onReleasePublished();
+    } catch (err: unknown) {
+      setMigrationError(err instanceof Error ? err.message : 'GitHub migration failed.');
+    } finally {
+      setMigrationUploading(false);
+    }
+  };
 
   const handleTestGitHubConnection = async () => {
     if (ghTesting) return;
@@ -344,7 +541,7 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
     };
 
     // Transport negotiation: use zero-copy GitHub Draft Release streaming when supported by Worker,
-    // otherwise transparently fall through to the existing Vercel 512 KB chunked upload flow.
+    // otherwise fall through to the 512 KB chunked upload flow in local dev.
     const tryDirectGitHubStreamUpload = async (): Promise<boolean> => {
       let caps: { uploadMode?: string; maxFileSize?: number } | null = null;
       try {
@@ -862,7 +1059,7 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
         } else if (notif.alreadySent) {
           notifSummary = ` FCM push notification was already sent for this release version.`;
         } else if (!notif.configured) {
-          notifSummary = ` (Note: Configure FIREBASE_SERVICE_ACCOUNT_JSON on Vercel to enable Android push notifications.)`;
+          notifSummary = ` (Note: Configure FIREBASE_SERVICE_ACCOUNT_JSON on Cloudflare Workers to enable Android push notifications.)`;
         } else if (notif.reason) {
           notifSummary = ` (FCM notice: ${notif.reason})`;
         }
@@ -1007,7 +1204,7 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
           throw new Error(
             data?.error
               ? `Endpoint not found (404): ${data.error}`
-              : 'Notification endpoint not found (404): POST /api/admin/notify is not deployed on this server yet. Please sync the latest repository changes to GitHub and redeploy on Vercel.'
+              : 'Notification endpoint not found (404): POST /api/admin/notify is not deployed on this server yet. Please sync the latest repository changes to GitHub and redeploy on Cloudflare Workers.'
           );
         }
         if (res.status === 401 || res.status === 403) {
@@ -1261,65 +1458,65 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
         <button
           type="button"
           onClick={() => setActiveTab('upload')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+          className={`flex items-center gap-2 px-3 sm:px-3.5 py-2 min-h-[44px] sm:min-h-[40px] rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
             activeTab === 'upload'
               ? 'bg-teal-500/20 text-teal-300 border border-teal-500/40'
               : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
           }`}
         >
-          <Upload className="w-4 h-4" />
+          <Upload className="w-4 h-4 shrink-0" />
           <span>Publish New APK</span>
         </button>
 
         <button
           type="button"
           onClick={() => setActiveTab('licenses')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+          className={`flex items-center gap-2 px-3 sm:px-3.5 py-2 min-h-[44px] sm:min-h-[40px] rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
             activeTab === 'licenses'
               ? 'bg-teal-500/20 text-teal-300 border border-teal-500/40'
               : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
           }`}
         >
-          <Key className="w-4 h-4" />
+          <Key className="w-4 h-4 shrink-0" />
           <span>License Management</span>
         </button>
 
         <button
           type="button"
           onClick={() => setActiveTab('notify')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+          className={`flex items-center gap-2 px-3 sm:px-3.5 py-2 min-h-[44px] sm:min-h-[40px] rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
             activeTab === 'notify'
               ? 'bg-teal-500/20 text-teal-300 border border-teal-500/40'
               : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
           }`}
         >
-          <Bell className="w-4 h-4" />
+          <Bell className="w-4 h-4 shrink-0" />
           <span>Send Notification</span>
         </button>
 
         <button
           type="button"
           onClick={() => setActiveTab('history')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+          className={`flex items-center gap-2 px-3 sm:px-3.5 py-2 min-h-[44px] sm:min-h-[40px] rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
             activeTab === 'history'
               ? 'bg-teal-500/20 text-teal-300 border border-teal-500/40'
               : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
           }`}
         >
-          <Layers className="w-4 h-4" />
+          <Layers className="w-4 h-4 shrink-0" />
           <span>Release History ({releases.length})</span>
         </button>
 
         <button
           type="button"
           onClick={() => setActiveTab('storage-config')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+          className={`flex items-center gap-2 px-3 sm:px-3.5 py-2 min-h-[44px] sm:min-h-[40px] rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
             activeTab === 'storage-config'
               ? 'bg-teal-500/20 text-teal-300 border border-teal-500/40'
               : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
           }`}
         >
-          <Server className="w-4 h-4" />
+          <Server className="w-4 h-4 shrink-0" />
           <span>Cloud Storage &amp; Config</span>
         </button>
       </div>
@@ -1357,7 +1554,7 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
                   type="button"
                   onClick={handleTestGitHubConnection}
                   disabled={ghTesting}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-teal-500/30 text-teal-300 font-semibold text-[11px] transition-colors disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-[36px] rounded-lg bg-slate-900 hover:bg-slate-800 border border-teal-500/30 text-teal-300 font-semibold text-[11px] transition-colors disabled:opacity-50 cursor-pointer"
                 >
                   {ghTesting ? (
                     <>
@@ -1731,17 +1928,24 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
       {/* TAB 2: RELEASE HISTORY */}
       {activeTab === 'history' && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between pb-2">
+          <div className="flex items-center justify-between gap-2 pb-2">
             <h4 className="text-sm font-bold text-white">All Stored Releases &amp; Drafts</h4>
             <button
               type="button"
               onClick={fetchReleases}
-              className="inline-flex items-center gap-1.5 text-xs text-teal-400 hover:text-teal-300 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[44px] sm:min-h-[36px] text-xs text-teal-400 hover:text-teal-300 cursor-pointer shrink-0"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingReleases ? 'animate-spin' : ''}`} />
               <span>Refresh</span>
             </button>
           </div>
+
+          {migrationSuccess && (
+            <div className="p-3.5 rounded-xl bg-teal-950/40 border border-teal-500/40 text-teal-200 text-xs flex items-start gap-2.5">
+              <CheckCircle2 className="w-4 h-4 text-teal-400 shrink-0 mt-0.5" />
+              <span>{migrationSuccess}</span>
+            </div>
+          )}
 
           {releases.length === 0 ? (
             <div className="p-8 text-center bg-[#071319] border border-slate-800 rounded-2xl text-slate-400 text-xs">
@@ -1749,11 +1953,16 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
             </div>
           ) : (
             <div className="space-y-3">
-              {releases.map((rel) => (
+              {releases.map((rel) => {
+                const legacyNeedsMigration = isLegacyMigrationCandidate(rel);
+                const isMigratingThis = migratingReleaseId === rel.id;
+
+                return (
                 <div
                   key={rel.id}
-                  className="p-4 sm:p-5 rounded-xl bg-[#071319] border border-slate-800 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 text-xs"
+                  className="p-4 sm:p-5 rounded-xl bg-[#071319] border border-slate-800 space-y-4 text-xs"
                 >
+                  <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
                   <div className="space-y-1.5 min-w-0 w-full">
                     <div className="flex flex-wrap items-center gap-2">
                       <span
@@ -1765,6 +1974,16 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
                       >
                         {rel.isPublished ? 'Published' : 'Draft / Unpublished'}
                       </span>
+                      {legacyNeedsMigration && (
+                        <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/40">
+                          Legacy Firestore Chunks · Needs GitHub Migration
+                        </span>
+                      )}
+                      {rel.storageBackend === 'github' && (
+                        <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/40">
+                          GitHub Releases{rel.githubTagName ? ` (${rel.githubTagName})` : ''}
+                        </span>
+                      )}
                       <strong className="text-sm font-bold text-white font-mono">
                         {rel.versionName || rel.fileName}
                       </strong>
@@ -1773,7 +1992,9 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-400">
-                      <span>Size: {rel.fileSizeFormatted}</span>
+                      <span>ID: <code className="text-slate-300 font-mono">{rel.id}</code></span>
+                      <span>·</span>
+                      <span>Size: {rel.fileSizeFormatted} ({Number(rel.fileSize).toLocaleString()} bytes)</span>
                       <span>·</span>
                       <span>Min OS: {rel.minAndroidVersion}</span>
                       {rel.targetSdkVersion && (
@@ -1786,9 +2007,9 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
                       <span>Date: {rel.releaseDate || 'Unpublished draft'}</span>
                     </div>
 
-                    <div className="flex items-center gap-1.5 text-[10px] text-teal-400/90 truncate max-w-full">
+                    <div className="flex items-center gap-1.5 text-[10px] text-teal-400/90 min-w-0 max-w-full overflow-hidden">
                       <ShieldCheck className="w-3 h-3 text-teal-400 shrink-0" />
-                      <span>Package Integrity: Cryptographically Verified</span>
+                      <span className="truncate">SHA-256: <code className="font-mono">{rel.sha256}</code></span>
                     </div>
 
                     {rel.releaseNotes && (
@@ -1796,7 +2017,25 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0 self-end md:self-center">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0 self-stretch sm:self-end md:self-center">
+                    {legacyNeedsMigration && (
+                      <button
+                        type="button"
+                        disabled={migrationUploading}
+                        onClick={() => {
+                          if (isMigratingThis) {
+                            resetMigrationState(null);
+                          } else {
+                            setMigrationSuccess(null);
+                            resetMigrationState(rel.id);
+                          }
+                        }}
+                        className="px-3 py-1.5 min-h-[44px] sm:min-h-[36px] rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-semibold text-xs transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {isMigratingThis ? 'Close Migration' : 'Migrate to GitHub Releases'}
+                      </button>
+                    )}
+
                     {!rel.isPublished && (
                       <button
                         type="button"
@@ -1805,7 +2044,7 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
                           setReleaseNotes(rel.releaseNotes || '');
                           setActiveTab('upload');
                         }}
-                        className="px-3 py-1.5 min-h-[36px] rounded-lg bg-teal-500/20 hover:bg-teal-500/30 border border-teal-500/40 text-teal-300 font-semibold text-xs transition-colors cursor-pointer"
+                        className="px-3 py-1.5 min-h-[44px] sm:min-h-[36px] rounded-lg bg-teal-500/20 hover:bg-teal-500/30 border border-teal-500/40 text-teal-300 font-semibold text-xs transition-colors cursor-pointer"
                       >
                         Select Draft
                       </button>
@@ -1815,7 +2054,7 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
                       <a
                         href={rel.downloadUrl}
                         download
-                        className="p-2 min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-slate-800 hover:bg-slate-700 text-teal-400 transition-colors"
+                        className="p-2 min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] flex items-center justify-center rounded-lg bg-slate-800 hover:bg-slate-700 text-teal-400 transition-colors"
                         title="Download this APK"
                       >
                         <Download className="w-4 h-4" />
@@ -1828,14 +2067,14 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
                           type="button"
                           disabled={deletingId === rel.id}
                           onClick={() => handleDeleteRelease(rel.id)}
-                          className="px-2.5 py-1.5 min-h-[36px] rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold text-xs cursor-pointer disabled:opacity-50"
+                          className="px-3 py-1.5 min-h-[44px] sm:min-h-[36px] rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold text-xs cursor-pointer disabled:opacity-50"
                         >
                           {deletingId === rel.id ? 'Deleting...' : 'Confirm'}
                         </button>
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteId(null)}
-                          className="px-2.5 py-1.5 min-h-[36px] rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
+                          className="px-3 py-1.5 min-h-[44px] sm:min-h-[36px] rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
                         >
                           Cancel
                         </button>
@@ -1844,15 +2083,105 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
                       <button
                         type="button"
                         onClick={() => setConfirmDeleteId(rel.id)}
-                        className="p-2 min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-red-950/40 hover:bg-red-900/60 border border-red-500/30 text-red-400 transition-colors cursor-pointer"
+                        className="p-2 min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] flex items-center justify-center rounded-lg bg-red-950/40 hover:bg-red-900/60 border border-red-500/30 text-red-400 transition-colors cursor-pointer"
                         title="Delete release and remove APK binary"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
                     )}
                   </div>
+                  </div>
+
+                  {isMigratingThis && (
+                    <div className="p-4 rounded-xl bg-slate-900/90 border border-amber-500/30 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-2">
+                        <strong className="text-amber-300 text-xs uppercase tracking-wider">
+                          In-Place GitHub Releases Migration · {rel.versionName} (Build {rel.versionCode})
+                        </strong>
+                        <span className="font-mono text-[11px] text-slate-400">
+                          Preserves ID: {rel.id}
+                        </span>
+                      </div>
+
+                      <p className="text-[11px] text-slate-300 leading-relaxed">
+                        Select the recovered original APK matching{' '}
+                        <code className="text-teal-300">{rel.fileName}</code> ({Number(rel.fileSize).toLocaleString()} bytes).
+                        Release ID, version, checksum, publication date, and license compatibility remain unchanged.
+                      </p>
+
+                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                        <input
+                          ref={migrationFileInputRef}
+                          type="file"
+                          accept=".apk,application/vnd.android.package-archive"
+                          disabled={migrationUploading || migrationInspecting}
+                          onChange={(e) => {
+                            const file = e.target.files?.[0] || null;
+                            handleMigrationFileSelect(rel, file);
+                          }}
+                          className="block w-full text-xs text-slate-300 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border file:border-teal-500/40 file:text-xs file:font-semibold file:bg-teal-500/15 file:text-teal-300 hover:file:bg-teal-500/25 cursor-pointer"
+                        />
+                      </div>
+
+                      {migrationInspecting && (
+                        <div className="flex items-center gap-2 text-xs text-teal-300">
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Computing SHA-256 and verifying APK manifest...</span>
+                        </div>
+                      )}
+
+                      {migrationError && (
+                        <div className="p-3 rounded-lg bg-red-950/40 border border-red-500/40 text-red-200 text-xs flex items-start gap-2">
+                          <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                          <span>{migrationError}</span>
+                        </div>
+                      )}
+
+                      {migrationMeta && !migrationError && migrationBuffer && (
+                        <div className="p-3 rounded-lg bg-emerald-950/30 border border-emerald-500/40 text-emerald-200 space-y-2 text-[11px]">
+                          <div className="flex items-center gap-2 font-bold text-emerald-300">
+                            <CheckCircle2 className="w-4 h-4 shrink-0" />
+                            <span>Exact Original APK Verified — Ready to Migrate</span>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono text-[10px]">
+                            <div>Version: {migrationMeta.versionName} (code {migrationMeta.versionCode})</div>
+                            <div>Size: {migrationMeta.fileSize.toLocaleString()} bytes</div>
+                            <div className="truncate">SHA-256: {migrationMeta.sha256}</div>
+                          </div>
+                          <div className="pt-1 flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={migrationUploading}
+                              onClick={() => handleMigrateLegacyRelease(rel)}
+                              className="px-4 py-2.5 min-h-[44px] sm:min-h-[38px] rounded-lg bg-teal-400 hover:bg-teal-300 text-slate-950 font-bold text-xs cursor-pointer disabled:opacity-50"
+                            >
+                              {migrationUploading
+                                ? `Migrating (${migrationProgress}%)...`
+                                : 'Upload & Migrate to GitHub Releases'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {migrationUploading && (
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px] text-slate-300">
+                            <span>{migrationStatusText}</span>
+                            <span className="font-mono font-bold text-teal-300">{migrationProgress}%</span>
+                          </div>
+                          <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
+                            <div
+                              className="h-full bg-gradient-to-r from-teal-400 to-cyan-400 transition-all duration-150"
+                              style={{ width: `${migrationProgress}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -1860,10 +2189,10 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
 
       {/* TAB 3: CLOUD STORAGE & CONFIGURATION GUIDE */}
       {activeTab === 'storage-config' && (
-        <div className="p-5 sm:p-6 rounded-2xl bg-[#071319] border border-teal-500/30 space-y-4 text-xs text-slate-300">
+        <div className="p-4 sm:p-6 rounded-2xl bg-[#071319] border border-teal-500/30 space-y-4 text-xs text-slate-300">
           <div className="flex items-center gap-2 text-white font-bold text-sm pb-2 border-b border-slate-800">
-            <Server className="w-4 h-4 text-teal-400" />
-            <span>Persistent Cloud Object Storage &amp; Vercel Deployment</span>
+            <Server className="w-4 h-4 text-teal-400 shrink-0" />
+            <span>Persistent Cloud Object Storage &amp; Cloudflare Workers Deployment</span>
           </div>
 
           <p className="leading-relaxed">
@@ -1879,7 +2208,7 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
                 href="/api/releases/manifest"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="ml-auto inline-flex items-center gap-1 text-slate-400 hover:text-white"
+                className="ml-auto inline-flex items-center gap-1 px-2 py-1 min-h-[36px] text-slate-400 hover:text-white shrink-0"
               >
                 <span>Open</span>
                 <ExternalLink className="w-3 h-3" />
@@ -1899,7 +2228,7 @@ export const ReleaseManager: React.FC<ReleaseManagerProps> = ({
                 type="button"
                 onClick={handleTestGitHubConnection}
                 disabled={ghTesting}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-500/15 hover:bg-teal-500/25 border border-teal-500/40 text-teal-300 font-semibold text-xs transition-colors disabled:opacity-50 shrink-0"
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 min-h-[44px] sm:min-h-[38px] rounded-lg bg-teal-500/15 hover:bg-teal-500/25 border border-teal-500/40 text-teal-300 font-semibold text-xs transition-colors disabled:opacity-50 shrink-0 cursor-pointer"
               >
                 {ghTesting ? (
                   <>

@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 
-export const ENTITLEMENT_ISSUER = 'https://zoyalive.vercel.app';
+export const ENTITLEMENT_ISSUER = 'https://zoya.voicehq.workers.dev';
 export const ENTITLEMENT_AUDIENCE = 'com.riyajul.zoya';
 export const ENTITLEMENT_ALGORITHM = 'ES256';
 export const ENTITLEMENT_GRACE_TTL_SECONDS = 30 * 24 * 60 * 60; // 30-day offline grace policy (unchanged)

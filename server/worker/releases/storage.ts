@@ -245,6 +245,104 @@ export async function updateReleaseGitHubMetadata(
   await db.setDocumentById('releases', releaseId, patch, { merge: true });
 }
 
+export class ReleaseMigrationConflictError extends Error {
+  public readonly status: number;
+  public readonly code: string;
+
+  constructor(message: string, status = 409, code = 'MIGRATION_CONFLICT') {
+    super(message);
+    this.name = 'ReleaseMigrationConflictError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/**
+ * Atomically attaches verified GitHub Releases asset metadata to an existing published
+ * legacy release without altering its release ID, version, checksum, file size,
+ * downloadUrl, releaseNotes, releaseDate, publishedAt, or createdAt.
+ */
+export async function migrateReleaseGitHubMetadata(
+  firestore: WorkerFirestoreAdapter | null,
+  releaseId: string,
+  expected: {
+    versionName: string;
+    versionCode: number;
+    fileSize: number;
+    sha256: string;
+  },
+  meta: {
+    githubReleaseId: number;
+    githubAssetId: number;
+    githubTagName: string;
+    githubDownloadUrl: string;
+  },
+  nowMs = Date.now()
+): Promise<ReleaseMetadata> {
+  const db = assertDbReady(firestore);
+  const nowIso = new Date(nowMs).toISOString();
+
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get('releases', releaseId);
+    if (!snap.exists || !snap.data) {
+      throw new ReleaseMigrationConflictError('Target release record not found.', 404, 'RELEASE_NOT_FOUND');
+    }
+
+    const existing = snap.data as ReleaseMetadata;
+    if (!existing.isPublished) {
+      throw new ReleaseMigrationConflictError(
+        'Only published legacy releases can be migrated in place.',
+        400,
+        'RELEASE_NOT_PUBLISHED'
+      );
+    }
+
+    const alreadyHasGitHub = Boolean(
+      existing.storageBackend === 'github' &&
+        ((typeof existing.githubDownloadUrl === 'string' &&
+          existing.githubDownloadUrl.trim().startsWith('https://')) ||
+          (typeof existing.githubAssetId === 'number' && existing.githubAssetId > 0))
+    );
+    if (alreadyHasGitHub) {
+      throw new ReleaseMigrationConflictError(
+        `Release ${releaseId} is already backed by GitHub Releases.`,
+        409,
+        'ALREADY_MIGRATED_TO_GITHUB'
+      );
+    }
+
+    if (
+      existing.versionName !== expected.versionName ||
+      Number(existing.versionCode) !== expected.versionCode ||
+      Number(existing.fileSize) !== expected.fileSize ||
+      String(existing.sha256 || '').trim().toLowerCase() !== expected.sha256.trim().toLowerCase()
+    ) {
+      throw new ReleaseMigrationConflictError(
+        'Existing release metadata changed during migration; aborting without modifying Firestore.',
+        409,
+        'MIGRATION_METADATA_MISMATCH'
+      );
+    }
+
+    const patch: Record<string, any> = {
+      storageBackend: 'github',
+      githubReleaseId: meta.githubReleaseId,
+      githubAssetId: meta.githubAssetId,
+      githubTagName: meta.githubTagName,
+      githubDownloadUrl: meta.githubDownloadUrl,
+      binaryVerified: true,
+      updatedAt: nowIso,
+    };
+
+    tx.set('releases', releaseId, patch, { merge: true });
+
+    return {
+      ...existing,
+      ...patch,
+    };
+  });
+}
+
 export async function deleteStoredChunks(
   firestore: WorkerFirestoreAdapter | null,
   storageKey: string,
@@ -738,7 +836,10 @@ export async function resolveReleaseBinaryVerified(
     return true;
   }
 
-  if (typeof release.githubDownloadUrl === 'string' && release.githubDownloadUrl.startsWith('https://')) {
+  if (
+    (typeof release.githubDownloadUrl === 'string' && release.githubDownloadUrl.startsWith('https://')) ||
+    (typeof release.githubAssetId === 'number' && Number.isInteger(release.githubAssetId) && release.githubAssetId > 0)
+  ) {
     return hasValidMetadata;
   }
 

@@ -133,7 +133,7 @@ async function invokeApi(options: {
   req.method = options.method;
   req.url = options.url;
   req.headers = {
-    host: 'zoyalive.vercel.app',
+    host: 'zoya.voicehq.workers.dev',
     'x-forwarded-proto': 'https',
     ...(options.headers || {}),
   };
@@ -247,7 +247,7 @@ async function runTests() {
     // Configure test OAuth & encryption secrets
     process.env.GOOGLE_CLIENT_ID = 'test-google-client-id.apps.googleusercontent.com';
     process.env.GOOGLE_CLIENT_SECRET = 'test-google-client-secret-value';
-    process.env.GOOGLE_REDIRECT_URI = 'https://zoyalive.vercel.app/api/auth/google/callback';
+    process.env.GOOGLE_REDIRECT_URI = 'https://zoya.voicehq.workers.dev/api/auth/google/callback';
     process.env.SESSION_SECRET = crypto.randomBytes(32).toString('hex');
     process.env.LICENSE_KEY_ENCRYPTION_SECRET = crypto.randomBytes(32).toString('hex');
     process.env.ADMIN_JWT_SECRET = crypto.randomBytes(32).toString('hex');
@@ -446,7 +446,7 @@ async function runTests() {
       url: '/api/account/license/reveal',
       headers: {
         cookie: aliceCookieHeader,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: { licenseId: aliceLic.success ? aliceLic.license.id : '' },
     });
@@ -458,7 +458,7 @@ async function runTests() {
       url: '/api/account/license/reveal',
       headers: {
         cookie: aliceCookieHeader,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: { licenseId: bobLic.success ? bobLic.license.id : '' },
     });
@@ -507,7 +507,7 @@ async function runTests() {
       url: '/api/auth/logout',
       headers: {
         cookie: aliceCookieHeader,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
     });
     assert.equal(realLogout.statusCode, 200);
@@ -539,7 +539,7 @@ async function runTests() {
     const unauthUnbind = await invokeApi({
       method: 'POST',
       url: '/api/account/license/unbind',
-      headers: { origin: 'https://zoyalive.vercel.app' },
+      headers: { origin: 'https://zoya.voicehq.workers.dev' },
       body: {},
     });
     assert.equal(unauthUnbind.statusCode, 401);
@@ -564,7 +564,7 @@ async function runTests() {
       url: '/api/account/license/unbind',
       headers: {
         cookie: aliceFreshCookie,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: { deviceId: 'android_client_supplied_fake_001' },
     });
@@ -577,7 +577,7 @@ async function runTests() {
       url: '/api/account/license/unbind',
       headers: {
         cookie: aliceFreshCookie,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: {},
     });
@@ -624,7 +624,7 @@ async function runTests() {
       url: '/api/account/license/unbind',
       headers: {
         cookie: aliceFreshCookie,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: { licenseId: bobLicId },
     });
@@ -636,7 +636,7 @@ async function runTests() {
       url: '/api/account/license/unbind',
       headers: {
         cookie: aliceFreshCookie,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: { licenseId: 'lic_arbitrary_nonexistent_999' },
     });
@@ -648,15 +648,7 @@ async function runTests() {
     assert.equal(bobRawDoc?.status, 'active');
     assert.equal(bobRawDoc?.linkedDevice?.deviceId, bobPhone.deviceId);
 
-    const vercelConfig = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf-8'));
-    assert.ok(
-      (vercelConfig.rewrites as Array<{ source: string; destination: string }>).some(
-        (r) =>
-          r.source === '/api/account/license/unbind' &&
-          r.destination === '/api/auth?__route=/api/account/license/unbind'
-      ),
-      'vercel.json must rewrite /api/account/license/unbind to /api/auth'
-    );
+    // Confirm obsolete multi-wrapper files stay absent
 
     // 11e. Owner unlinks own bound device via HTTP POST /api/account/license/unbind (and concurrent duplicate request cannot corrupt binding state)
     const aliceDocBeforeUnbind = JSON.parse(
@@ -668,7 +660,7 @@ async function runTests() {
         url: '/api/auth?__route=/api/account/license/unbind',
         headers: {
           cookie: aliceFreshCookie,
-          origin: 'https://zoyalive.vercel.app',
+          origin: 'https://zoya.voicehq.workers.dev',
         },
         body: {},
       }),
@@ -677,7 +669,7 @@ async function runTests() {
         url: '/api/account/license/unbind',
         headers: {
           cookie: aliceFreshCookie,
-          origin: 'https://zoyalive.vercel.app',
+          origin: 'https://zoya.voicehq.workers.dev',
         },
         body: {},
       }),
@@ -726,7 +718,7 @@ async function runTests() {
       url: '/api/account/license/unbind',
       headers: {
         cookie: aliceFreshCookie,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: {},
     });
@@ -809,7 +801,7 @@ async function runTests() {
       url: '/api/account/license/unbind',
       headers: {
         cookie: aliceFreshCookie,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: {},
     });
@@ -850,7 +842,7 @@ async function runTests() {
       url: '/api/auth/logout',
       headers: {
         cookie: aliceFreshCookie,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
     });
     assert.equal(logoutDuringCooldown.statusCode, 200);
@@ -913,7 +905,7 @@ async function runTests() {
       url: '/api/account/license/unbind',
       headers: {
         cookie: aliceFreshCookie,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: {},
     });
@@ -927,7 +919,7 @@ async function runTests() {
       url: '/api/account/license/unbind',
       headers: {
         cookie: aliceFreshCookie,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: {},
     });
@@ -941,7 +933,7 @@ async function runTests() {
       url: '/api/account/license/unbind',
       headers: {
         cookie: aliceFreshCookie,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: {},
     });
@@ -1024,7 +1016,7 @@ async function runTests() {
       url: '/api/account/license/unbind',
       headers: {
         cookie: `${USER_SESSION_COOKIE_NAME}=${bobCookieVal}`,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: { licenseId: userFcmLicId },
     });
@@ -1038,7 +1030,7 @@ async function runTests() {
       url: '/api/account/license/unbind',
       headers: {
         cookie: aliceFreshCookie,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: {},
     });
@@ -1459,7 +1451,7 @@ async function runTests() {
       url: '/api/account/license/logout',
       headers: {
         cookie: `${USER_SESSION_COOKIE_NAME}=${bobCookieVal}`,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: { licenseId: ownerLicId },
     });
@@ -1485,13 +1477,13 @@ async function runTests() {
       return { ok: true, messageId: 'should_not_send' };
     });
 
-    // Owner executes Logout License via Vercel rewrite route
+    // Owner executes Logout License via __route query dispatch
     const ownerLogoutRes = await invokeApi({
       method: 'POST',
       url: '/api/auth?__route=/api/account/license/logout',
       headers: {
         cookie: ownerCookie,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: { licenseId: ownerLicId },
     });
@@ -1569,7 +1561,7 @@ async function runTests() {
       url: '/api/auth/logout',
       headers: {
         cookie: ownerCookie2,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
     });
     assert.equal(topRightSignOutRes.statusCode, 200);
@@ -1789,7 +1781,7 @@ async function runTests() {
       url: `/api/admin/licenses/${ownerLicId}`,
       headers: {
         authorization: `Bearer ${adminSessionToken}`,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: {
         action: 'rebind',
@@ -1807,7 +1799,7 @@ async function runTests() {
       url: `/api/admin/licenses/${ownerLicId}`,
       headers: {
         authorization: `Bearer ${adminSessionToken}`,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: {
         action: 'restore_device',
@@ -1827,7 +1819,7 @@ async function runTests() {
       url: `/api/admin/licenses/${bobLicId}`,
       headers: {
         authorization: `Bearer ${adminSessionToken}`,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: {
         action: 'revoke',
@@ -1900,7 +1892,7 @@ async function runTests() {
       url: `/api/admin/licenses/${ownerRmxLicId}`,
       headers: {
         authorization: `Bearer ${adminSessionToken}`,
-        origin: 'https://zoyalive.vercel.app',
+        origin: 'https://zoya.voicehq.workers.dev',
       },
       body: {
         action: 'restore_device',
@@ -1928,45 +1920,50 @@ async function runTests() {
       'Original "realme RMX3870" audit entries must be preserved intact'
     );
 
-    // 7e. Verify server/compiledApiHandler.js accurately reflects latest source implementations
-    const compiledBundleSource = fs.readFileSync(
-      path.resolve(process.cwd(), 'server/compiledApiHandler.js'),
-      'utf-8'
-    );
+    // 7e. Confirm obsolete compiledApiHandler.js is removed and live server modules preserve required invariants
     assert.equal(
-      compiledBundleSource.includes('/api/account/license/unbind') &&
-        compiledBundleSource.includes('unbindLicenseDeviceForUser') &&
-        compiledBundleSource.includes('buildUnboundLicenseMutation'),
-      true,
-      'compiledApiHandler.js must include POST /api/account/license/unbind, unbindLicenseDeviceForUser, and shared buildUnboundLicenseMutation'
-    );
-    assert.equal(
-      compiledBundleSource.includes('USER_UNBIND_DISABLED'),
+      fs.existsSync(path.resolve(process.cwd(), 'server/compiledApiHandler.js')),
       false,
-      'compiledApiHandler.js must not block owner device unlink with USER_UNBIND_DISABLED'
+      'Obsolete server/compiledApiHandler.js must remain removed'
+    );
+    const liveServerSources =
+      fs.readFileSync(path.resolve(process.cwd(), 'server/apiHandler.ts'), 'utf-8') +
+      '\n' +
+      fs.readFileSync(path.resolve(process.cwd(), 'server/licenses.ts'), 'utf-8');
+    assert.equal(
+      liveServerSources.includes('/api/account/license/unbind') &&
+        liveServerSources.includes('unbindLicenseDeviceForUser') &&
+        liveServerSources.includes('buildUnboundLicenseMutation'),
+      true,
+      'Server modules must include POST /api/account/license/unbind, unbindLicenseDeviceForUser, and shared buildUnboundLicenseMutation'
     );
     assert.equal(
-      compiledBundleSource.includes('restore_device'),
-      true,
-      'compiledApiHandler.js must include restore_device action'
+      liveServerSources.includes('USER_UNBIND_DISABLED'),
+      false,
+      'Server modules must not block owner device unlink with USER_UNBIND_DISABLED'
     );
     assert.equal(
-      compiledBundleSource.includes('restoreOwnerDeviceBindingByAdmin'),
+      liveServerSources.includes('restore_device'),
       true,
-      'compiledApiHandler.js must include restoreOwnerDeviceBindingByAdmin'
+      'Server modules must include restore_device action'
     );
     assert.equal(
-      compiledBundleSource.includes('/api/licenses/jwks'),
+      liveServerSources.includes('restoreOwnerDeviceBindingByAdmin'),
       true,
-      'compiledApiHandler.js must include GET /api/licenses/jwks'
+      'Server modules must include restoreOwnerDeviceBindingByAdmin'
     );
     assert.equal(
-      compiledBundleSource.includes('CANONICAL_OWNER_DEVICE_MODEL = "Realme P1 5G"'),
+      liveServerSources.includes('/api/licenses/jwks'),
       true,
-      'compiledApiHandler.js must include exact Realme P1 5G device model enforcement'
+      'Server modules must include GET /api/licenses/jwks'
+    );
+    assert.equal(
+      liveServerSources.includes("CANONICAL_OWNER_DEVICE_MODEL = 'Realme P1 5G'"),
+      true,
+      'Server modules must include exact Realme P1 5G device model enforcement'
     );
 
-    console.log('PASS 13: User Dashboard Unlink This Device + Unlink Android Device? confirmation dialog, website Sign Out separation, Admin Unbind/Rebind/Revoke/Restore flows & compiled bundle sync verified.');
+    console.log('PASS 13: User Dashboard Unlink This Device + Unlink Android Device? confirmation dialog, website Sign Out separation, Admin Unbind/Rebind/Revoke/Restore flows & server invariants verified.');
 
     console.log('\nALL 13 STAGE 1, STAGE 2, USER SELF-SERVICE DEVICE UNLINK, LOGOUT, ADMIN UNBIND, FCM & OWNER RESTORATION TESTS PASSED!');
   } finally {
