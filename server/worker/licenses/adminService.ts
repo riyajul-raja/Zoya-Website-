@@ -298,6 +298,149 @@ export async function createLifetimeLicense(
   });
 }
 
+export interface ReplaceLicenseKeyInput {
+  confirm?: unknown;
+  reason?: unknown;
+}
+
+export async function replaceLicenseKeyByAdmin(
+  licenseId: string,
+  input: ReplaceLicenseKeyInput,
+  admin: AdminUser,
+  deps: AdminLicenseServiceDeps
+): Promise<
+  | { success: true; generatedKey: string; license: LicenseRecord }
+  | { success: false; status: number; error: string; code?: string }
+> {
+  if (!admin || admin.role !== 'admin') {
+    return { success: false, status: 401, code: 'UNAUTHORIZED', error: 'Unauthorized administrator session.' };
+  }
+
+  const cleanId = sanitizeText(licenseId, 100);
+  if (!cleanId) {
+    return { success: false, status: 400, error: 'License ID is required.' };
+  }
+
+  if (!input || input.confirm !== true) {
+    return {
+      success: false,
+      status: 400,
+      code: 'EXPLICIT_CONFIRMATION_REQUIRED',
+      error: 'Explicit confirmation (confirm: true) is required to replace a license key.',
+    };
+  }
+
+  const reason = sanitizeText(input.reason, 300) || 'Admin replaced unrecoverable legacy license key';
+  const nowMsFn = deps.nowMsFn ?? (() => Date.now());
+
+  return withWorkerLicenseLock(async () => {
+    try {
+      const db = assertFirestoreReady(deps.firestore);
+      const nowMs = nowMsFn();
+      const nowIso = new Date(nowMs).toISOString();
+
+      let rawKey = '';
+      let keyHash = '';
+      const MAX_ATTEMPTS = 10;
+
+      for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+        const candidate = normalizeLicenseKey(generateCryptographicLicenseKey());
+        if (!isValidLicenseKeyFormat(candidate)) {
+          continue;
+        }
+        const candidateHash = await hashLicenseKey(candidate);
+        const existingRecord = await getLicenseByKeyHashFresh(db, candidateHash, nowMs);
+        if (!existingRecord) {
+          rawKey = candidate;
+          keyHash = candidateHash;
+          break;
+        }
+      }
+
+      if (!rawKey || !keyHash) {
+        return {
+          success: false,
+          status: 500,
+          error: 'Failed to generate a unique replacement cryptographic license key after multiple attempts.',
+        };
+      }
+
+      const { maskedKey, keyLastFour } = maskLicenseKey(rawKey);
+      let encryptedKey: string;
+      try {
+        encryptedKey = await encryptLicenseKey(rawKey, cleanId, deps.env);
+      } catch (encErr) {
+        if (encErr instanceof LicenseEncryptionConfigurationError) {
+          return {
+            success: false,
+            status: 500,
+            code: 'ENCRYPTION_NOT_CONFIGURED',
+            error: 'License encryption is not configured on the server.',
+          };
+        }
+        throw encErr;
+      }
+
+      const txResult = await db.runTransaction(async (tx) => {
+        const snap = await tx.get('licenses', cleanId);
+        if (!snap.exists || !snap.data) {
+          return { type: 'not_found' as const };
+        }
+
+        const txNowMs = nowMsFn();
+        const current = normalizeLicenseRecordOnRead(snap.data, txNowMs);
+        if (current.status === 'revoked') {
+          return { type: 'revoked' as const };
+        }
+
+        const actorLabel = `${admin.name} <${admin.email}>`;
+        const auditEntry: LicenseAuditEntry = {
+          id: `aud_${txNowMs}_${randomHexBytes(3)}`,
+          action: 'created',
+          timestamp: nowIso,
+          actor: actorLabel,
+          details: `Replaced unrecoverable legacy license key with new secure key (${maskedKey}). Old key invalidated. Reason: ${reason}`,
+        };
+
+        const updated: LicenseRecord = sanitizeRecordForStorage({
+          ...current,
+          keyHash,
+          maskedKey,
+          keyLastFour,
+          encryptedKey,
+          updatedAt: nowIso,
+          auditLog: [...(current.auditLog || []), auditEntry],
+        });
+
+        tx.set('licenses', current.id, updated);
+        return { type: 'success' as const, record: updated };
+      });
+
+      if (txResult.type === 'not_found') {
+        return { success: false, status: 404, code: 'LICENSE_NOT_FOUND', error: 'License record not found.' };
+      }
+      if (txResult.type === 'revoked') {
+        return { success: false, status: 400, code: 'LICENSE_REVOKED', error: 'Cannot replace key for a revoked license.' };
+      }
+
+      const saved = txResult.record;
+      return {
+        success: true,
+        generatedKey: rawKey,
+        license: saved,
+      };
+    } catch (err) {
+      if (err instanceof WorkerLicenseStorageError) {
+        return { success: false, status: 503, code: 'STORAGE_UNAVAILABLE', error: err.message };
+      }
+      throw new WorkerLicenseStorageError(
+        'Persistent license storage (Cloud Firestore) failed while replacing license key.',
+        err
+      );
+    }
+  });
+}
+
 export async function revealLicenseKeyByAdmin(
   licenseId: string,
   admin: AdminUser,

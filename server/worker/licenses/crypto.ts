@@ -174,6 +174,32 @@ export async function encryptLicenseKey(
   return `${bytesToHex(iv)}:${bytesToHex(authTag)}:${bytesToHex(ciphertext)}`;
 }
 
+export function getLicenseLegacyEncryptionSecret(env: Partial<WorkerEnv>): string | null {
+  const envSecret = env.LICENSE_KEY_ENCRYPTION_LEGACY_SECRET;
+  if (!envSecret || typeof envSecret !== 'string') {
+    return null;
+  }
+  const trimmed = envSecret.trim();
+  if (!trimmed) return null;
+  if (utf8ByteLength(trimmed) < 32) {
+    throw new LicenseEncryptionConfigurationError(
+      'LICENSE_KEY_ENCRYPTION_LEGACY_SECRET is too short (must be at least 32 cryptographically random bytes).'
+    );
+  }
+  return trimmed;
+}
+
+async function deriveLegacyAesKey(legacySecret: string): Promise<CryptoKey> {
+  const keyBytes = await sha256Bytes(`zoya_aes_256_gcm:${legacySecret}`);
+  return crypto.subtle.importKey(
+    'raw',
+    toArrayBuffer(keyBytes),
+    { name: 'AES-GCM' },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
 export async function decryptLicenseKey(
   encryptedPayload: string,
   licenseId: string,
@@ -213,11 +239,11 @@ export async function decryptLicenseKey(
   combined.set(ciphertext, 0);
   combined.set(authTag, ciphertext.byteLength);
 
-  const key = await deriveLicenseAesKey(env);
   const aad = encodeUtf8(`zoya_lic_aad:${licenseId}`);
+  let decryptedBuffer: ArrayBuffer | null = null;
 
-  let decryptedBuffer: ArrayBuffer;
   try {
+    const key = await deriveLicenseAesKey(env);
     decryptedBuffer = await crypto.subtle.decrypt(
       {
         name: 'AES-GCM',
@@ -229,6 +255,27 @@ export async function decryptLicenseKey(
       toArrayBuffer(combined)
     );
   } catch {
+    const legacySecret = getLicenseLegacyEncryptionSecret(env);
+    if (legacySecret) {
+      try {
+        const legacyKey = await deriveLegacyAesKey(legacySecret);
+        decryptedBuffer = await crypto.subtle.decrypt(
+          {
+            name: 'AES-GCM',
+            iv: toArrayBuffer(iv),
+            additionalData: toArrayBuffer(aad),
+            tagLength: 128,
+          },
+          legacyKey,
+          toArrayBuffer(combined)
+        );
+      } catch {
+        // Both primary and legacy failed
+      }
+    }
+  }
+
+  if (!decryptedBuffer) {
     throw new Error('Failed to authenticate data during AES-256-GCM decryption.');
   }
 

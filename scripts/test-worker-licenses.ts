@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import * as nodeEntitlement from '../server/entitlementSigning';
 import * as nodeLicenses from '../server/licenses';
+import { createAdminToken } from '../server/worker/admin/auth';
 import { hashSessionId, signSessionCookieValue } from '../server/worker/auth/crypto';
 import { USER_SESSION_COOKIE_NAME, resolveWorkerRequestOrigin } from '../server/worker/auth/userAuth';
 import type { WorkerFirestoreAdapter } from '../server/worker/firestore/adapter';
@@ -235,6 +236,7 @@ async function runTests(): Promise<void> {
     PUBLIC_SITE_URL: 'https://zoya.voicehq.workers.dev',
     SESSION_SECRET: sessionSecret,
     LICENSE_KEY_ENCRYPTION_SECRET: encryptionSecret,
+    ADMIN_JWT_SECRET: 'zoya_admin_jwt_secret_32_bytes_minimum_length_required_ok',
     ENTITLEMENT_ES256_PRIVATE_KEY: ecPair1Pkcs8Pem,
     ENTITLEMENT_ES256_KEY_ID: 'zoya-es256-test-v1',
   };
@@ -290,7 +292,41 @@ async function runTests(): Promise<void> {
         () => workerEncryptLicenseKey(sampleKey, licenseId, { LICENSE_KEY_ENCRYPTION_SECRET: 'short' }),
         /too short|ENCRYPTION_NOT_CONFIGURED/i
       );
-      console.log('  ✓ Test 1: Byte-for-byte SHA-256 & AES-256-GCM interoperability verified.');
+
+      // Legacy Vercel secret fallback & primary-only encryption tests
+      const legacySecret = 'zoya_vercel_legacy_encryption_secret_32_bytes_min_ok';
+      const primarySecret = encryptionSecret;
+      const savedNodeSecret = process.env.LICENSE_KEY_ENCRYPTION_SECRET;
+      process.env.LICENSE_KEY_ENCRYPTION_SECRET = legacySecret;
+      const vercelEncryptedCipher = nodeLicenses.encryptLicenseKey(sampleKey, licenseId);
+      process.env.LICENSE_KEY_ENCRYPTION_SECRET = savedNodeSecret;
+
+      const workerEnvWithLegacy: WorkerEnv = {
+        ...baseEnv,
+        LICENSE_KEY_ENCRYPTION_SECRET: primarySecret,
+        LICENSE_KEY_ENCRYPTION_LEGACY_SECRET: legacySecret,
+      };
+
+      const decryptedVercelKey = await workerDecryptLicenseKey(vercelEncryptedCipher, licenseId, workerEnvWithLegacy);
+      assert.equal(decryptedVercelKey, sampleKey, 'Worker must decrypt Vercel-encrypted license using legacy secret fallback');
+
+      // New licenses must encrypt using primary secret only
+      const newWorkerCipher = await workerEncryptLicenseKey(sampleKey, licenseId, workerEnvWithLegacy);
+      const decryptedPrimaryOnly = await workerDecryptLicenseKey(newWorkerCipher, licenseId, baseEnv);
+      assert.equal(decryptedPrimaryOnly, sampleKey, 'New licenses must encrypt with primary secret');
+
+      // Incorrect legacy secret must fail closed
+      const workerEnvWrongLegacy: WorkerEnv = {
+        ...baseEnv,
+        LICENSE_KEY_ENCRYPTION_SECRET: primarySecret,
+        LICENSE_KEY_ENCRYPTION_LEGACY_SECRET: 'wrong_legacy_secret_32_bytes_minimum_length_required_here',
+      };
+      await assert.rejects(
+        () => workerDecryptLicenseKey(vercelEncryptedCipher, licenseId, workerEnvWrongLegacy),
+        /authenticate data/i
+      );
+
+      console.log('  ✓ Test 1: Byte-for-byte SHA-256 & AES-256-GCM interoperability and legacy decryption fallback verified.');
     }
 
     // -------------------------------------------------------------------------
@@ -1312,6 +1348,147 @@ async function runTests(): Promise<void> {
       assert.equal(latestRes.status, 200);
 
       console.log('  ✓ Test 6: Phase 1E routes are active and unknown routes stay 404.');
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 7: Admin License Key Replacement (replace_key)
+    // -------------------------------------------------------------------------
+    {
+      const adminToken = await createAdminToken(
+        { email: 'admin@zoya.ai', name: 'Admin', role: 'admin' },
+        baseEnv,
+        fakeNowMs
+      );
+      const testLicId = 'lic_replace_test_001';
+      const oldRawKey = 'ZOYA-OLD1-KEY1-TEST';
+      const oldKeyHash = await workerHashLicenseKey(oldRawKey);
+      const oldEncrypted = await workerEncryptLicenseKey(oldRawKey, testLicId, baseEnv);
+
+      licensesCol.set(testLicId, {
+        id: testLicId,
+        keyHash: oldKeyHash,
+        maskedKey: 'ZOYA-••••-••••-TEST',
+        keyLastFour: 'TEST',
+        encryptedKey: oldEncrypted,
+        customerName: 'Legacy Customer',
+        customerEmail: 'legacy@example.com',
+        userSub: null,
+        licenseType: 'Lifetime',
+        status: 'active',
+        createdBy: { email: 'admin@zoya.ai', name: 'Admin' },
+        createdAt: new Date(fakeNowMs - 100_000).toISOString(),
+        updatedAt: new Date(fakeNowMs - 100_000).toISOString(),
+        activatedAt: new Date(fakeNowMs - 50_000).toISOString(),
+        revokedAt: null,
+        revokedBy: null,
+        revokeReason: null,
+        linkedDevice: {
+          deviceId: 'device_legacy_123',
+          deviceModel: 'Legacy Phone',
+          androidVersion: '14',
+          appVersion: '1.0.2',
+          linkedAt: new Date(fakeNowMs - 50_000).toISOString(),
+        },
+        lastSeenAt: new Date(fakeNowMs - 10_000).toISOString(),
+        validationCount: 5,
+        bindingVersion: 1,
+        lastUnboundAt: null,
+        lastUserUnboundAt: null,
+        unbindCount: 0,
+        lastUnboundDeviceId: null,
+        deviceFcmToken: null,
+        deviceFcmTokenUpdatedAt: null,
+        auditLog: [],
+      });
+
+      // 1. Without confirmation -> 400
+      const replaceNoConfirm = await handleWorkerApiRequest(
+        new Request(`https://zoyalive.workers.dev/api/admin/licenses/${testLicId}`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            'Content-Type': 'application/json',
+            Origin: 'https://zoyalive.workers.dev',
+          },
+          body: JSON.stringify({ action: 'replace_key', confirm: false }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(replaceNoConfirm.status, 400);
+
+      // 2. With confirmation -> 200, old key invalidated, new key active, metadata/device binding preserved
+      const replaceOk = await handleWorkerApiRequest(
+        new Request(`https://zoyalive.workers.dev/api/admin/licenses/${testLicId}`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            'Content-Type': 'application/json',
+            Origin: 'https://zoyalive.workers.dev',
+          },
+          body: JSON.stringify({
+            action: 'replace_key',
+            confirm: true,
+            reason: 'Replacing unrecoverable Vercel legacy key',
+          }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(replaceOk.status, 200);
+      const replaceJson = (await replaceOk.json()) as any;
+      assert.equal(replaceJson.success, true);
+      assert.ok(replaceJson.generatedKey);
+      assert.equal(nodeLicenses.isValidLicenseKeyFormat(replaceJson.generatedKey), true);
+
+      const updatedDoc = licensesCol.get(testLicId)!;
+      assert.notEqual(updatedDoc.keyHash, oldKeyHash);
+      assert.equal(updatedDoc.status, 'active');
+      assert.equal(
+        updatedDoc.linkedDevice?.deviceId,
+        'device_legacy_123',
+        'Device binding must be preserved'
+      );
+      assert.equal(updatedDoc.validationCount, 5, 'Validation count must be preserved');
+
+      // Old key rejected
+      const oldKeyVal = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/validate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            licenseKey: oldRawKey,
+            deviceInfo: { deviceId: 'device_legacy_123', deviceModel: 'Legacy Phone' },
+          }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.ok(oldKeyVal.status === 403 || oldKeyVal.status === 404);
+
+      // New key succeeds
+      const newKeyVal = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/validate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            licenseKey: replaceJson.generatedKey,
+            deviceInfo: { deviceId: 'device_legacy_123', deviceModel: 'Legacy Phone' },
+          }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(newKeyVal.status, 200);
+      assert.equal(((await newKeyVal.json()) as any).valid, true);
+
+      console.log(
+        '  ✓ Test 7: Admin license key replacement (replace_key), confirmation enforcement, old-key invalidation & device binding preservation verified.'
+      );
     }
 
     console.log('\nAll Phase 1D Account & License Worker tests passed!');

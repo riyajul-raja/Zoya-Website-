@@ -353,9 +353,31 @@ export function encryptLicenseKey(plaintextKey: string, licenseId: string): stri
   return `${ivHex}:${authTag}:${ciphertext}`;
 }
 
+export function getLicenseLegacyEncryptionSecret(): string | null {
+  const envSecret = process.env.LICENSE_KEY_ENCRYPTION_LEGACY_SECRET;
+  if (!envSecret || typeof envSecret !== 'string') {
+    return null;
+  }
+  const trimmed = envSecret.trim();
+  if (!trimmed) return null;
+  if (Buffer.byteLength(trimmed, 'utf-8') < 32) {
+    throw new LicenseEncryptionConfigurationError(
+      'LICENSE_KEY_ENCRYPTION_LEGACY_SECRET is too short (must be at least 32 cryptographically random bytes).'
+    );
+  }
+  return trimmed;
+}
+
+export function getLegacyLicenseKeyEncryptionBuffer(): Buffer | null {
+  const secret = getLicenseLegacyEncryptionSecret();
+  if (!secret) return null;
+  return crypto.createHash('sha256').update(`zoya_aes_256_gcm:${secret}`).digest();
+}
+
 /**
  * Decrypts an AES-256-GCM encrypted license key.
  * Verifies authenticity with Auth Tag and AAD.
+ * Tries primary secret first, then legacy secret if authentication fails.
  * Throws an Error if tampered, wrong key, or corrupt.
  */
 export function decryptLicenseKey(encryptedPayload: string, licenseId: string): string {
@@ -385,14 +407,38 @@ export function decryptLicenseKey(encryptedPayload: string, licenseId: string): 
 
   const iv = Buffer.from(ivHex, 'hex');
   const authTag = Buffer.from(authTagHex, 'hex');
+  const aad = Buffer.from(`zoya_lic_aad:${licenseId}`, 'utf-8');
 
-  const key = getLicenseKeyEncryptionBuffer();
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-  decipher.setAAD(Buffer.from(`zoya_lic_aad:${licenseId}`, 'utf-8'));
-  decipher.setAuthTag(authTag);
+  let decrypted: string | null = null;
 
-  let decrypted = decipher.update(ciphertextHex, 'hex', 'utf-8');
-  decrypted += decipher.final('utf-8');
+  try {
+    const key = getLicenseKeyEncryptionBuffer();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAAD(aad);
+    decipher.setAuthTag(authTag);
+    let buf = decipher.update(ciphertextHex, 'hex', 'utf-8');
+    buf += decipher.final('utf-8');
+    decrypted = buf;
+  } catch (err) {
+    const legacyKey = getLegacyLicenseKeyEncryptionBuffer();
+    if (!legacyKey) {
+      throw err;
+    }
+    try {
+      const legacyDecipher = crypto.createDecipheriv('aes-256-gcm', legacyKey, iv);
+      legacyDecipher.setAAD(aad);
+      legacyDecipher.setAuthTag(authTag);
+      let buf = legacyDecipher.update(ciphertextHex, 'hex', 'utf-8');
+      buf += legacyDecipher.final('utf-8');
+      decrypted = buf;
+    } catch {
+      throw err;
+    }
+  }
+
+  if (decrypted === null) {
+    throw new Error('Failed to authenticate data during AES-256-GCM decryption.');
+  }
 
   const normalized = normalizeLicenseKey(decrypted);
   if (!isValidLicenseKeyFormat(normalized)) {
@@ -1000,6 +1046,145 @@ export async function createLifetimeLicense(
           status: 503,
           error: err.message,
         };
+      }
+      throw err;
+    }
+  });
+}
+
+export interface ReplaceLicenseKeyInput {
+  confirm?: unknown;
+  reason?: unknown;
+}
+
+export async function replaceLicenseKeyByAdmin(
+  licenseId: string,
+  input: ReplaceLicenseKeyInput,
+  admin: AdminUser
+): Promise<
+  | { success: true; generatedKey: string; license: LicenseRecord }
+  | { success: false; status: number; error: string; code?: string }
+> {
+  if (!admin || admin.role !== 'admin') {
+    return { success: false, status: 401, code: 'UNAUTHORIZED', error: 'Unauthorized administrator session.' };
+  }
+
+  const cleanId = sanitizeText(licenseId, 100);
+  if (!cleanId) {
+    return { success: false, status: 400, error: 'License ID is required.' };
+  }
+
+  if (!input || input.confirm !== true) {
+    return {
+      success: false,
+      status: 400,
+      code: 'EXPLICIT_CONFIRMATION_REQUIRED',
+      error: 'Explicit confirmation (confirm: true) is required to replace a license key.',
+    };
+  }
+
+  const reason = sanitizeText(input.reason, 300) || 'Admin replaced unrecoverable legacy license key';
+
+  return withLicenseLock(async () => {
+    try {
+      assertStorageAvailable();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+
+      let rawKey = '';
+      let keyHash = '';
+      const MAX_ATTEMPTS = 10;
+
+      for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+        const candidate = normalizeLicenseKey(generateCryptographicLicenseKey());
+        if (!isValidLicenseKeyFormat(candidate)) {
+          continue;
+        }
+        const candidateHash = hashLicenseKey(candidate);
+        const existingRecord = await getLicenseByKeyHash(candidateHash, { bypassCache: true });
+        if (!existingRecord) {
+          rawKey = candidate;
+          keyHash = candidateHash;
+          break;
+        }
+      }
+
+      if (!rawKey || !keyHash) {
+        return {
+          success: false,
+          status: 500,
+          error: 'Failed to generate a unique replacement cryptographic license key after multiple attempts.',
+        };
+      }
+
+      const { maskedKey, keyLastFour } = maskLicenseKey(rawKey);
+      let encryptedKey: string;
+      try {
+        encryptedKey = encryptLicenseKey(rawKey, cleanId);
+      } catch (encErr) {
+        if (encErr instanceof LicenseEncryptionConfigurationError) {
+          return {
+            success: false,
+            status: 500,
+            code: 'ENCRYPTION_NOT_CONFIGURED',
+            error: 'License encryption is not configured on the server.',
+          };
+        }
+        throw encErr;
+      }
+
+      const txResult = await serverRunTransaction(async (tx) => {
+        const snap = await tx.get('licenses', cleanId);
+        if (!snap.exists || !snap.data) {
+          return { type: 'not_found' as const };
+        }
+
+        const current = normalizeRecordOnRead(snap.data);
+        if (current.status === 'revoked') {
+          return { type: 'revoked' as const };
+        }
+
+        const actorLabel = `${admin.name} <${admin.email}>`;
+        const auditEntry: LicenseAuditEntry = {
+          id: `aud_${nowMs}_${crypto.randomBytes(3).toString('hex')}`,
+          action: 'created',
+          timestamp: nowIso,
+          actor: actorLabel,
+          details: `Replaced unrecoverable legacy license key with new secure key (${maskedKey}). Old key invalidated. Reason: ${reason}`,
+        };
+
+        const updated: LicenseRecord = sanitizeRecordForStorage({
+          ...current,
+          keyHash,
+          maskedKey,
+          keyLastFour,
+          encryptedKey,
+          updatedAt: nowIso,
+          auditLog: [...(current.auditLog || []), auditEntry],
+        });
+
+        tx.set('licenses', current.id, updated);
+        return { type: 'success' as const, record: updated };
+      });
+
+      if (txResult.type === 'not_found') {
+        return { success: false, status: 404, code: 'LICENSE_NOT_FOUND', error: 'License record not found.' };
+      }
+      if (txResult.type === 'revoked') {
+        return { success: false, status: 400, code: 'LICENSE_REVOKED', error: 'Cannot replace key for a revoked license.' };
+      }
+
+      const saved = txResult.record;
+      invalidateLicenseCaches(saved.id, saved.keyHash);
+
+      return {
+        success: true,
+        generatedKey: rawKey,
+        license: saved,
+      };
+    } catch (err) {
+      if (err instanceof LicenseStorageError) {
+        return { success: false, status: 503, code: 'STORAGE_UNAVAILABLE', error: err.message };
       }
       throw err;
     }

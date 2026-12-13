@@ -23,6 +23,7 @@ export interface FirestoreWorkerEnv {
   ENTITLEMENT_ES256_KEY_ID?: string;
   ENTITLEMENT_ES256_ADDITIONAL_PUBLIC_JWKS?: string;
   LICENSE_KEY_ENCRYPTION_SECRET?: string;
+  LICENSE_KEY_ENCRYPTION_LEGACY_SECRET?: string;
 
   // Android free trial durable ledger device-ID HMAC-SHA256 secret (Worker secret binding)
   TRIAL_DEVICE_HMAC_SECRET?: string;

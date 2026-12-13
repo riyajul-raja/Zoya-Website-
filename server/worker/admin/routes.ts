@@ -28,6 +28,7 @@ import {
   getAllLicenses,
   getLicenseById,
   rebindLicenseDeviceByAdmin,
+  replaceLicenseKeyByAdmin,
   restoreOwnerDeviceBindingByAdmin,
   revealLicenseKeyByAdmin,
   revokeLicense,
@@ -1473,6 +1474,19 @@ export async function handleWorkerAdminRoutes(
           });
         }
 
+        if (action === 'replace_key' || action === 'replace-key') {
+          const replaced = await replaceLicenseKeyByAdmin(licenseId, body, adminUser, licenseDeps);
+          if (!replaced.success) {
+            return writeError(headers, replaced.status, replaced.error, replaced.code);
+          }
+          return writeJson(headers, 200, {
+            success: true,
+            message: `License key replaced successfully for ${replaced.license.customerName}. Old key invalidated; new key active.`,
+            generatedKey: replaced.generatedKey,
+            license: sanitizeLicenseForResponse(replaced.license),
+          });
+        }
+
         if (action === 'revoke') {
           const revoked = await revokeLicense(licenseId, body, adminUser, licenseDeps);
           if (!revoked.success) {
@@ -1488,7 +1502,7 @@ export async function handleWorkerAdminRoutes(
         return writeError(
           headers,
           400,
-          'Invalid license action. Supported actions: "reveal", "rebind", "unbind", "restore_device", "revoke".'
+          'Invalid license action. Supported actions: "reveal", "rebind", "unbind", "restore_device", "replace_key", "revoke".'
         );
       }
 
