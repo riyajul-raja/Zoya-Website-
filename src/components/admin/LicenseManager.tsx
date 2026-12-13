@@ -49,7 +49,7 @@ export function normalizeCanonicalOwnerDeviceModel(rawModel: string | null | und
   return trimmed;
 }
 
-export type AdminLicenseConfirmAction = 'rebind' | 'revoke' | 'restore_device';
+export type AdminLicenseConfirmAction = 'rebind' | 'revoke' | 'restore_device' | 'replace_key';
 
 export interface OwnerDeviceRestorationDiagnosis {
   isCanonicalOwner: boolean;
@@ -727,6 +727,12 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
             ? trimmedReason
             : 'Restored verified owner Realme P1 5G device binding',
       };
+    } else if (action === 'replace_key') {
+      payload = {
+        action: 'replace_key',
+        confirm: true,
+        reason: trimmedReason.length >= 3 ? trimmedReason : 'Admin replaced unrecoverable license key',
+      };
     } else {
       payload = {
         action: 'revoke',
@@ -771,7 +777,9 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
               ? `Failed to unbind/rebind device (${res.status}).`
               : action === 'restore_device'
                 ? `Failed to restore owner device binding (${res.status}).`
-                : `Failed to revoke license (${res.status}).`)
+                : action === 'replace_key'
+                  ? `Failed to replace license key (${res.status}).`
+                  : `Failed to revoke license (${res.status}).`)
         );
       }
 
@@ -779,6 +787,20 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
         setLicenses((prev) =>
           prev.map((item) => (item.id === data.license.id ? (data.license as LicenseRecord) : item))
         );
+      }
+
+      if (data.generatedKey && typeof data.generatedKey === 'string') {
+        const generatedKey = data.generatedKey.trim();
+        setKnownKeys((prev) => ({
+          ...prev,
+          [license.id]: generatedKey,
+        }));
+        setNewlyGeneratedKey({
+          key: generatedKey,
+          customerName: license.customerName,
+          customerEmail: license.customerEmail,
+          status: data.license?.status || license.status,
+        });
       }
 
       setConfirmDialog(null);
@@ -791,7 +813,9 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
             ? 'Device unbound. License is now unactivated and ready for a new phone.'
             : action === 'restore_device'
               ? 'Verified owner device binding restored to Realme P1 5G.'
-              : 'License has been permanently revoked.'),
+              : action === 'replace_key'
+                ? 'License key replaced successfully. New key is active and ready for use.'
+                : 'License has been permanently revoked.'),
       });
       await fetchLicenses();
     } catch (err: unknown) {
@@ -806,7 +830,9 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
               ? 'Failed to unbind/rebind device.'
               : action === 'restore_device'
                 ? 'Failed to restore owner device binding.'
-                : 'Failed to revoke license.',
+                : action === 'replace_key'
+                  ? 'Failed to replace license key.'
+                  : 'Failed to revoke license.',
       });
     } finally {
       actionInFlightRef.current = false;
@@ -1636,7 +1662,18 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                 </button>
               )}
 
-              {/* 3. REVOKE LICENSE ACTION (If not revoked) */}
+              {/* 3. REPLACE LICENSE KEY ACTION (For Vercel-era legacy or unrecoverable keys) */}
+              <button
+                type="button"
+                disabled={submittingAction}
+                onClick={() => openActionConfirmDialog('replace_key', selectedLicense)}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] sm:min-h-[40px] rounded-xl font-semibold text-xs text-cyan-300 bg-cyan-950/40 hover:bg-cyan-900/50 border border-cyan-500/30 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Key className="w-3.5 h-3.5 shrink-0" />
+                <span>Replace License Key</span>
+              </button>
+
+              {/* 4. REVOKE LICENSE ACTION (If not revoked) */}
               {selectedLicense.status !== 'revoked' && (
                 <button
                   type="button"
@@ -1709,7 +1746,9 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                 ? 'border-red-500/40'
                 : confirmDialog.action === 'restore_device'
                   ? 'border-teal-400/40'
-                  : 'border-amber-500/40'
+                  : confirmDialog.action === 'replace_key'
+                    ? 'border-cyan-500/40'
+                    : 'border-amber-500/40'
             }`}
           >
             <div className="flex items-start justify-between gap-3">
@@ -1720,13 +1759,17 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                       ? 'bg-red-500/15 border-red-500/30 text-red-300'
                       : confirmDialog.action === 'restore_device'
                         ? 'bg-teal-500/15 border-teal-400/30 text-teal-300'
-                        : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+                        : confirmDialog.action === 'replace_key'
+                          ? 'bg-cyan-500/15 border-cyan-400/30 text-cyan-300'
+                          : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
                   }`}
                 >
                   {confirmDialog.action === 'revoke' ? (
                     <Ban className="w-4 h-4" />
                   ) : confirmDialog.action === 'restore_device' ? (
                     <RefreshCw className="w-4 h-4" />
+                  ) : confirmDialog.action === 'replace_key' ? (
+                    <Key className="w-4 h-4" />
                   ) : (
                     <Smartphone className="w-4 h-4" />
                   )}
@@ -1740,7 +1783,9 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                       ? 'Confirm Unbind / Rebind'
                       : confirmDialog.action === 'restore_device'
                         ? 'Confirm Restore Owner Device (Realme P1 5G)'
-                        : 'Confirm Revoke License'}
+                        : confirmDialog.action === 'replace_key'
+                          ? 'Confirm Replace License Key'
+                          : 'Confirm Revoke License'}
                   </h4>
                   <p className="text-[11px] font-mono text-slate-400 break-all">
                     {confirmDialog.license.maskedKey} · {confirmDialog.license.customerEmail}
@@ -1803,6 +1848,17 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                 </div>
               )}
 
+              {confirmDialog.action === 'replace_key' && (
+                <div className="p-3.5 rounded-xl bg-cyan-950/30 border border-cyan-500/30 text-xs text-cyan-100/90 space-y-2 leading-relaxed">
+                  <p>
+                    <strong>Warning: Replacing this license key will immediately invalidate the old unrecoverable key.</strong>
+                  </p>
+                  <p className="text-cyan-200/80 text-[11px]">
+                    The old key will stop working immediately. A new cryptographically secure lifetime key will be generated and assigned to this exact license record, preserving customer ownership, lifetime status, device binding, and activation history.
+                  </p>
+                </div>
+              )}
+
               <div>
                 <label
                   htmlFor="license-confirm-reason-input"
@@ -1822,7 +1878,9 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                       ? 'Reason for unbinding / rebinding device'
                       : confirmDialog.action === 'restore_device'
                         ? 'Reason for restoring verified Realme P1 5G binding'
-                        : 'Reason for revoking license entitlement'
+                        : confirmDialog.action === 'replace_key'
+                          ? 'Reason for replacing license key'
+                          : 'Reason for revoking license entitlement'
                   }
                   className="w-full px-3 py-2 bg-[#050d12] border border-slate-700 rounded-xl text-xs text-white focus:outline-none focus:border-teal-400 disabled:opacity-60"
                 />
@@ -1845,7 +1903,9 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                       ? 'bg-red-600 hover:bg-red-500 text-white'
                       : confirmDialog.action === 'restore_device'
                         ? 'bg-teal-400 hover:bg-teal-300 text-slate-950'
-                        : 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                        : confirmDialog.action === 'replace_key'
+                          ? 'bg-cyan-400 hover:bg-cyan-300 text-slate-950'
+                          : 'bg-amber-500 hover:bg-amber-400 text-slate-950'
                   }`}
                 >
                   {submittingAction && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
