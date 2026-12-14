@@ -940,21 +940,6 @@ export async function activateLicenseForAndroid(
         };
       }
 
-      if (
-        !existing.linkedDevice &&
-        existing.lastUnboundDeviceId &&
-        existing.lastUnboundDeviceId === clientDevice.deviceId
-      ) {
-        return {
-          valid: false,
-          status: 'device_mismatch',
-          code: 'DEVICE_MISMATCH',
-          httpStatus: 403,
-          error:
-            'This device was unbound from the license and cannot automatically reclaim it. Activate the license on your new Android device first.',
-        };
-      }
-
       // Fail closed BEFORE mutating Firestore if ES256 signing is not configured
       await assertEntitlementSigningConfigured(deps.env);
 
@@ -983,10 +968,6 @@ export async function activateLicenseForAndroid(
           if (current.status === 'active') {
             return { type: 'already_active' as const, record: current };
           }
-        }
-
-        if (current.lastUnboundDeviceId && current.lastUnboundDeviceId === clientDevice.deviceId) {
-          return { type: 'previous_device_unbound' as const };
         }
 
         const newLinkedDevice: LinkedDeviceInfo = {
@@ -1035,17 +1016,6 @@ export async function activateLicenseForAndroid(
           httpStatus: 403,
           revokedAt: txResult.revokedAt,
           error: 'This lifetime license has been revoked.',
-        };
-      }
-
-      if (txResult.type === 'previous_device_unbound') {
-        return {
-          valid: false,
-          status: 'device_mismatch',
-          code: 'DEVICE_MISMATCH',
-          httpStatus: 403,
-          error:
-            'This device was unbound from the license and cannot automatically reclaim it. Activate the license on your new Android device first.',
         };
       }
 

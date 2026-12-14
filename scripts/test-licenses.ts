@@ -2134,23 +2134,32 @@ async function runTests() {
     assert.equal(oldReclaimValidate.statusCode, 403, 'Legacy /validate must block previously unbound device from silently reclaiming license');
     assert.equal(oldReclaimValidate.json?.code, 'DEVICE_MISMATCH');
 
+    // Explicit activation /activate allows the same device to reactivate and bind when unbound
     const oldReclaimActivate = await invokeHandler({
       method: 'POST',
       url: '/api/licenses/activate',
       body: { licenseKey: unbindLicKey, deviceInfo: deviceOld },
     });
-    assert.equal(oldReclaimActivate.statusCode, 403, 'Fast Active /activate must block previously unbound device from silently reclaiming license');
-    assert.equal(oldReclaimActivate.json?.code, 'DEVICE_MISMATCH');
+    assert.equal(oldReclaimActivate.statusCode, 200, 'Fast Active /activate allows the same unlinked device to reactivate and bind');
+    assert.equal(oldReclaimActivate.json?.license?.linkedDevice?.deviceId, deviceOld.deviceId);
 
-    const oldVerifyAfterUnbind = await invokeHandler({
+    const oldVerifyAfterReactivation = await invokeHandler({
       method: 'POST',
       url: '/api/licenses/verify',
       body: { licenseKey: unbindLicKey, deviceInfo: deviceOld },
     });
-    assert.equal(oldVerifyAfterUnbind.statusCode, 403);
-    assert.equal(oldVerifyAfterUnbind.json?.code, 'LICENSE_NOT_ACTIVATED');
+    assert.equal(oldVerifyAfterReactivation.statusCode, 200);
+    assert.equal(oldVerifyAfterReactivation.json?.code, 'LICENSE_VALID');
 
-    // 13d. New device CAN activate after unbinding, and passes /verify
+    // 13d. Admin unbinds again so new device can activate
+    const adminUnbindForNewRes = await invokeHandler({
+      method: 'POST',
+      url: `/api/admin/licenses/${unbindLicId}`,
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { action: 'unbind', reason: 'Unbind for new device test' },
+    });
+    assert.equal(adminUnbindForNewRes.statusCode, 200);
+
     const newDeviceActivateRes = await invokeHandler({
       method: 'POST',
       url: '/api/licenses/activate',
@@ -2166,6 +2175,15 @@ async function runTests() {
     });
     assert.equal(newDeviceVerifyRes.statusCode, 200);
     assert.equal(newDeviceVerifyRes.json?.code, 'LICENSE_VALID');
+
+    // Old device can no longer verify after another device has activated
+    const oldVerifyAfterNewDevice = await invokeHandler({
+      method: 'POST',
+      url: '/api/licenses/verify',
+      body: { licenseKey: unbindLicKey, deviceInfo: deviceOld },
+    });
+    assert.equal(oldVerifyAfterNewDevice.statusCode, 403);
+    assert.equal(oldVerifyAfterNewDevice.json?.code, 'DEVICE_MISMATCH');
 
     // 13e. Admin unbind BYPASSES active 24-hour user cooldown
     const docBeforeCooldownTest = await zoyaUpdatesAdapter.getDocumentById('licenses', unbindLicId);
@@ -2183,8 +2201,8 @@ async function runTests() {
       body: { action: 'rebind', reason: 'Admin support override during 24h user cooldown' },
     });
     assert.equal(adminBypassCooldownRes.statusCode, 200, 'Admin unbind must bypass 24-hour user cooldown');
-    assert.equal(adminBypassCooldownRes.json?.license?.bindingVersion, 3);
-    assert.equal(adminBypassCooldownRes.json?.license?.unbindCount, 2);
+    assert.equal(adminBypassCooldownRes.json?.license?.bindingVersion, 4);
+    assert.equal(adminBypassCooldownRes.json?.license?.unbindCount, 3);
 
     // 13f. Concurrent activation vs admin unbind safety
     const deviceThird = {

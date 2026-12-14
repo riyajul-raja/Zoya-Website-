@@ -1223,8 +1223,8 @@ async function runTests(): Promise<void> {
       assert.equal(docAfterUnbind.deviceFcmToken, null);
       assert.equal(docAfterUnbind.userSub, ownerSub);
 
-      // Previous unbound Phone 1 cannot reclaim silently
-      const prevPhoneReclaim = await handleWorkerApiRequest(
+      // Previous unbound Phone 1 can reactivate successfully
+      const prevPhoneReactivate = await handleWorkerApiRequest(
         new Request('https://zoyalive.workers.dev/api/licenses/activate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1234,8 +1234,24 @@ async function runTests(): Promise<void> {
         mockCtx,
         { firestore: adapter, nowMsFn: () => fakeNowMs }
       );
-      assert.equal(prevPhoneReclaim.status, 403);
-      assert.equal(((await prevPhoneReclaim.json()) as any).code, 'DEVICE_MISMATCH');
+      assert.equal(prevPhoneReactivate.status, 200, 'Same device must be able to reactivate after unlinking');
+
+      // Unlink Phone 1 again after advancing past 24h cooldown to test Phone 2 activation
+      fakeNowMs += 25 * 3600 * 1000;
+      await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/account/license/unbind', {
+          method: 'POST',
+          headers: {
+            Cookie: ownerCookie,
+            Origin: 'https://zoyalive.workers.dev',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({}),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
 
       // New Phone 2 activates -> bindingVersion 2
       const actPhone2 = await handleWorkerApiRequest(
@@ -1249,7 +1265,7 @@ async function runTests(): Promise<void> {
         { firestore: adapter, nowMsFn: () => fakeNowMs }
       );
       assert.equal(actPhone2.status, 200);
-      assert.equal(((await actPhone2.json()) as any).license.bindingVersion, 2);
+      assert.equal(((await actPhone2.json()) as any).license.bindingVersion, 3);
 
       // Immediate second self-service unbind hits 24h cooldown -> 429 UNBIND_COOLDOWN_ACTIVE
       const cooldownRes = await handleWorkerApiRequest(
@@ -1292,7 +1308,7 @@ async function runTests(): Promise<void> {
       assert.equal(logoutJson.deviceBindingPreserved, true);
       assert.equal(licensesCol.get(ownerLicId)?.status, 'active');
       assert.equal(licensesCol.get(ownerLicId)?.linkedDevice?.deviceId, phone2.deviceId);
-      assert.equal(licensesCol.get(ownerLicId)?.bindingVersion, 2);
+      assert.equal(licensesCol.get(ownerLicId)?.bindingVersion, 3);
 
       const postLogoutDash = await handleWorkerApiRequest(
         new Request('https://zoyalive.workers.dev/api/account/dashboard', {
@@ -1489,6 +1505,243 @@ async function runTests(): Promise<void> {
       console.log(
         '  ✓ Test 7: Admin license key replacement (replace_key), confirmation enforcement, old-key invalidation & device binding preservation verified.'
       );
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 8: Device Unlink & Reactivation Flow
+    // -------------------------------------------------------------------------
+    {
+      const testLicId = 'lic_unlink_reactivate_001';
+      const rawKey = 'ZOYA-UNLK-REACT-TEST';
+      const keyHash = await workerHashLicenseKey(rawKey);
+      const encryptedKey = await workerEncryptLicenseKey(rawKey, testLicId, baseEnv);
+
+      licensesCol.set(testLicId, {
+        id: testLicId,
+        keyHash,
+        maskedKey: 'ZOYA-••••-••••-TEST',
+        keyLastFour: 'TEST',
+        encryptedKey,
+        customerName: 'Unlink Tester',
+        customerEmail: 'unlink-tester@zoyatest.internal',
+        userSub: 'google_sub_unlink_tester',
+        licenseType: 'Lifetime',
+        status: 'unactivated',
+        createdBy: { email: 'admin@zoya.ai', name: 'Admin' },
+        createdAt: new Date(fakeNowMs - 100_000).toISOString(),
+        updatedAt: new Date(fakeNowMs - 100_000).toISOString(),
+        activatedAt: null,
+        revokedAt: null,
+        revokedBy: null,
+        revokeReason: null,
+        linkedDevice: null,
+        lastSeenAt: null,
+        validationCount: 0,
+        bindingVersion: 1,
+        lastUnboundAt: null,
+        lastUserUnboundAt: null,
+        unbindCount: 0,
+        lastUnboundDeviceId: null,
+        deviceFcmToken: null,
+        deviceFcmTokenUpdatedAt: null,
+        auditLog: [],
+      });
+
+      const devA = { deviceId: 'dev_alpha_111', deviceModel: 'Device Alpha', androidVersion: '15', appVersion: '2.9.0' };
+      const devB = { deviceId: 'dev_beta_222', deviceModel: 'Device Beta', androidVersion: '15', appVersion: '2.9.0' };
+
+      // 1. Activate on Dev A
+      const actA1 = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/activate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ licenseKey: rawKey, deviceInfo: devA }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(actA1.status, 200);
+      assert.equal(((await actA1.json()) as any).license.linkedDevice.deviceId, devA.deviceId);
+
+      // 2. Unlink Dev A via user session cookie
+      const userCookie = await seedAuthenticatedUserSession({
+        collections,
+        sessionSecret,
+        userSub: 'google_sub_unlink_tester',
+        email: 'unlink-tester@zoyatest.internal',
+        emailVerified: true,
+        name: 'Unlink Tester',
+        nowMs: fakeNowMs,
+      });
+
+      const unbindRes = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/account/license/unbind', {
+          method: 'POST',
+          headers: {
+            Cookie: userCookie,
+            Origin: 'https://zoyalive.workers.dev',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({}),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(unbindRes.status, 200);
+      assert.equal(licensesCol.get(testLicId)?.linkedDevice, null);
+      assert.equal(licensesCol.get(testLicId)?.lastUnboundDeviceId, devA.deviceId);
+
+      // 3. Same device (Dev A) unlinks and reactivates successfully
+      const reactivateA = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/activate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ licenseKey: rawKey, deviceInfo: devA }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(reactivateA.status, 200, 'Same device must be able to reactivate after unlinking');
+      assert.equal(((await reactivateA.json()) as any).license.linkedDevice.deviceId, devA.deviceId);
+
+      // Unlink Dev A again (note: within 24h cooldown, another unbind should be blocked with 429)
+      const unbindA2 = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/account/license/unbind', {
+          method: 'POST',
+          headers: {
+            Cookie: userCookie,
+            Origin: 'https://zoyalive.workers.dev',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({}),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(unbindA2.status, 429, '24-hour cooldown must block another self-unlink');
+      assert.equal(((await unbindA2.json()) as any).code, 'UNBIND_COOLDOWN_ACTIVE');
+
+      // Advance time past 24h cooldown
+      fakeNowMs += 25 * 3600 * 1000;
+
+      // Unlink Dev A successfully now
+      const unbindA3 = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/account/license/unbind', {
+          method: 'POST',
+          headers: {
+            Cookie: userCookie,
+            Origin: 'https://zoyalive.workers.dev',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({}),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(unbindA3.status, 200);
+
+      // 4. Different device (Dev B) activates after unlink
+      const activateB = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/activate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ licenseKey: rawKey, deviceInfo: devB }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(activateB.status, 200, 'Different device must activate successfully after unlinking');
+      assert.equal(((await activateB.json()) as any).license.linkedDevice.deviceId, devB.deviceId);
+
+      // 5. Old device (Dev A) cannot reclaim after another device (Dev B) has activated
+      const oldReclaim = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/activate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ licenseKey: rawKey, deviceInfo: devA }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(oldReclaim.status, 403, 'Old device cannot reclaim once another device has activated');
+      assert.equal(((await oldReclaim.json()) as any).code, 'DEVICE_MISMATCH');
+
+      // 6. Concurrent activation cannot create multiple device bindings
+      const testLicId2 = 'lic_concurrent_act_002';
+      const rawKey2 = 'ZOYA-CONC-ACT2-TEST';
+      const keyHash2 = await workerHashLicenseKey(rawKey2);
+      const encryptedKey2 = await workerEncryptLicenseKey(rawKey2, testLicId2, baseEnv);
+
+      licensesCol.set(testLicId2, {
+        id: testLicId2,
+        keyHash: keyHash2,
+        maskedKey: 'ZOYA-••••-••••-CONC',
+        keyLastFour: 'CONC',
+        encryptedKey: encryptedKey2,
+        customerName: 'Concurrent Tester',
+        customerEmail: 'concurrent@zoyatest.internal',
+        userSub: null,
+        licenseType: 'Lifetime',
+        status: 'unactivated',
+        createdBy: { email: 'admin@zoya.ai', name: 'Admin' },
+        createdAt: new Date(fakeNowMs - 100_000).toISOString(),
+        updatedAt: new Date(fakeNowMs - 100_000).toISOString(),
+        activatedAt: null,
+        revokedAt: null,
+        revokedBy: null,
+        revokeReason: null,
+        linkedDevice: null,
+        lastSeenAt: null,
+        validationCount: 0,
+        bindingVersion: 1,
+        lastUnboundAt: null,
+        lastUserUnboundAt: null,
+        unbindCount: 0,
+        lastUnboundDeviceId: null,
+        deviceFcmToken: null,
+        deviceFcmTokenUpdatedAt: null,
+        auditLog: [],
+      });
+
+      const devC = { deviceId: 'dev_gamma_333', deviceModel: 'Device Gamma' };
+      const devD = { deviceId: 'dev_delta_444', deviceModel: 'Device Delta' };
+
+      const [conc1, conc2] = await Promise.all([
+        handleWorkerApiRequest(
+          new Request('https://zoyalive.workers.dev/api/licenses/activate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ licenseKey: rawKey2, deviceInfo: devC }),
+          }),
+          baseEnv,
+          mockCtx,
+          { firestore: adapter, nowMsFn: () => fakeNowMs }
+        ),
+        handleWorkerApiRequest(
+          new Request('https://zoyalive.workers.dev/api/licenses/activate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ licenseKey: rawKey2, deviceInfo: devD }),
+          }),
+          baseEnv,
+          mockCtx,
+          { firestore: adapter, nowMsFn: () => fakeNowMs }
+        ),
+      ]);
+
+      const concStatuses = [conc1.status, conc2.status].sort((a, b) => a - b);
+      assert.deepEqual(concStatuses, [200, 403], 'Concurrent activation must result in exactly one success (200) and one rejection (403)');
+      const finalDoc = licensesCol.get(testLicId2)!;
+      assert.ok(finalDoc.linkedDevice?.deviceId === devC.deviceId || finalDoc.linkedDevice?.deviceId === devD.deviceId);
+
+      console.log('  ✓ Test 8: Same device reactivates after unlink, different device activation, old device rejection after another device binds, 24h cooldown unbind block vs activation, and concurrent activation safety verified.');
     }
 
     console.log('\nAll Phase 1D Account & License Worker tests passed!');
