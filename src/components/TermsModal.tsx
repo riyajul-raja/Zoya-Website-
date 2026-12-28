@@ -5,9 +5,10 @@ import { ZoyaLogo } from './ZoyaLogo';
 interface TermsModalProps {
   isOpen: boolean;
   onClose: () => void;
+  onOpenFullTerms?: () => void;
 }
 
-export const TermsModal: React.FC<TermsModalProps> = ({ isOpen, onClose }) => {
+export const TermsModal: React.FC<TermsModalProps> = ({ isOpen, onClose, onOpenFullTerms }) => {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && isOpen) {
@@ -101,7 +102,22 @@ export const TermsModal: React.FC<TermsModalProps> = ({ isOpen, onClose }) => {
           </div>
         </div>
 
-        <div className="mt-6 pt-4 border-t border-pink-100 flex justify-end">
+        <div className="mt-6 pt-4 border-t border-pink-100 flex flex-wrap items-center justify-between gap-3">
+          {onOpenFullTerms ? (
+            <a
+              href="/terms"
+              onClick={(e) => {
+                e.preventDefault();
+                onClose();
+                onOpenFullTerms();
+              }}
+              className="text-xs sm:text-sm font-semibold text-pink-600 hover:text-pink-700 hover:underline min-h-[44px] inline-flex items-center"
+            >
+              Read full Terms &amp; Conditions
+            </a>
+          ) : (
+            <span />
+          )}
           <button
             type="button"
             onClick={onClose}

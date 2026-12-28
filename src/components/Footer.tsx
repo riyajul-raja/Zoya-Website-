@@ -2,9 +2,12 @@ import React from 'react';
 import { ZoyaBrandLink } from './ZoyaBrandLink';
 import { ReleaseMetadata } from '../../server/storage';
 
+import { ZOYA_LEGAL_INFO, type LegalRouteKey } from '../config/legalConfig';
+
 interface FooterProps {
   latestRelease: ReleaseMetadata | null;
   onOpenPrivacy: () => void;
+  onNavigateLegal: (route: LegalRouteKey) => void;
   onOpenContact: () => void;
   onOpenAdmin: () => void;
 }
@@ -12,6 +15,7 @@ interface FooterProps {
 export const Footer: React.FC<FooterProps> = ({
   latestRelease,
   onOpenPrivacy,
+  onNavigateLegal,
   onOpenContact,
   onOpenAdmin,
 }) => {
@@ -38,7 +42,7 @@ export const Footer: React.FC<FooterProps> = ({
         <div className="glass-panel rounded-2xl sm:rounded-3xl p-4 sm:p-8">
           <div className="grid grid-cols-1 min-[380px]:grid-cols-2 lg:grid-cols-12 gap-6 sm:gap-8 pb-6 border-b border-pink-200/70">
             {/* Brand column */}
-            <div className="col-span-1 min-[380px]:col-span-2 lg:col-span-5 flex flex-col items-start text-left min-w-0">
+            <div className="col-span-1 min-[380px]:col-span-2 lg:col-span-4 flex flex-col items-start text-left min-w-0">
               <ZoyaBrandLink
                 size="md"
                 href="#hero"
@@ -57,7 +61,7 @@ export const Footer: React.FC<FooterProps> = ({
             </div>
 
             {/* Navigation Links */}
-            <div className="col-span-1 lg:col-span-4 text-left min-w-0">
+            <div className="col-span-1 lg:col-span-3 text-left min-w-0">
               <h4 className="text-xs font-bold uppercase tracking-wider text-zinc-900 mb-2">
                 Navigation
               </h4>
@@ -110,15 +114,15 @@ export const Footer: React.FC<FooterProps> = ({
               </ul>
             </div>
 
-            {/* Information & Support */}
+            {/* Legal Policies */}
             <div className="col-span-1 lg:col-span-3 text-left min-w-0">
               <h4 className="text-xs font-bold uppercase tracking-wider text-zinc-900 mb-2">
-                Information &amp; Support
+                Legal &amp; Policies
               </h4>
               <ul className="space-y-0.5 text-[13px] sm:text-sm">
                 <li>
                   <a
-                    href="/ploecy"
+                    href={ZOYA_LEGAL_INFO.routes.privacy}
                     onClick={(e) => {
                       e.preventDefault();
                       onOpenPrivacy();
@@ -128,6 +132,51 @@ export const Footer: React.FC<FooterProps> = ({
                     Privacy Policy
                   </a>
                 </li>
+                <li>
+                  <a
+                    href={ZOYA_LEGAL_INFO.routes.terms}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onNavigateLegal('terms');
+                    }}
+                    className="text-zinc-600 hover:text-pink-600 transition-colors duration-150 cursor-pointer text-left py-1.5 min-h-[44px] sm:min-h-[38px] w-full flex items-center focus-visible:outline-pink-600 rounded-sm"
+                  >
+                    Terms &amp; Conditions
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href={ZOYA_LEGAL_INFO.routes.refund}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onNavigateLegal('refund');
+                    }}
+                    className="text-zinc-600 hover:text-pink-600 transition-colors duration-150 cursor-pointer text-left py-1.5 min-h-[44px] sm:min-h-[38px] w-full flex items-center focus-visible:outline-pink-600 rounded-sm"
+                  >
+                    Cancellation &amp; Refund Policy
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href={ZOYA_LEGAL_INFO.routes.delivery}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onNavigateLegal('delivery');
+                    }}
+                    className="text-zinc-600 hover:text-pink-600 transition-colors duration-150 cursor-pointer text-left py-1.5 min-h-[44px] sm:min-h-[38px] w-full flex items-center focus-visible:outline-pink-600 rounded-sm"
+                  >
+                    Digital Delivery Policy
+                  </a>
+                </li>
+              </ul>
+            </div>
+
+            {/* Support */}
+            <div className="col-span-1 lg:col-span-2 text-left min-w-0">
+              <h4 className="text-xs font-bold uppercase tracking-wider text-zinc-900 mb-2">
+                Support
+              </h4>
+              <ul className="space-y-0.5 text-[13px] sm:text-sm">
                 <li>
                   <button
                     type="button"

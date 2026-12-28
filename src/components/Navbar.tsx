@@ -349,9 +349,9 @@ export const Navbar: React.FC<NavbarProps> = ({
 
                 <div className="my-1.5 border-t border-pink-100/90" aria-hidden="true" />
 
-                {/* 6. Privacy Policy — Opens dedicated /ploecy full-screen page */}
+                {/* 6. Privacy Policy — Opens dedicated /privacy page (/ploecy preserved as alias) */}
                 <a
-                  href="/ploecy"
+                  href="/privacy"
                   onClick={(e) => {
                     e.preventDefault();
                     setMobileMenuOpen(false);

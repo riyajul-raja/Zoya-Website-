@@ -14,6 +14,9 @@ import { Faq } from './components/Faq';
 import { Footer } from './components/Footer';
 import { LivingBackground } from './components/LivingBackground';
 import { PrivacyPolicyPage } from './components/PrivacyPolicyPage';
+import { TermsConditionsPage } from './components/legal/TermsConditionsPage';
+import { RefundPolicyPage } from './components/legal/RefundPolicyPage';
+import { DigitalDeliveryPage } from './components/legal/DigitalDeliveryPage';
 import { TermsModal } from './components/TermsModal';
 import { ContactModal } from './components/ContactModal';
 import { LoginModal, mapAuthErrorCode } from './components/LoginModal';
@@ -21,16 +24,25 @@ import { AccountDashboard } from './components/AccountDashboard';
 import { AdminPortalModal } from './components/admin/AdminPortalModal';
 import { ReleaseMetadata } from '../server/storage';
 import { DEFAULT_APK_CONFIG } from './config/apkConfig';
+import { ZOYA_LEGAL_INFO, type LegalRouteKey } from './config/legalConfig';
 import type { AuthenticatedUser } from './types/account';
+
+type AppView = 'home' | 'account' | LegalRouteKey;
 
 function isAccountPath(pathname: string): boolean {
   const clean = pathname.replace(/\/+$/, '') || '/';
   return clean === '/account' || clean === '/dashboard';
 }
 
-function isPrivacyPath(pathname: string): boolean {
+function resolveLegalRouteFromPath(pathname: string): LegalRouteKey | null {
   const clean = pathname.replace(/\/+$/, '') || '/';
-  return clean === '/ploecy';
+  if (clean === ZOYA_LEGAL_INFO.routes.privacy || clean === ZOYA_LEGAL_INFO.routes.privacyLegacy) {
+    return 'privacy';
+  }
+  if (clean === ZOYA_LEGAL_INFO.routes.terms) return 'terms';
+  if (clean === ZOYA_LEGAL_INFO.routes.refund) return 'refund';
+  if (clean === ZOYA_LEGAL_INFO.routes.delivery) return 'delivery';
+  return null;
 }
 
 export default function App() {
@@ -45,9 +57,10 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [loginOpen, setLoginOpen] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
-  const [activeView, setActiveView] = useState<'home' | 'account' | 'privacy'>(() => {
+  const [activeView, setActiveView] = useState<AppView>(() => {
     if (typeof window === 'undefined') return 'home';
-    if (isPrivacyPath(window.location.pathname)) return 'privacy';
+    const legalRoute = resolveLegalRouteFromPath(window.location.pathname);
+    if (legalRoute) return legalRoute;
     if (isAccountPath(window.location.pathname)) return 'account';
     return 'home';
   });
@@ -145,18 +158,31 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
-  const navigateToPrivacy = useCallback((replaceHistory = false) => {
-    setActiveView('privacy');
+  const navigateToLegal = useCallback((route: LegalRouteKey, replaceHistory = false) => {
+    setActiveView(route);
     setLoginOpen(false);
-    if (typeof window !== 'undefined' && !isPrivacyPath(window.location.pathname)) {
-      if (replaceHistory) {
-        window.history.replaceState({ view: 'privacy' }, '', '/ploecy');
-      } else {
-        window.history.pushState({ view: 'privacy' }, '', '/ploecy');
+    if (typeof window !== 'undefined') {
+      const currentClean = window.location.pathname.replace(/\/+$/, '') || '/';
+      const targetPath = ZOYA_LEGAL_INFO.routes[route];
+      // Preserve legacy /ploecy URL in place if user is already visiting it for Privacy Policy
+      const alreadyOnTarget =
+        currentClean === targetPath ||
+        (route === 'privacy' && currentClean === ZOYA_LEGAL_INFO.routes.privacyLegacy);
+      if (!alreadyOnTarget) {
+        if (replaceHistory) {
+          window.history.replaceState({ view: route }, '', targetPath);
+        } else {
+          window.history.pushState({ view: route }, '', targetPath);
+        }
       }
     }
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
+
+  const navigateToPrivacy = useCallback(
+    (replaceHistory = false) => navigateToLegal('privacy', replaceHistory),
+    [navigateToLegal]
+  );
 
   // Initial load: fetch releases, verify server session, handle OAuth callback error params & route protection
   useEffect(() => {
@@ -243,8 +269,9 @@ export default function App() {
   // Protect browser back/forward navigation so protected account view is never exposed after logout
   useEffect(() => {
     const handlePopState = async () => {
-      if (isPrivacyPath(window.location.pathname)) {
-        setActiveView('privacy');
+      const legalRoute = resolveLegalRouteFromPath(window.location.pathname);
+      if (legalRoute) {
+        setActiveView(legalRoute);
         window.scrollTo({ top: 0, behavior: 'auto' });
         return;
       }
@@ -340,6 +367,29 @@ export default function App() {
         <PrivacyPolicyPage
           onBackHome={() => navigateToHome(false)}
           onOpenAdmin={() => setAdminOpen(true)}
+          onNavigateLegal={(route) => navigateToLegal(route, false)}
+          onOpenContact={() => setContactOpen(true)}
+        />
+      ) : activeView === 'terms' ? (
+        <TermsConditionsPage
+          onBackHome={() => navigateToHome(false)}
+          onOpenAdmin={() => setAdminOpen(true)}
+          onNavigateLegal={(route) => navigateToLegal(route, false)}
+          onOpenContact={() => setContactOpen(true)}
+        />
+      ) : activeView === 'refund' ? (
+        <RefundPolicyPage
+          onBackHome={() => navigateToHome(false)}
+          onOpenAdmin={() => setAdminOpen(true)}
+          onNavigateLegal={(route) => navigateToLegal(route, false)}
+          onOpenContact={() => setContactOpen(true)}
+        />
+      ) : activeView === 'delivery' ? (
+        <DigitalDeliveryPage
+          onBackHome={() => navigateToHome(false)}
+          onOpenAdmin={() => setAdminOpen(true)}
+          onNavigateLegal={(route) => navigateToLegal(route, false)}
+          onOpenContact={() => setContactOpen(true)}
         />
       ) : activeView === 'account' ? (
         authLoading && !authUser ? (
@@ -406,6 +456,7 @@ export default function App() {
             <Footer
               latestRelease={latestRelease}
               onOpenPrivacy={() => navigateToPrivacy(false)}
+              onNavigateLegal={(route) => navigateToLegal(route, false)}
               onOpenContact={() => setContactOpen(true)}
               onOpenAdmin={() => setAdminOpen(true)}
             />
@@ -430,7 +481,14 @@ export default function App() {
       />
 
       {/* Modals for Terms of Service & Direct Creator Contact */}
-      <TermsModal isOpen={termsOpen} onClose={() => setTermsOpen(false)} />
+      <TermsModal
+        isOpen={termsOpen}
+        onClose={() => setTermsOpen(false)}
+        onOpenFullTerms={() => {
+          setLoginOpen(false);
+          navigateToLegal('terms', false);
+        }}
+      />
       <ContactModal isOpen={contactOpen} onClose={() => setContactOpen(false)} />
 
       {/* Secure Admin APK Release Management Portal */}
