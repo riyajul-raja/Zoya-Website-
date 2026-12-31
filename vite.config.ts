@@ -40,6 +40,7 @@ const ADMIN_PROXY_ALLOWLIST: ProxyRouteRule[] = [
   { method: 'GET', pattern: /^\/api\/admin\/licenses\/[a-zA-Z0-9_-]+(\/key)?$/ },
   { method: 'POST', pattern: /^\/api\/admin\/licenses\/[a-zA-Z0-9_-]+(\/key)?$/ },
   { method: 'PATCH', pattern: /^\/api\/admin\/licenses\/[a-zA-Z0-9_-]+$/ },
+  { method: 'DELETE', pattern: /^\/api\/admin\/licenses\/[a-zA-Z0-9_-]+$/ },
 
   // 3. APK Release Management & Administrator Notifications
   { method: 'GET', pattern: /^\/api\/admin\/releases$/ },

@@ -1778,6 +1778,526 @@ async function runTests() {
     assert.equal(payRes.status, 503);
   });
 
+  // 17. Admin-only DELETE /api/admin/licenses/:id enforces auth, CSRF, revoked-only status, immediate dashboard removal, scoping, and preserves financial records
+  await check('Admin DELETE revoked license enforces auth/CSRF/revoked-only, removes from Account Dashboard immediately, scopes strictly, and preserves financial records', async () => {
+    const { adapter, collections, getCol } = createStrictMockFirestoreAdapter();
+    const env = makeBaseEnv();
+    const adminToken = await createAdminToken(
+      { email: 'riyajulansari113b@gmail.com', name: 'MD Riyajul Ansari', role: 'admin' },
+      env,
+      nowMs
+    );
+
+    const cookieA = await seedUserSession({
+      collections,
+      userSub: 'google_sub_del_user_a',
+      email: 'usera.del@example.com',
+      name: 'User A',
+      nowMs,
+    });
+    const cookieB = await seedUserSession({
+      collections,
+      userSub: 'google_sub_del_user_b',
+      email: 'userb.del@example.com',
+      name: 'User B',
+      nowMs,
+    });
+
+    let cfSeq = 0;
+    const mockFetch: FetchLike = async (_input, init) => {
+      cfSeq += 1;
+      const body = JSON.parse(String(init?.body || '{}'));
+      return new Response(
+        JSON.stringify({
+          order_id: body.order_id,
+          cf_order_id: `cf_ord_del_${cfSeq}`,
+          order_amount: 299,
+          order_currency: 'INR',
+          order_status: 'ACTIVE',
+          payment_session_id: `session_del_${cfSeq}`,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const purchaseAndFulfill = async (cookie: string, phone: string, cfPaymentId: string) => {
+      const createRes = await handleWorkerApiRequest(
+        new Request(`${SITE_ORIGIN}/api/payments/cashfree/orders`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: SITE_ORIGIN,
+            Cookie: cookie,
+          },
+          body: JSON.stringify({ customerPhone: phone }),
+        }),
+        env,
+        makeCtx(),
+        { firestore: adapter, fetchFn: mockFetch, nowMsFn: nowFn }
+      );
+      assert.equal(createRes.status, 201);
+      const created = (await createRes.json()) as any;
+      const orderId = created.order.orderId as string;
+
+      const rawBody = buildWebhookPayload({ orderId, cfPaymentId });
+      const ts = String(nowMs);
+      const sig = nodeSignCashfreeWebhook(ts, rawBody, TEST_CF_SECRET_KEY);
+      const whRes = await handleWorkerApiRequest(
+        new Request(`${SITE_ORIGIN}/api/payments/cashfree/webhook`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-webhook-timestamp': ts,
+            'x-webhook-signature': sig,
+          },
+          body: rawBody,
+        }),
+        env,
+        makeCtx(),
+        { firestore: adapter, nowMsFn: nowFn }
+      );
+      assert.equal(whRes.status, 200);
+      const whJson = (await whRes.json()) as any;
+      assert.equal(whJson.licenseIssued, true);
+
+      const dashRes = await handleWorkerApiRequest(
+        new Request(`${SITE_ORIGIN}/api/account/dashboard`, {
+          method: 'GET',
+          headers: { Cookie: cookie },
+        }),
+        env,
+        makeCtx(),
+        { firestore: adapter, nowMsFn: nowFn }
+      );
+      assert.equal(dashRes.status, 200);
+      const dashJson = (await dashRes.json()) as any;
+      assert.equal(dashJson.licenseSummary.hasLicense, true);
+      return { orderId, licenseId: dashJson.licenseSummary.license.id as string };
+    };
+
+    const userAPurchase = await purchaseAndFulfill(cookieA, '+91 98765 00001', 'pay_del_a_1');
+    const userBPurchase = await purchaseAndFulfill(cookieB, '+91 98765 00002', 'pay_del_b_1');
+
+    // Reveal & activate User B's license so we verify active licenses are protected & untouched
+    const revealB = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/account/license/reveal`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: SITE_ORIGIN,
+          Cookie: cookieB,
+        },
+        body: JSON.stringify({ licenseId: userBPurchase.licenseId }),
+      }),
+      env,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    const keyB = ((await revealB.json()) as any).licenseKey as string;
+    const actB = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/licenses/activate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          licenseKey: keyB,
+          deviceInfo: {
+            deviceId: 'android_del_b_dev',
+            deviceModel: 'Pixel 9',
+            androidVersion: '15',
+            appVersion: '1.0.13',
+          },
+        }),
+      }),
+      env,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(actB.status, 200);
+
+    // Unauthenticated DELETE -> 401
+    const unauthRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/admin/licenses/${userAPurchase.licenseId}`, {
+        method: 'DELETE',
+      }),
+      env,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(unauthRes.status, 401);
+
+    // Customer session cookie (non-admin) -> 401
+    const userAsAdminRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/admin/licenses/${userAPurchase.licenseId}`, {
+        method: 'DELETE',
+        headers: { Cookie: cookieA, Origin: SITE_ORIGIN },
+      }),
+      env,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(userAsAdminRes.status, 401);
+
+    // Cookie-authenticated admin cross-origin DELETE -> 403 CSRF_ORIGIN_MISMATCH
+    const csrfRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/admin/licenses/${userAPurchase.licenseId}`, {
+        method: 'DELETE',
+        headers: {
+          Cookie: `zoya_admin_token=${adminToken}`,
+          Origin: 'https://evil.example.com',
+        },
+      }),
+      env,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(csrfRes.status, 403);
+    assert.equal(((await csrfRes.json()) as any).code, 'CSRF_ORIGIN_MISMATCH');
+
+    // DELETE on /api/admin/licenses/:id/key -> 405
+    const keyDelRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/admin/licenses/${userAPurchase.licenseId}/key`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      }),
+      env,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(keyDelRes.status, 405);
+
+    // DELETE on unactivated license -> 409 LICENSE_NOT_REVOKED
+    const unactDelRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/admin/licenses/${userAPurchase.licenseId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      }),
+      env,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(unactDelRes.status, 409);
+    assert.equal(((await unactDelRes.json()) as any).code, 'LICENSE_NOT_REVOKED');
+
+    // DELETE on active license -> 409 LICENSE_NOT_REVOKED
+    const activeDelRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/admin/licenses/${userBPurchase.licenseId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      }),
+      env,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(activeDelRes.status, 409);
+    assert.equal(((await activeDelRes.json()) as any).code, 'LICENSE_NOT_REVOKED');
+
+    // DELETE on missing license -> 404 LICENSE_NOT_FOUND
+    const missingDelRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/admin/licenses/lic_does_not_exist_999`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      }),
+      env,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(missingDelRes.status, 404);
+    assert.equal(((await missingDelRes.json()) as any).code, 'LICENSE_NOT_FOUND');
+
+    // Snapshot financial record counts before revocation & deletion
+    const ordersCountBefore = getCol('payment_orders').size;
+    const claimsCountBefore = getCol('payment_claims').size;
+    const eventsCountBefore = getCol('payment_webhook_events').size;
+    const locksCountBefore = getCol('payment_user_locks').size;
+
+    // Revoke ONLY User A's license
+    const revokeRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/admin/licenses/${userAPurchase.licenseId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ action: 'revoke', reason: 'Admin test revocation' }),
+      }),
+      env,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(revokeRes.status, 200);
+    assert.equal(((await revokeRes.json()) as any).license.status, 'revoked');
+
+    // Admin DELETE revoked license succeeds -> 200
+    const delOkRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/admin/licenses/${userAPurchase.licenseId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      }),
+      env,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(delOkRes.status, 200);
+    const delOkJson = (await delOkRes.json()) as any;
+    assert.equal(delOkJson.success, true);
+    assert.equal(delOkJson.deletedLicenseId, userAPurchase.licenseId);
+
+    // Deleted license is gone from licenses collection and User A's Account Dashboard immediately
+    assert.equal(getCol('licenses').has(userAPurchase.licenseId), false);
+    const dashAAfter = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/account/dashboard`, {
+        method: 'GET',
+        headers: { Cookie: cookieA },
+      }),
+      env,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(dashAAfter.status, 200);
+    const dashAJson = (await dashAAfter.json()) as any;
+    assert.equal(dashAJson.licenseSummary.hasLicense, false);
+    assert.equal(dashAJson.licenseSummary.license, null);
+
+    // User B's active license is completely untouched
+    assert.equal(getCol('licenses').has(userBPurchase.licenseId), true);
+    assert.equal(getCol('licenses').get(userBPurchase.licenseId)?.status, 'active');
+    const dashBAfter = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/account/dashboard`, {
+        method: 'GET',
+        headers: { Cookie: cookieB },
+      }),
+      env,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(((await dashBAfter.json()) as any).licenseSummary.hasLicense, true);
+
+    // Financial audit records are ALL preserved (never deleted)
+    assert.equal(getCol('payment_orders').size, ordersCountBefore);
+    assert.equal(getCol('payment_claims').size, claimsCountBefore);
+    assert.equal(getCol('payment_webhook_events').size, eventsCountBefore);
+    assert.equal(getCol('payment_user_locks').size, locksCountBefore);
+    assert.equal(getCol('payment_orders').get(userAPurchase.orderId)?.status, 'FULFILLED');
+    assert.equal(
+      getCol('payment_user_locks').get('google_sub_del_user_a')?.licenseDeletedAfterRevocation,
+      true
+    );
+    assert.equal(
+      getCol('payment_user_locks').get('google_sub_del_user_a')?.licenseId,
+      userAPurchase.licenseId
+    );
+    assert.equal(
+      getCol('payment_user_locks').get('google_sub_del_user_b')?.licenseDeletedAfterRevocation,
+      undefined
+    );
+  });
+
+  // 18. Repurchase eligibility after revoked (not deleted) and revoked+deleted cycles, while preserving replay & active-ownership blocks
+  await check('Customer can repurchase after revoked and revoked+deleted licenses (including 2nd cycle), while old cf_payment_id replay and active ownership stay blocked', async () => {
+    const { adapter, collections, getCol } = createStrictMockFirestoreAdapter();
+    const env = makeBaseEnv();
+    const adminToken = await createAdminToken(
+      { email: 'riyajulansari113b@gmail.com', name: 'MD Riyajul Ansari', role: 'admin' },
+      env,
+      nowMs
+    );
+    const userSub = 'google_sub_repurchase_1';
+    const cookie = await seedUserSession({
+      collections,
+      userSub,
+      email: 'repurchase@example.com',
+      name: 'Repurchase Customer',
+      nowMs,
+    });
+
+    let cfSeq = 0;
+    const mockFetch: FetchLike = async (_input, init) => {
+      cfSeq += 1;
+      const body = JSON.parse(String(init?.body || '{}'));
+      return new Response(
+        JSON.stringify({
+          order_id: body.order_id,
+          cf_order_id: `cf_ord_rep_${cfSeq}`,
+          order_amount: 299,
+          order_currency: 'INR',
+          order_status: 'ACTIVE',
+          payment_session_id: `session_rep_${cfSeq}`,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const createOrder = async () =>
+      handleWorkerApiRequest(
+        new Request(`${SITE_ORIGIN}/api/payments/cashfree/orders`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: SITE_ORIGIN,
+            Cookie: cookie,
+          },
+          body: JSON.stringify({ customerPhone: '+91 98765 54321' }),
+        }),
+        env,
+        makeCtx(),
+        { firestore: adapter, fetchFn: mockFetch, nowMsFn: nowFn }
+      );
+
+    const sendWebhook = async (orderId: string, cfPaymentId: string) => {
+      const rawBody = buildWebhookPayload({ orderId, cfPaymentId });
+      const ts = String(nowMs);
+      const sig = nodeSignCashfreeWebhook(ts, rawBody, TEST_CF_SECRET_KEY);
+      return handleWorkerApiRequest(
+        new Request(`${SITE_ORIGIN}/api/payments/cashfree/webhook`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-webhook-timestamp': ts,
+            'x-webhook-signature': sig,
+          },
+          body: rawBody,
+        }),
+        env,
+        makeCtx(),
+        { firestore: adapter, nowMsFn: nowFn }
+      );
+    };
+
+    const getDashboardLicenseId = async (): Promise<string | null> => {
+      const res = await handleWorkerApiRequest(
+        new Request(`${SITE_ORIGIN}/api/account/dashboard`, {
+          method: 'GET',
+          headers: { Cookie: cookie },
+        }),
+        env,
+        makeCtx(),
+        { firestore: adapter, nowMsFn: nowFn }
+      );
+      assert.equal(res.status, 200);
+      const json = (await res.json()) as any;
+      return json.licenseSummary.hasLicense ? (json.licenseSummary.license.id as string) : null;
+    };
+
+    // Purchase #1 -> fulfilled License #1
+    const o1Res = await createOrder();
+    assert.equal(o1Res.status, 201);
+    const o1Id = ((await o1Res.json()) as any).order.orderId as string;
+    const w1Res = await sendWebhook(o1Id, 'pay_rep_cycle_1');
+    assert.equal(w1Res.status, 200);
+    assert.equal(((await w1Res.json()) as any).licenseIssued, true);
+    const lic1Id = await getDashboardLicenseId();
+    assert.ok(lic1Id);
+
+    // Blocked while License #1 is unactivated
+    const blocked1 = await createOrder();
+    assert.equal(blocked1.status, 409);
+
+    // Revoke License #1 (WITHOUT deleting it)
+    const rev1 = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/admin/licenses/${lic1Id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ action: 'revoke', reason: 'Cycle 1 revoke' }),
+      }),
+      env,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(rev1.status, 200);
+
+    // Repurchase #2 succeeds even when revoked License #1 still exists
+    const o2Res = await createOrder();
+    assert.equal(o2Res.status, 201);
+    const o2Id = ((await o2Res.json()) as any).order.orderId as string;
+    const w2Res = await sendWebhook(o2Id, 'pay_rep_cycle_2');
+    assert.equal(w2Res.status, 200);
+    assert.equal(((await w2Res.json()) as any).licenseIssued, true);
+    const lic2Id = await getDashboardLicenseId();
+    assert.ok(lic2Id);
+    assert.notEqual(lic2Id, lic1Id);
+    assert.equal(getCol('payment_user_locks').get(userSub)?.licenseId, lic2Id);
+
+    // Blocked while License #2 is unactivated
+    const blocked2 = await createOrder();
+    assert.equal(blocked2.status, 409);
+
+    // Revoke AND admin-delete License #2
+    const rev2 = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/admin/licenses/${lic2Id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ action: 'revoke', reason: 'Cycle 2 revoke' }),
+      }),
+      env,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(rev2.status, 200);
+
+    const del2 = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/admin/licenses/${lic2Id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      }),
+      env,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(del2.status, 200);
+    assert.equal(await getDashboardLicenseId(), null);
+    assert.equal(getCol('licenses').has(lic2Id), false);
+    assert.equal(getCol('licenses').get(lic1Id)?.status, 'revoked');
+
+    // Repurchase #3 succeeds after 2nd consecutive revoke+delete cycle
+    const o3Res = await createOrder();
+    assert.equal(o3Res.status, 201);
+    const o3Id = ((await o3Res.json()) as any).order.orderId as string;
+
+    // Replay of old cf_payment_id ("pay_rep_cycle_1") MUST still be rejected (duplicate_payment)
+    const replayRes = await sendWebhook(o3Id, 'pay_rep_cycle_1');
+    assert.equal(replayRes.status, 200);
+    const replayJson = (await replayRes.json()) as any;
+    assert.equal(replayJson.licenseIssued, false);
+    assert.equal(replayJson.status, 'duplicate_payment');
+    assert.equal(replayJson.duplicate, true);
+    assert.equal(await getDashboardLicenseId(), null);
+
+    // Fresh payment ID fulfills License #3 on a new order #4
+    const o4Res = await createOrder();
+    assert.equal(o4Res.status, 201);
+    const o4Id = ((await o4Res.json()) as any).order.orderId as string;
+    const w4Res = await sendWebhook(o4Id, 'pay_rep_cycle_3');
+    assert.equal(w4Res.status, 200);
+    assert.equal(((await w4Res.json()) as any).licenseIssued, true);
+    const lic3Id = await getDashboardLicenseId();
+    assert.ok(lic3Id);
+    assert.notEqual(lic3Id, lic1Id);
+    assert.notEqual(lic3Id, lic2Id);
+    assert.equal(getCol('payment_user_locks').get(userSub)?.licenseId, lic3Id);
+    assert.equal(
+      getCol('payment_user_locks').get(userSub)?.licenseDeletedAfterRevocation,
+      undefined
+    );
+
+    // Blocked while License #3 is active/unactivated
+    const blocked3 = await createOrder();
+    assert.equal(blocked3.status, 409);
+
+    // Historical financial records are ALL preserved
+    assert.equal(getCol('payment_orders').has(o1Id), true);
+    assert.equal(getCol('payment_orders').has(o2Id), true);
+    assert.equal(getCol('payment_orders').has(o3Id), true);
+    assert.equal(getCol('payment_orders').has(o4Id), true);
+    assert.equal(getCol('payment_claims').size, 3);
+    assert.equal(getCol('payment_webhook_events').size, 3);
+  });
+
   console.log(`\nALL ${passed} CASHFREE SANDBOX PAYMENT TESTS PASSED.`);
 }
 

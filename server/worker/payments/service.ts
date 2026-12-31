@@ -241,6 +241,33 @@ function isStoragePreconditionError(err: unknown): boolean {
   );
 }
 
+/**
+ * Determines whether an existing `payment_user_locks/{userSub}` record still represents
+ * active Lifetime License ownership.
+ * - Explicitly deleted revoked license (`licenseDeletedAfterRevocation === true`) -> false
+ * - Existing license document with `status === 'revoked'` -> false
+ * - Existing license document with `active`/`unactivated` -> true
+ * - Missing license document without deletion marker -> true (fail closed)
+ */
+function isUserLockActiveOwnership(
+  lockData: Record<string, any> | undefined,
+  licenseSnap: { exists: boolean; data: Record<string, any> | undefined } | null
+): boolean {
+  if (!lockData) return false;
+  if (lockData.licenseDeletedAfterRevocation === true) {
+    return false;
+  }
+  const lockedLicenseId =
+    typeof lockData.licenseId === 'string' ? lockData.licenseId.trim() : '';
+  if (!lockedLicenseId) {
+    return true;
+  }
+  if (!licenseSnap || !licenseSnap.exists || !licenseSnap.data) {
+    return true;
+  }
+  return String(licenseSnap.data.status || '').trim().toLowerCase() !== 'revoked';
+}
+
 export interface CreateOrderResult {
   success: boolean;
   status: number;
@@ -337,15 +364,24 @@ export async function createSandboxPaymentOrder(
     };
   }
 
-  // Prevent duplicate payments: check user purchase lock & fulfilled orders
+  // Prevent duplicate payments: check user purchase lock & fulfilled orders.
+  // Revoked licenses (or revoked licenses explicitly deleted by admin) do NOT count as active ownership.
   const userLockSnap = await db.getDocumentById(PAYMENT_USER_LOCKS_COLLECTION, user.googleSub);
-  if (userLockSnap.exists) {
-    return {
-      success: false,
-      status: 409,
-      code: 'LICENSE_ALREADY_PURCHASED',
-      error: 'A Lifetime License purchase has already been fulfilled for this Google account.',
-    };
+  if (userLockSnap.exists && userLockSnap.data) {
+    const lockedLicenseId =
+      typeof userLockSnap.data.licenseId === 'string' ? userLockSnap.data.licenseId.trim() : '';
+    const lockedLicenseSnap =
+      lockedLicenseId && userLockSnap.data.licenseDeletedAfterRevocation !== true
+        ? await db.getDocumentById('licenses', lockedLicenseId)
+        : null;
+    if (isUserLockActiveOwnership(userLockSnap.data, lockedLicenseSnap)) {
+      return {
+        success: false,
+        status: 409,
+        code: 'LICENSE_ALREADY_PURCHASED',
+        error: 'A Lifetime License purchase has already been fulfilled for this Google account.',
+      };
+    }
   }
 
   const existingOrders = await db.queryDocumentsEq(
@@ -354,13 +390,46 @@ export async function createSandboxPaymentOrder(
     user.googleSub,
     10
   );
-  if (existingOrders.some((doc) => doc.data?.status === 'FULFILLED')) {
-    return {
-      success: false,
-      status: 409,
-      code: 'ORDER_ALREADY_FULFILLED',
-      error: 'A paid Lifetime License order already exists for this Google account.',
-    };
+  const fulfilledOrders = existingOrders.filter((doc) => doc.data?.status === 'FULFILLED');
+  for (const fulfilledDoc of fulfilledOrders) {
+    const fulfilledLicenseId =
+      typeof fulfilledDoc.data?.licenseId === 'string' ? fulfilledDoc.data.licenseId.trim() : '';
+    if (!fulfilledLicenseId) {
+      return {
+        success: false,
+        status: 409,
+        code: 'ORDER_ALREADY_FULFILLED',
+        error: 'A paid Lifetime License order already exists for this Google account.',
+      };
+    }
+    const licSnap = await db.getDocumentById('licenses', fulfilledLicenseId);
+    if (licSnap.exists && licSnap.data) {
+      if (String(licSnap.data.status || '').trim().toLowerCase() !== 'revoked') {
+        return {
+          success: false,
+          status: 409,
+          code: 'ORDER_ALREADY_FULFILLED',
+          error: 'A paid Lifetime License order already exists for this Google account.',
+        };
+      }
+      continue;
+    }
+    // Missing license document: allow only if the user lock confirms this license was
+    // deleted after revocation or replaced by a subsequent purchase after revocation.
+    const lockData = userLockSnap.exists ? userLockSnap.data : undefined;
+    const isSupersededOrDeletedRevoked = Boolean(
+      lockData &&
+        (lockData.licenseId !== fulfilledLicenseId ||
+          lockData.licenseDeletedAfterRevocation === true)
+    );
+    if (!isSupersededOrDeletedRevoked) {
+      return {
+        success: false,
+        status: 409,
+        code: 'ORDER_ALREADY_FULFILLED',
+        error: 'A paid Lifetime License order already exists for this Google account.',
+      };
+    }
   }
 
   const orderId = `zoya_ord_${nowMs}_${randomHexBytes(5)}`;
@@ -741,40 +810,53 @@ async function fulfillVerifiedOrderAtomically(
         };
       }
 
-      // Idempotency guard #4: one automated Lifetime license per Google account
+      // Idempotency guard #4: one active/unactivated Lifetime license per Google account.
+      // Revoked licenses (or revoked licenses explicitly deleted by admin) may be replaced
+      // by a new purchase; concurrent new orders remain serialized via the lock document.
       const userLockSnap = await tx.get(PAYMENT_USER_LOCKS_COLLECTION, currentOrder.userSub);
-      if (userLockSnap.exists) {
-        const duplicateOrder: PaymentOrderRecord = {
-          ...currentOrder,
-          status: 'DUPLICATE_PAYMENT',
-          cfPaymentId: params.cfPaymentId,
-          failureReason: 'Google account already has a fulfilled Lifetime License purchase.',
-          updatedAt: txNowIso,
-        };
-        tx.set(PAYMENT_ORDERS_COLLECTION, params.orderId, duplicateOrder);
-        if (params.webhookEventDocId) {
-          tx.set(
-            PAYMENT_WEBHOOK_EVENTS_COLLECTION,
-            params.webhookEventDocId,
-            {
-              eventDocId: params.webhookEventDocId,
-              eventType: params.webhookEventType || 'PAYMENT_SUCCESS_WEBHOOK',
-              orderId: params.orderId,
-              cfPaymentId: params.cfPaymentId,
-              webhookTimestamp: params.webhookTimestamp || '',
-              status: 'DUPLICATE_PAYMENT',
-              licenseId: (userLockSnap.data?.licenseId as string | null) ?? null,
-              processedAt: txNowIso,
-            } satisfies PaymentWebhookEventRecord,
-            { precondition: { exists: false } }
-          );
+      const replacingInactiveUserLock = userLockSnap.exists;
+      if (userLockSnap.exists && userLockSnap.data) {
+        const lockedLicenseId =
+          typeof userLockSnap.data.licenseId === 'string'
+            ? userLockSnap.data.licenseId.trim()
+            : '';
+        const lockedLicenseSnap =
+          lockedLicenseId && userLockSnap.data.licenseDeletedAfterRevocation !== true
+            ? await tx.get('licenses', lockedLicenseId)
+            : null;
+        if (isUserLockActiveOwnership(userLockSnap.data, lockedLicenseSnap)) {
+          const duplicateOrder: PaymentOrderRecord = {
+            ...currentOrder,
+            status: 'DUPLICATE_PAYMENT',
+            cfPaymentId: params.cfPaymentId,
+            failureReason: 'Google account already has a fulfilled Lifetime License purchase.',
+            updatedAt: txNowIso,
+          };
+          tx.set(PAYMENT_ORDERS_COLLECTION, params.orderId, duplicateOrder);
+          if (params.webhookEventDocId) {
+            tx.set(
+              PAYMENT_WEBHOOK_EVENTS_COLLECTION,
+              params.webhookEventDocId,
+              {
+                eventDocId: params.webhookEventDocId,
+                eventType: params.webhookEventType || 'PAYMENT_SUCCESS_WEBHOOK',
+                orderId: params.orderId,
+                cfPaymentId: params.cfPaymentId,
+                webhookTimestamp: params.webhookTimestamp || '',
+                status: 'DUPLICATE_PAYMENT',
+                licenseId: (userLockSnap.data?.licenseId as string | null) ?? null,
+                processedAt: txNowIso,
+              } satisfies PaymentWebhookEventRecord,
+              { precondition: { exists: false } }
+            );
+          }
+          return {
+            outcome: 'duplicate_user_license',
+            order: duplicateOrder,
+            licenseId: (userLockSnap.data?.licenseId as string | null) ?? null,
+            duplicate: true,
+          };
         }
-        return {
-          outcome: 'duplicate_user_license',
-          order: duplicateOrder,
-          licenseId: (userLockSnap.data?.licenseId as string | null) ?? null,
-          duplicate: true,
-        };
       }
 
       // Verify amounts again inside transaction against persisted order
@@ -842,9 +924,12 @@ async function fulfillVerifiedOrderAtomically(
       tx.set(PAYMENT_CLAIMS_COLLECTION, params.cfPaymentId, claimRecord, {
         precondition: { exists: false },
       });
-      tx.set(PAYMENT_USER_LOCKS_COLLECTION, currentOrder.userSub, userLockRecord, {
-        precondition: { exists: false },
-      });
+      tx.set(
+        PAYMENT_USER_LOCKS_COLLECTION,
+        currentOrder.userSub,
+        userLockRecord,
+        replacingInactiveUserLock ? undefined : { precondition: { exists: false } }
+      );
       tx.set(PAYMENT_ORDERS_COLLECTION, params.orderId, fulfilledOrder);
 
       if (params.webhookEventDocId) {
@@ -904,47 +989,56 @@ async function fulfillVerifiedOrderAtomically(
         PAYMENT_USER_LOCKS_COLLECTION,
         latestOrder.userSub
       );
-      if (userLockSnap.exists) {
-        const lockedLicenseId = (userLockSnap.data?.licenseId as string | null) ?? null;
-        if (userLockSnap.data?.orderId === params.orderId) {
+      if (userLockSnap.exists && userLockSnap.data) {
+        const lockedLicenseId =
+          typeof userLockSnap.data.licenseId === 'string'
+            ? userLockSnap.data.licenseId.trim()
+            : '';
+        if (userLockSnap.data.orderId === params.orderId) {
           return {
             outcome: 'already_fulfilled',
             order: latestOrder,
-            licenseId: lockedLicenseId,
+            licenseId: lockedLicenseId || null,
             duplicate: true,
           };
         }
 
-        if (latestOrder.status === 'PENDING') {
-          const conflictIso = new Date(nowMsFn()).toISOString();
-          await db
-            .runTransaction(async (tx) => {
-              const snap = await tx.get(PAYMENT_ORDERS_COLLECTION, params.orderId);
-              if (!snap.exists || !snap.data) return;
-              const current = snap.data as PaymentOrderRecord;
-              if (current.status === 'FULFILLED' || current.licenseId) return;
-              if (current.status === 'PENDING') {
-                const duplicateOrder: PaymentOrderRecord = {
-                  ...current,
-                  status: 'DUPLICATE_PAYMENT',
-                  cfPaymentId: params.cfPaymentId,
-                  failureReason:
-                    'Google account already has a fulfilled Lifetime License purchase.',
-                  updatedAt: conflictIso,
-                };
-                tx.set(PAYMENT_ORDERS_COLLECTION, params.orderId, duplicateOrder);
-                latestOrder = duplicateOrder;
-              }
-            })
-            .catch(() => {});
-        }
+        const lockedLicenseSnap =
+          lockedLicenseId && userLockSnap.data.licenseDeletedAfterRevocation !== true
+            ? await db.getDocumentById('licenses', lockedLicenseId)
+            : null;
+        if (isUserLockActiveOwnership(userLockSnap.data, lockedLicenseSnap)) {
+          if (latestOrder.status === 'PENDING') {
+            const conflictIso = new Date(nowMsFn()).toISOString();
+            await db
+              .runTransaction(async (tx) => {
+                const snap = await tx.get(PAYMENT_ORDERS_COLLECTION, params.orderId);
+                if (!snap.exists || !snap.data) return;
+                const current = snap.data as PaymentOrderRecord;
+                if (current.status === 'FULFILLED' || current.licenseId) return;
+                if (current.status === 'PENDING') {
+                  const duplicateOrder: PaymentOrderRecord = {
+                    ...current,
+                    status: 'DUPLICATE_PAYMENT',
+                    cfPaymentId: params.cfPaymentId,
+                    failureReason:
+                      'Google account already has a fulfilled Lifetime License purchase.',
+                    updatedAt: conflictIso,
+                  };
+                  tx.set(PAYMENT_ORDERS_COLLECTION, params.orderId, duplicateOrder);
+                  latestOrder = duplicateOrder;
+                }
+              })
+              .catch(() => {});
+          }
 
-        return {
-          outcome: 'duplicate_user_license',
-          order: latestOrder,
-          licenseId: lockedLicenseId,
-          duplicate: true,
-        };
+          return {
+            outcome: 'duplicate_user_license',
+            order: latestOrder,
+            licenseId: lockedLicenseId || null,
+            duplicate: true,
+          };
+        }
       }
     }
     throw err;

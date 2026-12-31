@@ -69,6 +69,8 @@ export interface PaymentUserLockRecord {
   cfPaymentId: string;
   environment: 'sandbox';
   createdAt: string;
+  licenseDeletedAfterRevocation?: boolean;
+  licenseDeletedAt?: string;
 }
 
 export interface PaymentWebhookEventRecord {

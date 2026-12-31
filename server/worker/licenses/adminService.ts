@@ -1427,3 +1427,158 @@ export async function registerLicenseDeviceFcmToken(
     }
   });
 }
+
+export interface DeleteRevokedLicenseResult {
+  success: boolean;
+  status: number;
+  deletedLicenseId?: string;
+  maskedKey?: string;
+  code?:
+    | 'UNAUTHORIZED'
+    | 'INVALID_LICENSE_ID'
+    | 'LICENSE_NOT_FOUND'
+    | 'LICENSE_NOT_REVOKED'
+    | 'STORAGE_UNAVAILABLE';
+  error?: string;
+}
+
+/**
+ * Permanently deletes a single license record strictly when:
+ * - Caller holds a verified admin session (`role === 'admin'`).
+ * - License record exists and its authoritative status is strictly `'revoked'`.
+ *
+ * Financial records (`payment_orders`, `payment_claims`, `payment_webhook_events`,
+ * and `payment_user_locks`) are NEVER deleted. If `payment_user_locks/{userSub}`
+ * still points to this exact deleted license, non-destructive metadata is recorded
+ * so the customer remains eligible to purchase a new Lifetime License.
+ */
+export async function deleteRevokedLicenseByAdmin(
+  licenseId: string,
+  admin: AdminUser,
+  deps: Pick<AdminLicenseServiceDeps, 'firestore' | 'nowMsFn'>
+): Promise<DeleteRevokedLicenseResult> {
+  if (!admin || admin.role !== 'admin') {
+    return {
+      success: false,
+      status: 401,
+      code: 'UNAUTHORIZED',
+      error: 'Unauthorized administrator session.',
+    };
+  }
+
+  const cleanId = sanitizeText(licenseId, 100);
+  if (!cleanId) {
+    return {
+      success: false,
+      status: 400,
+      code: 'INVALID_LICENSE_ID',
+      error: 'License ID is required.',
+    };
+  }
+
+  const nowMsFn = deps.nowMsFn ?? (() => Date.now());
+
+  return withWorkerLicenseLock(async () => {
+    try {
+      const db = assertFirestoreReady(deps.firestore);
+
+      const txResult = await db.runTransaction(async (tx) => {
+        const snap = await tx.get('licenses', cleanId);
+        if (!snap.exists || !snap.data) {
+          return { type: 'not_found' as const };
+        }
+
+        const txNowMs = nowMsFn();
+        const current = normalizeLicenseRecordOnRead(snap.data, txNowMs);
+
+        if (current.status !== 'revoked') {
+          return { type: 'not_revoked' as const, status: current.status };
+        }
+
+        // Firestore transactions require all reads before writes
+        const lockUserSub =
+          typeof current.userSub === 'string' && current.userSub.trim()
+            ? current.userSub.trim()
+            : '';
+        const lockSnap = lockUserSub
+          ? await tx.get('payment_user_locks', lockUserSub)
+          : null;
+
+        if (
+          lockSnap &&
+          lockSnap.exists &&
+          lockSnap.data &&
+          lockSnap.data.licenseId === current.id
+        ) {
+          tx.set('payment_user_locks', lockUserSub, {
+            ...lockSnap.data,
+            licenseDeletedAfterRevocation: true,
+            licenseDeletedAt: new Date(txNowMs).toISOString(),
+          });
+        }
+
+        if (typeof tx.delete === 'function') {
+          tx.delete('licenses', current.id);
+          return {
+            type: 'deleted' as const,
+            id: current.id,
+            maskedKey: current.maskedKey,
+            deferredDelete: false,
+          };
+        }
+
+        return {
+          type: 'deleted' as const,
+          id: current.id,
+          maskedKey: current.maskedKey,
+          deferredDelete: true,
+        };
+      });
+
+      if (txResult.type === 'not_found') {
+        return {
+          success: false,
+          status: 404,
+          code: 'LICENSE_NOT_FOUND',
+          error: 'License record not found.',
+        };
+      }
+
+      if (txResult.type === 'not_revoked') {
+        return {
+          success: false,
+          status: 409,
+          code: 'LICENSE_NOT_REVOKED',
+          error: `Only revoked licenses can be deleted. Current status is "${txResult.status}".`,
+        };
+      }
+
+      if (txResult.deferredDelete) {
+        await db.deleteDocumentById('licenses', txResult.id);
+      }
+
+      return {
+        success: true,
+        status: 200,
+        deletedLicenseId: txResult.id,
+        maskedKey: txResult.maskedKey,
+      };
+    } catch (err) {
+      if (err instanceof WorkerLicenseStorageError) {
+        return {
+          success: false,
+          status: 503,
+          code: 'STORAGE_UNAVAILABLE',
+          error: err.message,
+        };
+      }
+      return {
+        success: false,
+        status: 503,
+        code: 'STORAGE_UNAVAILABLE',
+        error:
+          'Persistent license storage (Cloud Firestore) failed while deleting revoked license.',
+      };
+    }
+  });
+}

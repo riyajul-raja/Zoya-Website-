@@ -20,6 +20,7 @@ import {
   Eye,
   EyeOff,
   Lock,
+  Trash2,
   X,
 } from 'lucide-react';
 import type {
@@ -49,7 +50,12 @@ export function normalizeCanonicalOwnerDeviceModel(rawModel: string | null | und
   return trimmed;
 }
 
-export type AdminLicenseConfirmAction = 'rebind' | 'revoke' | 'restore_device' | 'replace_key';
+export type AdminLicenseConfirmAction =
+  | 'rebind'
+  | 'revoke'
+  | 'restore_device'
+  | 'replace_key'
+  | 'delete';
 
 export interface OwnerDeviceRestorationDiagnosis {
   isCanonicalOwner: boolean;
@@ -245,8 +251,12 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
   const [submittingAction, setSubmittingAction] = useState(false);
   const actionInFlightRef = useRef(false);
 
-  // Action feedback inside details panel
+  // Action feedback inside details panel & directory-level feedback (e.g. after deleting a revoked license)
   const [actionFeedback, setActionFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [directoryFeedback, setDirectoryFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
   } | null>(null);
@@ -676,7 +686,9 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
    */
   const openActionConfirmDialog = (action: AdminLicenseConfirmAction, lic: LicenseRecord) => {
     if (submittingAction || actionInFlightRef.current) return;
+    if (action === 'delete' && lic.status !== 'revoked') return;
     setActionFeedback(null);
+    setDirectoryFeedback(null);
     setConfirmReason('');
     setConfirmDialog({ action, license: lic });
   };
@@ -700,6 +712,88 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
 
     const { action, license } = confirmDialog;
     const trimmedReason = confirmReason.trim();
+
+    if (action === 'delete') {
+      if (license.status !== 'revoked') {
+        setConfirmDialog(null);
+        setConfirmReason('');
+        return;
+      }
+
+      actionInFlightRef.current = true;
+      setSubmittingAction(true);
+      setActionFeedback(null);
+      setDirectoryFeedback(null);
+
+      try {
+        const res = await fetch(`/api/admin/licenses/${encodeURIComponent(license.id)}`, {
+          method: 'DELETE',
+          credentials: 'same-origin',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
+
+        const rawText = await res.text();
+        if (res.status === 401) {
+          setConfirmDialog(null);
+          setConfirmReason('');
+          onUnauthorized?.();
+          return;
+        }
+
+        let data: any = {};
+        try {
+          data = rawText ? JSON.parse(rawText) : {};
+        } catch {
+          throw new Error(`Unexpected response from server (HTTP ${res.status}).`);
+        }
+
+        if (!res.ok || !data.success) {
+          throw new Error(data.error || `Failed to delete revoked license (${res.status}).`);
+        }
+
+        setLicenses((prev) => prev.filter((item) => item.id !== license.id));
+        setSelectedLicenseId((prevId) => (prevId === license.id ? null : prevId));
+        setRevealedKeyIds((prev) => {
+          const next = { ...prev };
+          delete next[license.id];
+          return next;
+        });
+        setDecryptedKeys((prev) => {
+          const next = { ...prev };
+          delete next[license.id];
+          return next;
+        });
+        setKnownKeys((prev) => {
+          const next = { ...prev };
+          delete next[license.id];
+          return next;
+        });
+
+        setConfirmDialog(null);
+        setConfirmReason('');
+        setDirectoryFeedback({
+          type: 'success',
+          text:
+            data.message ||
+            `Revoked license ${license.maskedKey} deleted from License Management and the customer dashboard.`,
+        });
+        await fetchLicenses();
+      } catch (err: unknown) {
+        setConfirmDialog(null);
+        setConfirmReason('');
+        setDirectoryFeedback({
+          type: 'error',
+          text:
+            err instanceof Error ? err.message : 'Failed to delete revoked license.',
+        });
+      } finally {
+        actionInFlightRef.current = false;
+        setSubmittingAction(false);
+      }
+      return;
+    }
 
     let payload: Record<string, unknown>;
     if (action === 'rebind') {
@@ -1217,6 +1311,34 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
             </div>
           </div>
 
+          {directoryFeedback && (
+            <div
+              role={directoryFeedback.type === 'error' ? 'alert' : 'status'}
+              className={`p-3.5 rounded-xl text-xs flex items-start justify-between gap-2.5 ${
+                directoryFeedback.type === 'success'
+                  ? 'bg-teal-950/40 border border-teal-500/40 text-teal-200'
+                  : 'bg-red-950/40 border border-red-500/40 text-red-200'
+              }`}
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                {directoryFeedback.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-teal-400 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                )}
+                <span>{directoryFeedback.text}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDirectoryFeedback(null)}
+                aria-label="Dismiss notification"
+                className="p-0.5 rounded text-slate-400 hover:text-white cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {loading ? (
             <div className="p-8 rounded-2xl bg-[#071319] border border-slate-800 flex items-center justify-center gap-2.5 text-xs text-slate-400">
               <Loader2 className="w-4 h-4 animate-spin text-teal-400" />
@@ -1328,6 +1450,22 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
 
                       <div className="flex items-center gap-1.5 text-slate-400 text-[11px] font-mono shrink-0">
                         <span>{formatTimestamp(lic.createdAt)}</span>
+                        {lic.status === 'revoked' && (
+                          <button
+                            type="button"
+                            data-testid={`delete-revoked-license-button-${lic.id}`}
+                            disabled={submittingAction}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openActionConfirmDialog('delete', lic);
+                            }}
+                            aria-label="Delete revoked license"
+                            title="Delete revoked license"
+                            className="p-1.5 min-h-[36px] min-w-[36px] sm:min-h-[28px] sm:min-w-[28px] inline-flex items-center justify-center rounded-md text-red-400 hover:text-red-300 hover:bg-red-500/15 transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <ChevronRight className="w-4 h-4 text-slate-500" />
                       </div>
                     </div>
@@ -1742,7 +1880,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
           <div
             onClick={(e) => e.stopPropagation()}
             className={`w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-2xl bg-[#071319] border p-4 sm:p-6 shadow-2xl space-y-4 ${
-              confirmDialog.action === 'revoke'
+              confirmDialog.action === 'revoke' || confirmDialog.action === 'delete'
                 ? 'border-red-500/40'
                 : confirmDialog.action === 'restore_device'
                   ? 'border-teal-400/40'
@@ -1755,7 +1893,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
               <div className="flex items-center gap-2.5 min-w-0">
                 <div
                   className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
-                    confirmDialog.action === 'revoke'
+                    confirmDialog.action === 'revoke' || confirmDialog.action === 'delete'
                       ? 'bg-red-500/15 border-red-500/30 text-red-300'
                       : confirmDialog.action === 'restore_device'
                         ? 'bg-teal-500/15 border-teal-400/30 text-teal-300'
@@ -1764,7 +1902,9 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                           : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
                   }`}
                 >
-                  {confirmDialog.action === 'revoke' ? (
+                  {confirmDialog.action === 'delete' ? (
+                    <Trash2 className="w-4 h-4" />
+                  ) : confirmDialog.action === 'revoke' ? (
                     <Ban className="w-4 h-4" />
                   ) : confirmDialog.action === 'restore_device' ? (
                     <RefreshCw className="w-4 h-4" />
@@ -1779,13 +1919,15 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                     id="license-action-confirm-title"
                     className="text-sm sm:text-base font-bold text-white break-words"
                   >
-                    {confirmDialog.action === 'rebind'
-                      ? 'Confirm Unbind / Rebind'
-                      : confirmDialog.action === 'restore_device'
-                        ? 'Confirm Restore Owner Device (Realme P1 5G)'
-                        : confirmDialog.action === 'replace_key'
-                          ? 'Confirm Replace License Key'
-                          : 'Confirm Revoke License'}
+                    {confirmDialog.action === 'delete'
+                      ? 'Confirm Delete Revoked License'
+                      : confirmDialog.action === 'rebind'
+                        ? 'Confirm Unbind / Rebind'
+                        : confirmDialog.action === 'restore_device'
+                          ? 'Confirm Restore Owner Device (Realme P1 5G)'
+                          : confirmDialog.action === 'replace_key'
+                            ? 'Confirm Replace License Key'
+                            : 'Confirm Revoke License'}
                   </h4>
                   <p className="text-[11px] font-mono text-slate-400 break-all">
                     {confirmDialog.license.maskedKey} · {confirmDialog.license.customerEmail}
@@ -1859,32 +2001,45 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                 </div>
               )}
 
-              <div>
-                <label
-                  htmlFor="license-confirm-reason-input"
-                  className="block text-[11px] font-medium text-slate-300 mb-1.5"
-                >
-                  Audit Note / Reason
-                </label>
-                <input
-                  id="license-confirm-reason-input"
-                  type="text"
-                  maxLength={300}
-                  disabled={submittingAction}
-                  value={confirmReason}
-                  onChange={(e) => setConfirmReason(e.target.value)}
-                  placeholder={
-                    confirmDialog.action === 'rebind'
-                      ? 'Reason for unbinding / rebinding device'
-                      : confirmDialog.action === 'restore_device'
-                        ? 'Reason for restoring verified Realme P1 5G binding'
-                        : confirmDialog.action === 'replace_key'
-                          ? 'Reason for replacing license key'
-                          : 'Reason for revoking license entitlement'
-                  }
-                  className="w-full px-3 py-2 bg-[#050d12] border border-slate-700 rounded-xl text-xs text-white focus:outline-none focus:border-teal-400 disabled:opacity-60"
-                />
-              </div>
+              {confirmDialog.action === 'delete' && (
+                <div className="p-3.5 rounded-xl bg-red-950/30 border border-red-500/30 text-xs text-red-100/90 space-y-2 leading-relaxed">
+                  <p>
+                    <strong>Permanently delete this revoked license?</strong>
+                  </p>
+                  <p className="text-red-200/80 text-[11px]">
+                    This removes only this revoked license from Admin License Management and the customer&apos;s Account Dashboard. Payment orders, claims, webhook events, and financial audit records remain preserved. The customer can purchase a new Lifetime License in the future.
+                  </p>
+                </div>
+              )}
+
+              {confirmDialog.action !== 'delete' && (
+                <div>
+                  <label
+                    htmlFor="license-confirm-reason-input"
+                    className="block text-[11px] font-medium text-slate-300 mb-1.5"
+                  >
+                    Audit Note / Reason
+                  </label>
+                  <input
+                    id="license-confirm-reason-input"
+                    type="text"
+                    maxLength={300}
+                    disabled={submittingAction}
+                    value={confirmReason}
+                    onChange={(e) => setConfirmReason(e.target.value)}
+                    placeholder={
+                      confirmDialog.action === 'rebind'
+                        ? 'Reason for unbinding / rebinding device'
+                        : confirmDialog.action === 'restore_device'
+                          ? 'Reason for restoring verified Realme P1 5G binding'
+                          : confirmDialog.action === 'replace_key'
+                            ? 'Reason for replacing license key'
+                            : 'Reason for revoking license entitlement'
+                    }
+                    className="w-full px-3 py-2 bg-[#050d12] border border-slate-700 rounded-xl text-xs text-white focus:outline-none focus:border-teal-400 disabled:opacity-60"
+                  />
+                </div>
+              )}
 
               <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2.5 pt-2">
                 <button
@@ -1899,7 +2054,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                   type="submit"
                   disabled={submittingAction}
                   className={`inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[44px] rounded-xl font-bold text-xs transition-colors cursor-pointer disabled:opacity-50 ${
-                    confirmDialog.action === 'revoke'
+                    confirmDialog.action === 'revoke' || confirmDialog.action === 'delete'
                       ? 'bg-red-600 hover:bg-red-500 text-white'
                       : confirmDialog.action === 'restore_device'
                         ? 'bg-teal-400 hover:bg-teal-300 text-slate-950'
@@ -1909,7 +2064,15 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                   }`}
                 >
                   {submittingAction && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
-                  <span>{submittingAction ? 'Processing...' : 'Confirm'}</span>
+                  <span>
+                    {submittingAction
+                      ? confirmDialog.action === 'delete'
+                        ? 'Deleting...'
+                        : 'Processing...'
+                      : confirmDialog.action === 'delete'
+                        ? 'Delete Revoked License'
+                        : 'Confirm'}
+                  </span>
                 </button>
               </div>
             </form>

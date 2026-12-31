@@ -10,7 +10,7 @@
  * - POST   /api/admin/upload?phase=github-stream (zero-copy stream to GitHub Draft Release + HTTP Range manifest verification)
  * - POST   /api/admin/publish (GitHub draft asset verification + flip draft:false + Firestore atomic lock + rollback)
  * - POST   /api/admin/notify (topic-first FCM broadcast)
- * - GET/POST/PATCH /api/admin/licenses* (POST-only on /api/admin/licenses/:id/key)
+ * - GET/POST/PATCH/DELETE /api/admin/licenses* (POST-only on /api/admin/licenses/:id/key)
  */
 
 import { verifySameOriginRequest } from '../auth/userAuth';
@@ -25,6 +25,7 @@ import {
 import {
   computeLicenseStats,
   createLifetimeLicense,
+  deleteRevokedLicenseByAdmin,
   getAllLicenses,
   getLicenseById,
   rebindLicenseDeviceByAdmin,
@@ -1504,6 +1505,24 @@ export async function handleWorkerAdminRoutes(
           400,
           'Invalid license action. Supported actions: "reveal", "rebind", "unbind", "restore_device", "replace_key", "revoke".'
         );
+      }
+
+      // DELETE /api/admin/licenses/:id (Strictly revoked licenses only; admin JWT + CSRF enforced above)
+      if (method === 'DELETE') {
+        const deleted = await deleteRevokedLicenseByAdmin(licenseId, adminUser, licenseDeps);
+        if (!deleted.success) {
+          return writeError(
+            headers,
+            deleted.status,
+            deleted.error || 'Failed to delete revoked license.',
+            deleted.code
+          );
+        }
+        return writeJson(headers, 200, {
+          success: true,
+          deletedLicenseId: deleted.deletedLicenseId,
+          message: `Revoked license ${deleted.maskedKey || deleted.deletedLicenseId} has been deleted from License Management and the customer dashboard.`,
+        });
       }
 
       return writeError(headers, 405, `Method ${method} Not Allowed on /api/admin/licenses/:id.`);
