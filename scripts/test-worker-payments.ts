@@ -1666,6 +1666,118 @@ async function runTests() {
     }
   });
 
+  // 16. Cashfree Dashboard WEBHOOK test event handling (signed 200 even before Firestore readiness; strict 401 on bad/missing/expired sig; PAYMENT_SUCCESS_WEBHOOK still requires Firestore)
+  await check('Signed WEBHOOK test event returns 200 without Firestore, rejects unsigned/invalid/expired with 401, and keeps Firestore mandatory for PAYMENT_SUCCESS_WEBHOOK', async () => {
+    const testPayload = JSON.stringify({
+      type: 'WEBHOOK',
+      event_time: '2026-12-31T12:00:00.000Z',
+      data: {
+        test_object: {
+          test_key: 'test_value',
+        },
+      },
+    });
+    const ts = String(nowMs);
+    const validSig = nodeSignCashfreeWebhook(ts, testPayload, TEST_CF_SECRET_KEY);
+
+    // Valid signed WEBHOOK test event returns 200 even when Firestore is unavailable (null)
+    const okRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/payments/cashfree/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-webhook-timestamp': ts,
+          'x-webhook-signature': validSig,
+        },
+        body: testPayload,
+      }),
+      makeBaseEnv(),
+      makeCtx(),
+      { firestore: null, nowMsFn: nowFn }
+    );
+    assert.equal(okRes.status, 200);
+    const okJson = (await okRes.json()) as any;
+    assert.equal(okJson.received, true);
+    assert.equal(okJson.eventType, 'WEBHOOK');
+    assert.equal(okJson.licenseIssued, false);
+
+    // Missing signature -> 401
+    const missingRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/payments/cashfree/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: testPayload,
+      }),
+      makeBaseEnv(),
+      makeCtx(),
+      { firestore: null, nowMsFn: nowFn }
+    );
+    assert.equal(missingRes.status, 401);
+    assert.equal(((await missingRes.json()) as any).reason, 'missing_headers');
+
+    // Invalid signature -> 401
+    const invalidRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/payments/cashfree/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-webhook-timestamp': ts,
+          'x-webhook-signature': 'invalid_dashboard_sig==',
+        },
+        body: testPayload,
+      }),
+      makeBaseEnv(),
+      makeCtx(),
+      { firestore: null, nowMsFn: nowFn }
+    );
+    assert.equal(invalidRes.status, 401);
+    assert.equal(((await invalidRes.json()) as any).reason, 'invalid_signature');
+
+    // Expired timestamp (>5 min old) -> 401
+    const oldTs = String(nowMs - 6 * 60 * 1000);
+    const oldSig = nodeSignCashfreeWebhook(oldTs, testPayload, TEST_CF_SECRET_KEY);
+    const expiredRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/payments/cashfree/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-webhook-timestamp': oldTs,
+          'x-webhook-signature': oldSig,
+        },
+        body: testPayload,
+      }),
+      makeBaseEnv(),
+      makeCtx(),
+      { firestore: null, nowMsFn: nowFn }
+    );
+    assert.equal(expiredRes.status, 401);
+    assert.equal(((await expiredRes.json()) as any).reason, 'timestamp_expired');
+
+    // Actual PAYMENT_SUCCESS_WEBHOOK still requires Firestore readiness (503 when null)
+    const payPayload = buildWebhookPayload({
+      orderId: 'zoya_ord_no_db_1',
+      cfPaymentId: 'pay_no_db_1',
+    });
+    const paySig = nodeSignCashfreeWebhook(ts, payPayload, TEST_CF_SECRET_KEY);
+    const payRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/payments/cashfree/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-webhook-timestamp': ts,
+          'x-webhook-signature': paySig,
+        },
+        body: payPayload,
+      }),
+      makeBaseEnv(),
+      makeCtx(),
+      { firestore: null, nowMsFn: nowFn }
+    );
+    assert.equal(payRes.status, 503);
+  });
+
   console.log(`\nALL ${passed} CASHFREE SANDBOX PAYMENT TESTS PASSED.`);
 }
 

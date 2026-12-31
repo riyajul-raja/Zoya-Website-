@@ -1251,6 +1251,24 @@ export async function handleCashfreeSandboxWebhook(
   const cfPaymentId = sanitizeCfPaymentId(paymentData.cf_payment_id);
   const paymentStatus = sanitizeText(paymentData.payment_status, 40).toUpperCase();
 
+  // Handle validly signed non-payment test / informational events immediately (before Firestore
+  // readiness checks) so Cashfree Dashboard webhook tests never fail with 503 if storage is unavailable.
+  const isFailureWebhookForOrder =
+    Boolean(orderId) &&
+    isValidPaymentOrderId(orderId) &&
+    (eventType === 'PAYMENT_FAILED_WEBHOOK' || eventType === 'PAYMENT_USER_DROPPED_WEBHOOK');
+
+  if (eventType !== 'PAYMENT_SUCCESS_WEBHOOK' && !isFailureWebhookForOrder) {
+    return {
+      httpStatus: 200,
+      body: {
+        received: true,
+        eventType,
+        licenseIssued: false,
+      },
+    };
+  }
+
   // Deterministic event key prevents duplicate processing on webhook retries
   const eventDocId = (
     await sha256Hex(`${eventType}:${orderId || 'none'}:${cfPaymentId || 'none'}`)
@@ -1258,15 +1276,11 @@ export async function handleCashfreeSandboxWebhook(
 
   const db = assertFirestoreReady(deps.firestore);
 
-  // Handle non-success events cleanly without issuing licenses or overwriting fulfilled orders
+  // Handle non-success failure events cleanly without issuing licenses or overwriting fulfilled orders
   if (eventType !== 'PAYMENT_SUCCESS_WEBHOOK') {
-    if (
-      orderId &&
-      isValidPaymentOrderId(orderId) &&
-      (eventType === 'PAYMENT_FAILED_WEBHOOK' || eventType === 'PAYMENT_USER_DROPPED_WEBHOOK')
-    ) {
-      const nowIso = new Date(nowMs).toISOString();
-      await db.runTransaction(async (tx) => {
+    const nowIso = new Date(nowMs).toISOString();
+    await db
+      .runTransaction(async (tx) => {
         const snap = await tx.get(PAYMENT_ORDERS_COLLECTION, orderId);
         if (snap.exists && snap.data && snap.data.status === 'PENDING') {
           tx.set(PAYMENT_ORDERS_COLLECTION, orderId, {
@@ -1292,10 +1306,10 @@ export async function handleCashfreeSandboxWebhook(
           } satisfies PaymentWebhookEventRecord,
           { precondition: { exists: false } }
         );
-      }).catch((err) => {
+      })
+      .catch((err) => {
         if (!isStoragePreconditionError(err)) throw err;
       });
-    }
 
     return {
       httpStatus: 200,
