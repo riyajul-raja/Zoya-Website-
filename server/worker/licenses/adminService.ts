@@ -131,6 +131,134 @@ export interface CreateLicenseInput {
   licenseType?: unknown;
 }
 
+export interface PreparedLifetimeLicenseRecord {
+  rawKey: string;
+  record: LicenseRecord;
+}
+
+/**
+ * Generates a unique cryptographic ZOYA-XXXX-XXXX-XXXX key, hashes it, encrypts it
+ * with AES-256-GCM (AAD-bound to licenseId), and returns a storage-sanitized LicenseRecord.
+ * Shared by manual admin issuance and automated server-verified payment fulfillment.
+ */
+export async function prepareNewLifetimeLicenseRecord(
+  params: {
+    customerName: string;
+    customerEmail: string;
+    userSub?: string | null;
+    createdBy: { email: string; name: string };
+    actorLabel: string;
+    auditDetails: string;
+    nowMs: number;
+    customKeyGenerator?: () => string;
+  },
+  deps: Pick<AdminLicenseServiceDeps, 'firestore' | 'env'>
+): Promise<
+  | { success: true; data: PreparedLifetimeLicenseRecord }
+  | { success: false; status: number; code?: string; error: string }
+> {
+  const db = assertFirestoreReady(deps.firestore);
+  const keyGen = params.customKeyGenerator || generateCryptographicLicenseKey;
+  let rawKey = '';
+  let keyHash = '';
+  const MAX_ATTEMPTS = 10;
+
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const candidate = normalizeLicenseKey(keyGen());
+    if (!isValidLicenseKeyFormat(candidate)) {
+      continue;
+    }
+    const candidateHash = await hashLicenseKey(candidate);
+    const existingRecord = await getLicenseByKeyHashFresh(db, candidateHash, params.nowMs);
+    if (!existingRecord) {
+      rawKey = candidate;
+      keyHash = candidateHash;
+      break;
+    }
+  }
+
+  if (!rawKey || !keyHash) {
+    return {
+      success: false,
+      status: 500,
+      code: 'KEY_GENERATION_FAILED',
+      error: 'Failed to generate a unique cryptographic license key after multiple attempts.',
+    };
+  }
+
+  const { maskedKey, keyLastFour } = maskLicenseKey(rawKey);
+  const nowIso = new Date(params.nowMs).toISOString();
+  const licenseId = `lic_${params.nowMs}_${randomHexBytes(4)}`;
+
+  const auditLog: LicenseAuditEntry[] = [
+    {
+      id: `aud_${params.nowMs}_${randomHexBytes(3)}`,
+      action: 'created',
+      timestamp: nowIso,
+      actor: params.actorLabel,
+      details: params.auditDetails.replace('{{maskedKey}}', maskedKey),
+    },
+  ];
+
+  let encryptedKey: string | null = null;
+  try {
+    encryptedKey = await encryptLicenseKey(rawKey, licenseId, deps.env);
+  } catch (encErr) {
+    if (encErr instanceof LicenseEncryptionConfigurationError) {
+      return {
+        success: false,
+        status: 500,
+        code: 'ENCRYPTION_NOT_CONFIGURED',
+        error:
+          'License creation failed: LICENSE_KEY_ENCRYPTION_SECRET is not configured on the server. Server fails closed per security policy.',
+      };
+    }
+    throw encErr;
+  }
+
+  const record: LicenseRecord = sanitizeRecordForStorage({
+    id: licenseId,
+    keyHash,
+    maskedKey,
+    keyLastFour,
+    encryptedKey,
+    customerName: params.customerName,
+    customerEmail: params.customerEmail,
+    ...(params.userSub ? { userSub: params.userSub } : {}),
+    licenseType: 'Lifetime',
+    status: 'unactivated',
+    createdBy: {
+      email: params.createdBy.email,
+      name: params.createdBy.name,
+    },
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    activatedAt: null,
+    revokedAt: null,
+    revokedBy: null,
+    revokeReason: null,
+    linkedDevice: null,
+    lastSeenAt: null,
+    validationCount: 0,
+    bindingVersion: 1,
+    lastUnboundAt: null,
+    lastUserUnboundAt: null,
+    unbindCount: 0,
+    lastUnboundDeviceId: null,
+    deviceFcmToken: null,
+    deviceFcmTokenUpdatedAt: null,
+    auditLog,
+  });
+
+  return {
+    success: true,
+    data: {
+      rawKey,
+      record,
+    },
+  };
+}
+
 export async function createLifetimeLicense(
   input: CreateLicenseInput,
   admin: AdminUser,
@@ -184,103 +312,39 @@ export async function createLifetimeLicense(
   return withWorkerLicenseLock(async () => {
     try {
       const db = assertFirestoreReady(deps.firestore);
-      const keyGen = customKeyGenerator || generateCryptographicLicenseKey;
       const nowMs = nowMsFn();
-      let rawKey = '';
-      let keyHash = '';
-      const MAX_ATTEMPTS = 10;
+      const actorLabel = `${admin.name} <${admin.email}>`;
 
-      for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-        const candidate = normalizeLicenseKey(keyGen());
-        if (!isValidLicenseKeyFormat(candidate)) {
-          continue;
-        }
-        const candidateHash = await hashLicenseKey(candidate);
-        const existingRecord = await getLicenseByKeyHashFresh(db, candidateHash, nowMs);
-        if (!existingRecord) {
-          rawKey = candidate;
-          keyHash = candidateHash;
-          break;
-        }
-      }
+      const prepared = await prepareNewLifetimeLicenseRecord(
+        {
+          customerName,
+          customerEmail,
+          createdBy: {
+            email: admin.email,
+            name: admin.name,
+          },
+          actorLabel,
+          auditDetails: `Created Lifetime license ({{maskedKey}}) for ${customerName} (${customerEmail}) in Unactivated status.`,
+          nowMs,
+          customKeyGenerator,
+        },
+        deps
+      );
 
-      if (!rawKey || !keyHash) {
+      if (!prepared.success) {
         return {
           success: false,
-          status: 500,
-          error: 'Failed to generate a unique cryptographic license key after multiple attempts.',
+          status: prepared.status,
+          error: prepared.error,
         };
       }
 
-      const { maskedKey, keyLastFour } = maskLicenseKey(rawKey);
-      const nowIso = new Date(nowMs).toISOString();
-      const licenseId = `lic_${nowMs}_${randomHexBytes(4)}`;
-      const actorLabel = `${admin.name} <${admin.email}>`;
-
-      const auditLog: LicenseAuditEntry[] = [
-        {
-          id: `aud_${nowMs}_${randomHexBytes(3)}`,
-          action: 'created',
-          timestamp: nowIso,
-          actor: actorLabel,
-          details: `Created Lifetime license (${maskedKey}) for ${customerName} (${customerEmail}) in Unactivated status.`,
-        },
-      ];
-
-      let encryptedKey: string | null = null;
-      try {
-        encryptedKey = await encryptLicenseKey(rawKey, licenseId, deps.env);
-      } catch (encErr) {
-        if (encErr instanceof LicenseEncryptionConfigurationError) {
-          return {
-            success: false,
-            status: 500,
-            error:
-              'License creation failed: LICENSE_KEY_ENCRYPTION_SECRET is not configured on the server. Server fails closed per security policy.',
-          };
-        }
-        throw encErr;
-      }
-
-      const record: LicenseRecord = sanitizeRecordForStorage({
-        id: licenseId,
-        keyHash,
-        maskedKey,
-        keyLastFour,
-        encryptedKey,
-        customerName,
-        customerEmail,
-        licenseType: 'Lifetime',
-        status: 'unactivated',
-        createdBy: {
-          email: admin.email,
-          name: admin.name,
-        },
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        activatedAt: null,
-        revokedAt: null,
-        revokedBy: null,
-        revokeReason: null,
-        linkedDevice: null,
-        lastSeenAt: null,
-        validationCount: 0,
-        bindingVersion: 1,
-        lastUnboundAt: null,
-        lastUserUnboundAt: null,
-        unbindCount: 0,
-        lastUnboundDeviceId: null,
-        deviceFcmToken: null,
-        deviceFcmTokenUpdatedAt: null,
-        auditLog,
-      });
-
-      await db.setDocumentById('licenses', record.id, record);
+      await db.setDocumentById('licenses', prepared.data.record.id, prepared.data.record);
 
       return {
         success: true,
-        generatedKey: rawKey,
-        license: record,
+        generatedKey: prepared.data.rawKey,
+        license: prepared.data.record,
       };
     } catch (err) {
       if (err instanceof WorkerLicenseStorageError) {

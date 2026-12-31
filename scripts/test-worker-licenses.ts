@@ -1512,7 +1512,7 @@ async function runTests(): Promise<void> {
     // -------------------------------------------------------------------------
     {
       const testLicId = 'lic_unlink_reactivate_001';
-      const rawKey = 'ZOYA-UNLK-REACT-TEST';
+      const rawKey = 'ZOYA-UNLK-RACT-TEST';
       const keyHash = await workerHashLicenseKey(rawKey);
       const encryptedKey = await workerEncryptLicenseKey(rawKey, testLicId, baseEnv);
 
@@ -1682,8 +1682,8 @@ async function runTests(): Promise<void> {
       licensesCol.set(testLicId2, {
         id: testLicId2,
         keyHash: keyHash2,
-        maskedKey: 'ZOYA-••••-••••-CONC',
-        keyLastFour: 'CONC',
+        maskedKey: 'ZOYA-••••-••••-TEST',
+        keyLastFour: 'TEST',
         encryptedKey: encryptedKey2,
         customerName: 'Concurrent Tester',
         customerEmail: 'concurrent@zoyatest.internal',

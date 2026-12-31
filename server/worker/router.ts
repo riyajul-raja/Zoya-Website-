@@ -6,6 +6,7 @@ import {
   isNonProductionEnvironment,
 } from './firestore/auth';
 import { handleWorkerAccountRoutes, handleWorkerLicenseRoutes } from './licenses/routes';
+import { handleWorkerPaymentRoutes } from './payments/routes';
 import { handleWorkerReleaseRoutes } from './releases/routes';
 import { errorResponse, jsonResponse } from './response';
 import { handleWorkerTrialRoutes } from './trial/routes';
@@ -77,6 +78,8 @@ function handleHealthCheck(context: WorkerRequestContext): Response {
       deviceRegistration: true,
       adminLicenses: true,
       trialSync: true,
+      cashfreeSandboxPayments:
+        String(context.env.CASHFREE_ENV || '').trim().toLowerCase() === 'sandbox',
     },
   };
 
@@ -175,6 +178,11 @@ export async function handleWorkerApiRequest(
   const trialResponse = await handleWorkerTrialRoutes(context);
   if (trialResponse) {
     return trialResponse;
+  }
+
+  const paymentResponse = await handleWorkerPaymentRoutes(context);
+  if (paymentResponse) {
+    return paymentResponse;
   }
 
   const adminResponse = await handleWorkerAdminRoutes(context);
