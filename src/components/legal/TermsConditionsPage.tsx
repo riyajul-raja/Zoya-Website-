@@ -119,9 +119,12 @@ export const TermsConditionsPage: React.FC<TermsConditionsPageProps> = ({
         <section className="glass-card rounded-2xl p-4 sm:p-6 space-y-2.5">
           <h2 className="font-bold text-zinc-900 text-base">5. Payments and Related Policies</h2>
           <p>
-            Online checkout is not active on this website at present; Lifetime Licenses are
-            currently issued directly by the administrator after verification. When purchases occur,
-            they are also governed by the{' '}
+            The listed price for the <strong>{ZOYA_LEGAL_INFO.license.name}</strong> is{' '}
+            <strong>{ZOYA_LEGAL_INFO.license.priceDisplay}</strong> (
+            {ZOYA_LEGAL_INFO.license.billingType.toLowerCase()}, no recurring subscription) for one
+            Android device at a time. Online checkout is not active on this website at present;
+            Lifetime Licenses are currently issued directly by the administrator after verification.
+            When purchases occur, they are also governed by the{' '}
             <a
               href={ZOYA_LEGAL_INFO.routes.refund}
               onClick={(e) => {
@@ -164,9 +167,9 @@ export const TermsConditionsPage: React.FC<TermsConditionsPageProps> = ({
           </h2>
           <ul className="list-disc pl-5 space-y-1.5">
             <li>
-              The listed baseline requirement for the Android app is Android 8.0 (Oreo) or newer.
-              Manufacturer power-saving policies, OS updates, or Android Accessibility restrictions
-              can affect behavior on specific devices.
+              The verified baseline requirement for the published Android APK (v1.0.13) is Android
+              7.0 (API 24) or newer. Manufacturer power-saving policies, OS updates, or Android
+              Accessibility restrictions can affect behavior on specific devices.
             </li>
             <li>
               External platforms such as the Google Gemini API and WhatsApp may change or restrict

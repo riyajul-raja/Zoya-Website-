@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
@@ -18,11 +19,16 @@ interface ProxyRouteRule {
   pattern: RegExp;
 }
 
-// Strict allowlist of Admin Portal endpoints proxied to the live Cloudflare Worker backend
-// when FIREBASE_SERVICE_ACCOUNT_JSON is not configured in the local container.
-// Public routes (/api/devices/register, /api/licenses/validate, /api/releases/*)
-// and unknown routes are NEVER proxied to avoid unintended production mutations.
+// Strict allowlist of Admin Portal endpoints and strictly read-only public release endpoints
+// proxied to the live Cloudflare Worker backend when FIREBASE_SERVICE_ACCOUNT_JSON is not
+// configured in the local container. Mutation routes like /api/devices/register,
+// /api/licenses/*, and unknown routes are NEVER proxied to avoid unintended production mutations.
 const ADMIN_PROXY_ALLOWLIST: ProxyRouteRule[] = [
+  // 0. Read-only Public Release Metadata & Verified APK Download
+  { method: 'GET', pattern: /^\/api\/releases\/latest$/ },
+  { method: 'GET', pattern: /^\/api\/releases\/download$/ },
+  { method: 'HEAD', pattern: /^\/api\/releases\/download$/ },
+
   // 1. Admin Authentication & Session
   { method: 'POST', pattern: /^\/api\/admin\/login$/ },
   { method: 'GET', pattern: /^\/api\/admin\/session$/ },
@@ -63,7 +69,7 @@ function apiDevMiddleware(): Plugin {
             const method = (req.method || 'GET').toUpperCase();
 
             // Proxy to live Cloudflare Worker backend ONLY if local Firebase Admin credentials
-            // are missing AND the requested route is on the strict Admin allowlist.
+            // are missing AND the requested route is on the strict allowlist.
             if (!hasLocalFirebaseAdminCredentials() && isAllowedAdminProxyRoute(method, pathname)) {
               const targetUrl = `${PRODUCTION_API_ORIGIN}${req.url}`;
 
@@ -73,6 +79,8 @@ function apiDevMiddleware(): Plugin {
                 'cookie',
                 'content-type',
                 'accept',
+                'range',
+                'if-none-match',
                 'x-filename',
                 'x-requested-with',
               ];
@@ -106,12 +114,19 @@ function apiDevMiddleware(): Plugin {
               res.statusCode = upstreamRes.status;
               const passThroughHeaders = [
                 'content-type',
+                'content-length',
+                'content-range',
+                'accept-ranges',
+                'etag',
                 'cache-control',
                 'content-disposition',
                 'set-cookie',
                 'x-ratelimit-limit',
                 'x-ratelimit-remaining',
                 'x-ratelimit-reset',
+                'x-release-id',
+                'x-release-version',
+                'x-release-sha256',
                 'retry-after',
               ];
               for (const h of passThroughHeaders) {
@@ -119,6 +134,17 @@ function apiDevMiddleware(): Plugin {
                 if (val) {
                   res.setHeader(h, val);
                 }
+              }
+
+              if (method === 'HEAD' || !upstreamRes.body) {
+                res.end();
+                return;
+              }
+
+              const contentType = upstreamRes.headers.get('content-type') || '';
+              if (contentType.includes('application/vnd.android.package-archive') || contentType.includes('application/octet-stream')) {
+                Readable.fromWeb(upstreamRes.body as any).pipe(res);
+                return;
               }
 
               const respBuf = Buffer.from(await upstreamRes.arrayBuffer());

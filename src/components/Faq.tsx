@@ -41,7 +41,13 @@ export const Faq: React.FC<FaqProps> = ({ apkConfig }) => {
       id: 'what-is-zoya',
       question: 'What is Zoya AI Assistant?',
       answer:
-        'Zoya is an independent voice-first AI assistant application developed for Android devices by Riyajul. It allows users to have contextual conversations, make spoken inquiries, and configure custom assistant preferences in a lightweight, mobile-first package.',
+        'Zoya is an independent voice-first AI assistant application developed and operated for Android devices by MD Riyajul Ansari. It allows users to have contextual conversations, make spoken inquiries, and configure custom assistant preferences in a lightweight, mobile-first package.',
+    },
+    {
+      id: 'lifetime-license-pricing',
+      question: 'How much does the Zoya Lifetime License cost?',
+      answer:
+        "The Zoya Lifetime License is ₹299 INR as a one-time payment for one Android device at a time. You can unlink your device from the Account Dashboard whenever you switch phones (a 24-hour cooldown applies between user-initiated unlinks). Zoya requires your own Google Gemini API key, which stays on your device. Automated online checkout is not active yet — contact MD Riyajul Ansari for manual license issuance.",
     },
     {
       id: 'how-to-download',
@@ -58,7 +64,7 @@ export const Faq: React.FC<FaqProps> = ({ apkConfig }) => {
     {
       id: 'supported-versions',
       question: 'Which Android versions are supported?',
-      answer: `Zoya currently requires ${apkConfig.minAndroidVersion}. It is designed for smartphones and tablets running Android 8.0 and above, on standard ARM64 and universal mobile architectures.`,
+      answer: `The current published Zoya release requires ${apkConfig.minAndroidVersion} (minimum SDK ${apkConfig.minSdkVersion ?? 24}). It is designed for Android smartphones and tablets on standard ARM64 and universal mobile architectures.`,
     },
     {
       id: 'future-updates',
@@ -70,7 +76,7 @@ export const Faq: React.FC<FaqProps> = ({ apkConfig }) => {
       id: 'permissions-privacy',
       question: 'What permissions does Zoya require on Android?',
       answer:
-        'Zoya requires Microphone permission solely to capture spoken queries for voice interaction, and standard Network access to query assistant responses. It does not require access to your personal contacts, photos, SMS, or private device storage.',
+        'Zoya uses Microphone permission for voice interaction and wake word detection, and Internet access to connect to your configured Google Gemini API key and verify your license. Optional permissions such as Accessibility Service (for hands-free app, phone, and WhatsApp actions), Phone/Call state (for Call Announcement), System Settings, and Notifications are requested only for the features you choose to enable. You can review or revoke permissions anytime in Android Settings.',
     },
   ];
 
@@ -105,7 +111,7 @@ export const Faq: React.FC<FaqProps> = ({ apkConfig }) => {
       ref={sectionRef}
       id="faq"
       aria-label="Frequently Asked Questions"
-      className="relative section-py"
+      className="relative section-py scroll-mt-20"
     >
       {/* Dynamic Section Atmospheric Blending */}
       <div

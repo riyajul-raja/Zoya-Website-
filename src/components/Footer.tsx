@@ -2,12 +2,12 @@ import React from 'react';
 import { ZoyaBrandLink } from './ZoyaBrandLink';
 import { ReleaseMetadata } from '../../server/storage';
 
-import { ZOYA_LEGAL_INFO, type LegalRouteKey } from '../config/legalConfig';
+import { ZOYA_LEGAL_INFO, type SiteInfoRouteKey } from '../config/legalConfig';
 
 interface FooterProps {
   latestRelease: ReleaseMetadata | null;
   onOpenPrivacy: () => void;
-  onNavigateLegal: (route: LegalRouteKey) => void;
+  onNavigateLegal: (route: SiteInfoRouteKey) => void;
   onOpenContact: () => void;
   onOpenAdmin: () => void;
 }
@@ -78,6 +78,15 @@ export const Footer: React.FC<FooterProps> = ({
                 <li>
                   <button
                     type="button"
+                    onClick={() => handleScrollTo('#pricing')}
+                    className="text-zinc-600 hover:text-pink-600 transition-colors duration-150 cursor-pointer text-left py-1.5 min-h-[44px] sm:min-h-[38px] w-full flex items-center focus-visible:outline-pink-600 rounded-sm"
+                  >
+                    Lifetime License
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
                     onClick={() => handleScrollTo('#installation')}
                     className="text-zinc-600 hover:text-pink-600 transition-colors duration-150 cursor-pointer text-left py-1.5 min-h-[44px] sm:min-h-[38px] w-full flex items-center focus-visible:outline-pink-600 rounded-sm"
                   >
@@ -110,6 +119,18 @@ export const Footer: React.FC<FooterProps> = ({
                   >
                     FAQ
                   </button>
+                </li>
+                <li>
+                  <a
+                    href={ZOYA_LEGAL_INFO.routes.about}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onNavigateLegal('about');
+                    }}
+                    className="text-zinc-600 hover:text-pink-600 transition-colors duration-150 cursor-pointer text-left py-1.5 min-h-[44px] sm:min-h-[38px] w-full flex items-center focus-visible:outline-pink-600 rounded-sm"
+                  >
+                    About Us
+                  </a>
                 </li>
               </ul>
             </div>
@@ -153,7 +174,7 @@ export const Footer: React.FC<FooterProps> = ({
                     }}
                     className="text-zinc-600 hover:text-pink-600 transition-colors duration-150 cursor-pointer text-left py-1.5 min-h-[44px] sm:min-h-[38px] w-full flex items-center focus-visible:outline-pink-600 rounded-sm"
                   >
-                    Cancellation &amp; Refund Policy
+                    Cancellation &amp; Refund
                   </a>
                 </li>
                 <li>
@@ -165,7 +186,7 @@ export const Footer: React.FC<FooterProps> = ({
                     }}
                     className="text-zinc-600 hover:text-pink-600 transition-colors duration-150 cursor-pointer text-left py-1.5 min-h-[44px] sm:min-h-[38px] w-full flex items-center focus-visible:outline-pink-600 rounded-sm"
                   >
-                    Digital Delivery Policy
+                    Digital Delivery
                   </a>
                 </li>
               </ul>
@@ -178,17 +199,29 @@ export const Footer: React.FC<FooterProps> = ({
               </h4>
               <ul className="space-y-0.5 text-[13px] sm:text-sm">
                 <li>
+                  <a
+                    href={ZOYA_LEGAL_INFO.routes.contact}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onNavigateLegal('contact');
+                    }}
+                    className="text-zinc-600 hover:text-pink-600 transition-colors duration-150 cursor-pointer text-left py-1.5 min-h-[44px] sm:min-h-[38px] w-full flex items-center focus-visible:outline-pink-600 rounded-sm"
+                  >
+                    Contact Us
+                  </a>
+                </li>
+                <li>
                   <button
                     type="button"
                     onClick={onOpenContact}
                     className="text-zinc-600 hover:text-pink-600 transition-colors duration-150 cursor-pointer text-left py-1.5 min-h-[44px] sm:min-h-[38px] w-full flex items-center focus-visible:outline-pink-600 rounded-sm"
                   >
-                    Contact Creator
+                    Quick Contact
                   </button>
                 </li>
                 <li>
                   <a
-                    href="mailto:riyajulansari113b@gmail.com?subject=Zoya%20Feedback"
+                    href={`mailto:${ZOYA_LEGAL_INFO.email}?subject=Zoya%20Feedback`}
                     className="text-zinc-600 hover:text-pink-600 transition-colors duration-150 py-1.5 min-h-[44px] sm:min-h-[38px] w-full flex items-center focus-visible:outline-pink-600 rounded-sm"
                   >
                     Report an Issue
@@ -204,7 +237,7 @@ export const Footer: React.FC<FooterProps> = ({
               <span className="font-medium text-zinc-700">Zoya Voice Assistant — Official Website</span>
               <span aria-hidden="true" className="text-pink-300">·</span>
               <span>
-                Created by <strong className="text-zinc-800 font-semibold">Riyajul</strong>
+                Created &amp; operated by <strong className="text-zinc-800 font-semibold">{ZOYA_LEGAL_INFO.operatorName}</strong>
               </span>
             </div>
 

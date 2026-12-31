@@ -12,6 +12,8 @@ interface NavbarProps {
   onOpenLogin: () => void;
   onOpenAccount: () => void;
   onOpenPrivacy: () => void;
+  onOpenAbout: () => void;
+  onOpenContactPage: () => void;
   onOpenContact: () => void;
   authUser: AuthenticatedUser | null;
   authLoading?: boolean;
@@ -22,7 +24,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenLogin,
   onOpenAccount,
   onOpenPrivacy,
-  onOpenContact,
+  onOpenAbout,
+  onOpenContactPage,
   authUser,
   authLoading = false,
 }) => {
@@ -42,7 +45,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   });
 
   const navLinks = [
-    { label: 'Installation', href: '#installation' },
+    { label: 'Features', href: '#features' },
+    { label: 'Pricing', href: '#pricing' },
     { label: 'Download', href: '#download' },
     { label: 'FAQ', href: '#faq' },
   ];
@@ -63,7 +67,7 @@ export const Navbar: React.FC<NavbarProps> = ({
       setIsScrolled(scrollY > 12);
 
       const viewportOffset = scrollY + 160;
-      const sections = ['#hero', '#installation', '#download', '#faq'];
+      const sections = ['#hero', '#pricing', '#installation', '#download', '#features', '#faq'];
       let current = '#hero';
 
       for (const selector of sections) {
@@ -172,9 +176,9 @@ export const Navbar: React.FC<NavbarProps> = ({
           />
 
           {/* Desktop Navigation links + Google Login / Account */}
-          <div className="hidden md:flex items-center gap-2.5 lg:gap-3 shrink-0">
+          <div className="hidden md:flex items-center gap-1.5 lg:gap-3 shrink-0">
             <nav
-              className="flex items-center gap-1.5 lg:gap-2 text-sm font-medium text-zinc-600"
+              className="flex items-center gap-0.5 lg:gap-2 text-[13px] lg:text-sm font-medium text-zinc-600"
               aria-label="Main Navigation"
             >
               {navLinks.map((link) => {
@@ -188,7 +192,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                         e.preventDefault();
                         handleLinkClick(link.href);
                       }}
-                      className={`relative inline-flex items-center px-3 lg:px-3.5 py-2 min-h-[40px] rounded-xl transition-colors duration-200 whitespace-nowrap shrink-0 focus-visible:outline-pink-600 ${
+                      className={`relative inline-flex items-center px-2 lg:px-3.5 py-2 min-h-[40px] rounded-xl transition-colors duration-200 whitespace-nowrap shrink-0 focus-visible:outline-pink-600 ${
                         isActive
                           ? 'text-pink-600 font-semibold bg-pink-50/70'
                           : 'text-zinc-600 hover:text-pink-600 hover:bg-pink-50/40'
@@ -198,7 +202,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                       {isActive && (
                         <motion.span
                           layoutId={shouldReduceMotion ? undefined : 'navbar-active-indicator'}
-                          className="pointer-events-none absolute bottom-1 left-3.5 right-3.5 h-0.5 rounded-full bg-gradient-to-r from-pink-500 to-rose-500"
+                          className="pointer-events-none absolute bottom-1 left-2 right-2 lg:left-3.5 lg:right-3.5 h-0.5 rounded-full bg-gradient-to-r from-pink-500 to-rose-500"
                           transition={{
                             type: 'spring',
                             stiffness: 380,
@@ -210,6 +214,32 @@ export const Navbar: React.FC<NavbarProps> = ({
                   </MagneticWrapper>
                 );
               })}
+
+              <MagneticWrapper strength={0.18}>
+                <a
+                  href="/about"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    onOpenAbout();
+                  }}
+                  className="relative inline-flex items-center px-2 lg:px-3.5 py-2 min-h-[40px] rounded-xl transition-colors duration-200 whitespace-nowrap shrink-0 focus-visible:outline-pink-600 text-zinc-600 hover:text-pink-600 hover:bg-pink-50/40"
+                >
+                  <span>About</span>
+                </a>
+              </MagneticWrapper>
+
+              <MagneticWrapper strength={0.18}>
+                <a
+                  href="/contact"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    onOpenContactPage();
+                  }}
+                  className="relative inline-flex items-center px-2 lg:px-3.5 py-2 min-h-[40px] rounded-xl transition-colors duration-200 whitespace-nowrap shrink-0 focus-visible:outline-pink-600 text-zinc-600 hover:text-pink-600 hover:bg-pink-50/40"
+                >
+                  <span>Contact</span>
+                </a>
+              </MagneticWrapper>
             </nav>
 
             <span aria-hidden="true" className="h-5 w-px bg-pink-200/80" />
@@ -219,7 +249,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <button
                   type="button"
                   onClick={handleAuthAction}
-                  className="inline-flex items-center gap-2 pl-1.5 pr-3.5 py-1.5 min-h-[40px] rounded-xl bg-white/90 hover:bg-pink-50/90 border border-pink-200/85 hover:border-pink-300 shadow-xs text-sm font-semibold text-zinc-800 hover:text-pink-700 transition-all duration-200 whitespace-nowrap cursor-pointer focus-visible:outline-pink-600"
+                  className="inline-flex items-center gap-2 pl-1.5 pr-3 lg:pr-3.5 py-1.5 min-h-[40px] rounded-xl bg-white/90 hover:bg-pink-50/90 border border-pink-200/85 hover:border-pink-300 shadow-xs text-[13px] lg:text-sm font-semibold text-zinc-800 hover:text-pink-700 transition-all duration-200 whitespace-nowrap cursor-pointer focus-visible:outline-pink-600"
                   aria-label="Open Zoya Voice Assistant Account Dashboard"
                 >
                   <span className="w-7 h-7 rounded-lg overflow-hidden bg-gradient-to-br from-pink-500 to-rose-500 flex items-center justify-center text-xs font-bold text-white shrink-0">
@@ -235,14 +265,14 @@ export const Navbar: React.FC<NavbarProps> = ({
                       userInitial
                     )}
                   </span>
-                  <span className="max-w-[110px] truncate">{userFirstName}</span>
+                  <span className="max-w-[90px] lg:max-w-[110px] truncate">{userFirstName}</span>
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={handleAuthAction}
                   disabled={authLoading}
-                  className="inline-flex items-center gap-2 px-3.5 py-2 min-h-[40px] rounded-xl bg-white/90 hover:bg-white border border-pink-200/85 hover:border-pink-300/90 shadow-xs hover:shadow-[0_6px_18px_-6px_rgba(219,39,119,0.2)] text-sm font-semibold text-zinc-800 hover:text-pink-700 transition-all duration-200 whitespace-nowrap cursor-pointer disabled:opacity-60 focus-visible:outline-pink-600"
+                  className="inline-flex items-center gap-1.5 lg:gap-2 px-2.5 lg:px-3.5 py-2 min-h-[40px] rounded-xl bg-white/90 hover:bg-white border border-pink-200/85 hover:border-pink-300/90 shadow-xs hover:shadow-[0_6px_18px_-6px_rgba(219,39,119,0.2)] text-[13px] lg:text-sm font-semibold text-zinc-800 hover:text-pink-700 transition-all duration-200 whitespace-nowrap cursor-pointer disabled:opacity-60 focus-visible:outline-pink-600"
                 >
                   <GoogleIcon className="w-4 h-4 shrink-0" />
                   <span>Login</span>
@@ -320,6 +350,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               <nav className="flex-1 px-4 py-4 space-y-1 overflow-y-auto" aria-label="Mobile Navigation Links">
                 {[
                   { label: 'Home', href: '#hero' },
+                  { label: 'Lifetime License (₹299)', href: '#pricing' },
                   { label: 'Installation Guide', href: '#installation' },
                   { label: 'Download APK', href: '#download' },
                   { label: 'Features', href: '#features' },
@@ -349,7 +380,21 @@ export const Navbar: React.FC<NavbarProps> = ({
 
                 <div className="my-1.5 border-t border-pink-100/90" aria-hidden="true" />
 
-                {/* 6. Privacy Policy — Opens dedicated /privacy page (/ploecy preserved as alias) */}
+                {/* 6. About Us — Opens dedicated /about page */}
+                <a
+                  href="/about"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setMobileMenuOpen(false);
+                    onOpenAbout();
+                  }}
+                  className="flex items-center justify-between px-3.5 py-2.5 min-h-[44px] rounded-xl text-sm font-medium text-zinc-800 hover:bg-pink-50/90 hover:text-pink-600 transition-colors"
+                >
+                  <span>About Us</span>
+                  <ChevronRight className="w-4 h-4 text-pink-400 shrink-0" aria-hidden="true" />
+                </a>
+
+                {/* 7. Privacy Policy — Opens dedicated /privacy page (/ploecy preserved as alias) */}
                 <a
                   href="/privacy"
                   onClick={(e) => {
@@ -363,18 +408,19 @@ export const Navbar: React.FC<NavbarProps> = ({
                   <ChevronRight className="w-4 h-4 text-pink-400 shrink-0" aria-hidden="true" />
                 </a>
 
-                {/* 7. Contact Creator — Opens Contact Creator popup */}
-                <button
-                  type="button"
-                  onClick={() => {
+                {/* 8. Contact Us — Opens dedicated /contact page */}
+                <a
+                  href="/contact"
+                  onClick={(e) => {
+                    e.preventDefault();
                     setMobileMenuOpen(false);
-                    onOpenContact();
+                    onOpenContactPage();
                   }}
-                  className="w-full flex items-center justify-between px-3.5 py-2.5 min-h-[44px] rounded-xl text-sm font-medium text-zinc-800 hover:bg-pink-50/90 hover:text-pink-600 transition-colors cursor-pointer text-left"
+                  className="flex items-center justify-between px-3.5 py-2.5 min-h-[44px] rounded-xl text-sm font-medium text-zinc-800 hover:bg-pink-50/90 hover:text-pink-600 transition-colors"
                 >
-                  <span>Contact Creator</span>
+                  <span>Contact Us</span>
                   <ChevronRight className="w-4 h-4 text-pink-400 shrink-0" aria-hidden="true" />
-                </button>
+                </a>
 
                 {/* 8. Report an Issue */}
                 <a

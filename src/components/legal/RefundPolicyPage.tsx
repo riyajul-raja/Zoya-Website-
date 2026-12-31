@@ -24,10 +24,11 @@ export const RefundPolicyPage: React.FC<RefundPolicyPageProps> = ({
     >
       <p className="mt-5 text-sm text-zinc-700 leading-relaxed">
         This policy explains how cancellations, duplicate or failed payments, and refund requests
-        are handled for <strong>{ZOYA_LEGAL_INFO.brandName}</strong> Lifetime Licenses operated by{' '}
-        <strong>{ZOYA_LEGAL_INFO.operatorName}</strong>. Automated online checkout is not currently
-        enabled on this website; Lifetime Licenses are issued directly by the administrator after
-        verification.
+        are handled for <strong>{ZOYA_LEGAL_INFO.brandName}</strong> Lifetime Licenses (
+        <strong>{ZOYA_LEGAL_INFO.license.priceDisplay}</strong>, one-time payment, no recurring
+        subscription) operated by <strong>{ZOYA_LEGAL_INFO.operatorName}</strong>. Automated online
+        checkout is not currently enabled on this website; Lifetime Licenses are issued directly by
+        the administrator after verification.
       </p>
 
       <div className="mt-6 space-y-4 sm:space-y-5 text-sm text-zinc-700 leading-relaxed">
@@ -80,7 +81,7 @@ export const RefundPolicyPage: React.FC<RefundPolicyPageProps> = ({
             <li>Change of mind after a license key has been delivered or activated.</li>
             <li>
               Device incompatibility or missing prerequisites that were disclosed before purchase
-              (such as requiring Android 8.0+ or your own Google Gemini API key).
+              (such as requiring Android 7.0 (API 24)+ or your own Google Gemini API key).
             </li>
             <li>
               Disruptions or billing changes caused by third-party services such as Google Gemini

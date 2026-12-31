@@ -24,8 +24,9 @@ export const DigitalDeliveryPage: React.FC<DigitalDeliveryPageProps> = ({
     >
       <p className="mt-5 text-sm text-zinc-700 leading-relaxed">
         <strong>{ZOYA_LEGAL_INFO.brandName}</strong> provides digital software only—an Android APK
-        and a digital Lifetime License key. No physical package, media disc, or courier shipment is
-        sent.
+        and a digital <strong>{ZOYA_LEGAL_INFO.license.name}</strong> (
+        <strong>{ZOYA_LEGAL_INFO.license.priceDisplay}</strong>, one-time payment, no recurring
+        subscription). No physical package, media disc, or courier shipment is sent.
       </p>
 
       <div className="mt-6 space-y-4 sm:space-y-5 text-sm text-zinc-700 leading-relaxed">
@@ -76,7 +77,7 @@ export const DigitalDeliveryPage: React.FC<DigitalDeliveryPageProps> = ({
             3. Activation on Your Android Device
           </h2>
           <ul className="list-disc pl-5 space-y-1.5">
-            <li>Install the official APK on a supported Android phone (Android 8.0 or newer).</li>
+            <li>Install the official APK on a supported Android phone (Android 7.0 / API 24 or newer).</li>
             <li>
               Enter your license key inside the app to activate it via{' '}
               <code className="font-mono text-zinc-800">/api/licenses/activate</code>.
@@ -88,6 +89,11 @@ export const DigitalDeliveryPage: React.FC<DigitalDeliveryPageProps> = ({
             <li>
               An internet connection is required for initial activation, reactivation after
               unlinking, and periodic verification.
+            </li>
+            <li>
+              <strong>Google Gemini API key:</strong> To use AI voice features after activation,
+              you must provide your own Google Gemini API key inside the Android app. The key is
+              not included with the Lifetime License and stays on your device.
             </li>
           </ul>
         </section>

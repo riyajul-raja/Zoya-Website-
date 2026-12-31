@@ -90,7 +90,7 @@ export const TermsModal: React.FC<TermsModalProps> = ({ isOpen, onClose, onOpenF
               <span>3. Contact &amp; Support</span>
             </h4>
             <p>
-              For account or license support, contact the Zoya AI creator at{' '}
+              For account or license support, contact MD Riyajul Ansari at{' '}
               <a
                 href="mailto:riyajulansari113b@gmail.com"
                 className="text-pink-600 hover:underline font-medium"

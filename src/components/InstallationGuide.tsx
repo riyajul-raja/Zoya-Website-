@@ -9,14 +9,21 @@ import {
 } from 'motion/react';
 import { ZoyaLogo } from './ZoyaLogo';
 import {
+  DEFAULT_APK_CONFIG,
   SETUP_VIDEO_URL,
   resolveSetupVideoEmbedUrl,
 } from '../config/apkConfig';
 
+interface InstallationGuideProps {
+  minAndroidVersion?: string;
+}
+
 const CUBIC_EASE = [0.16, 1, 0.3, 1] as const;
 const headingWords = ['Download', '&', 'Install', '—', 'Android'];
 
-export const InstallationGuide: React.FC = () => {
+export const InstallationGuide: React.FC<InstallationGuideProps> = ({
+  minAndroidVersion = DEFAULT_APK_CONFIG.minAndroidVersion,
+}) => {
   const sectionRef = useRef<HTMLElement>(null);
   const shouldReduceMotion = useReducedMotion();
   const embedUrl = resolveSetupVideoEmbedUrl(SETUP_VIDEO_URL);
@@ -79,7 +86,7 @@ export const InstallationGuide: React.FC = () => {
       ref={sectionRef}
       id="installation"
       aria-label="Installation Instructions"
-      className="relative section-py overflow-hidden"
+      className="relative section-py scroll-mt-20 overflow-hidden"
     >
       {/* Dynamic Section Atmospheric Blending */}
       <div
@@ -168,7 +175,7 @@ export const InstallationGuide: React.FC = () => {
                     </span>
                   </div>
                   <span className="px-2.5 py-1 rounded-lg bg-white/80 border border-pink-200/70 text-[11px] font-mono font-medium text-pink-700">
-                    Android 8.0+
+                    {minAndroidVersion}
                   </span>
                 </div>
 

@@ -285,7 +285,7 @@ export const Hero: React.FC<HeroProps> = ({
               ease: CUBIC_EASE,
             }}
           >
-            <span className="font-medium text-zinc-700">{latestRelease?.minAndroidVersion || 'Android 8.0+'}</span>
+            <span className="font-medium text-zinc-700">{latestRelease?.minAndroidVersion || 'Android 7.0 (API 24)+'}</span>
             <span aria-hidden="true" className="text-pink-300">·</span>
             <span>
               {isAvailable && latestRelease?.versionName
@@ -293,7 +293,18 @@ export const Hero: React.FC<HeroProps> = ({
                 : 'Standalone Android APK'}
             </span>
             <span aria-hidden="true" className="text-pink-300">·</span>
-            <span>Direct Installation</span>
+            <a
+              href="#pricing"
+              onClick={(e) => {
+                e.preventDefault();
+                document.querySelector('#pricing')?.scrollIntoView({ behavior: 'smooth' });
+              }}
+              className="font-medium text-pink-700 hover:underline"
+            >
+              Lifetime License ₹299 INR
+            </a>
+            <span aria-hidden="true" className="text-pink-300">·</span>
+            <span>One-time Payment</span>
           </motion.div>
         </motion.div>
       </motion.div>

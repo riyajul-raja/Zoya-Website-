@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import { X, Mail, MessageCircle, PhoneCall } from 'lucide-react';
 import { ZoyaLogo } from './ZoyaLogo';
+import { ZOYA_LEGAL_INFO } from '../config/legalConfig';
 
 interface ContactModalProps {
   isOpen: boolean;
@@ -8,10 +9,10 @@ interface ContactModalProps {
 }
 
 export const ContactModal: React.FC<ContactModalProps> = ({ isOpen, onClose }) => {
-  const email = 'riyajulansari113b@gmail.com';
-  const phoneDisplay = '8825316434';
-  const whatsappLink = 'https://wa.me/918825316434';
-  const phoneLink = 'tel:+918825316434';
+  const email = ZOYA_LEGAL_INFO.email;
+  const phoneDisplay = ZOYA_LEGAL_INFO.phoneDisplay;
+  const whatsappLink = ZOYA_LEGAL_INFO.whatsappHref;
+  const phoneLink = ZOYA_LEGAL_INFO.phoneHref;
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -53,10 +54,10 @@ export const ContactModal: React.FC<ContactModalProps> = ({ isOpen, onClose }) =
             <ZoyaLogo size="xs" showText={false} />
             <div className="min-w-0">
               <h3 id="contact-modal-title" className="text-base sm:text-lg font-bold text-zinc-900 truncate">
-                Contact Creator
+                Contact Us
               </h3>
               <p className="text-[11px] sm:text-xs text-zinc-500">
-                Direct support from Riyajul
+                Direct support from {ZOYA_LEGAL_INFO.operatorName}
               </p>
             </div>
           </div>

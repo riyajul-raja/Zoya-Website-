@@ -24,6 +24,8 @@ export interface ApkReleaseConfig {
   releaseDate?: string;
   /** Minimum confirmed Android operating system requirement */
   minAndroidVersion: string;
+  /** Minimum confirmed Android API level from published APK manifest */
+  minSdkVersion?: number;
   /** Target device architecture */
   targetArchitecture?: string;
   /** Optional verified SHA-256 integrity checksum */
@@ -37,7 +39,7 @@ export interface ApkReleaseConfig {
 /**
  * Production APK Release Configuration
  * 
- * In this production baseline, Zoya is actively being developed by Riyajul.
+ * In this production baseline, Zoya is actively being developed by MD Riyajul Ansari.
  * Because no official public APK binary has been published to a permanent host yet,
  * downloadUrl is set to empty and status defaults to 'coming_soon'.
  * 
@@ -54,7 +56,8 @@ export const DEFAULT_APK_CONFIG: ApkReleaseConfig = {
   version: import.meta.env.VITE_ZOYA_APK_VERSION || undefined,
   fileSize: import.meta.env.VITE_ZOYA_APK_SIZE || undefined,
   releaseDate: import.meta.env.VITE_ZOYA_APK_DATE || undefined,
-  minAndroidVersion: 'Android 8.0 (Oreo)+',
+  minAndroidVersion: 'Android 7.0 (API 24)+',
+  minSdkVersion: 24,
   targetArchitecture: 'ARM64 / Universal',
   projectRepositoryUrl: 'https://github.com/riyajul-ansari',
   changelog: [

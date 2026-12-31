@@ -7,6 +7,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { Loader2 } from 'lucide-react';
 import { Navbar } from './components/Navbar';
 import { Hero } from './components/Hero';
+import { LifetimeLicenseCard } from './components/LifetimeLicenseCard';
 import { ApkDownload } from './components/ApkDownload';
 import { FeatureGrid } from './components/FeatureGrid';
 import { InstallationGuide } from './components/InstallationGuide';
@@ -17,6 +18,8 @@ import { PrivacyPolicyPage } from './components/PrivacyPolicyPage';
 import { TermsConditionsPage } from './components/legal/TermsConditionsPage';
 import { RefundPolicyPage } from './components/legal/RefundPolicyPage';
 import { DigitalDeliveryPage } from './components/legal/DigitalDeliveryPage';
+import { AboutPage } from './components/legal/AboutPage';
+import { ContactPage } from './components/legal/ContactPage';
 import { TermsModal } from './components/TermsModal';
 import { ContactModal } from './components/ContactModal';
 import { LoginModal, mapAuthErrorCode } from './components/LoginModal';
@@ -24,18 +27,20 @@ import { AccountDashboard } from './components/AccountDashboard';
 import { AdminPortalModal } from './components/admin/AdminPortalModal';
 import { ReleaseMetadata } from '../server/storage';
 import { DEFAULT_APK_CONFIG } from './config/apkConfig';
-import { ZOYA_LEGAL_INFO, type LegalRouteKey } from './config/legalConfig';
+import { ZOYA_LEGAL_INFO, type SiteInfoRouteKey } from './config/legalConfig';
 import type { AuthenticatedUser } from './types/account';
 
-type AppView = 'home' | 'account' | LegalRouteKey;
+type AppView = 'home' | 'account' | SiteInfoRouteKey;
 
 function isAccountPath(pathname: string): boolean {
   const clean = pathname.replace(/\/+$/, '') || '/';
   return clean === '/account' || clean === '/dashboard';
 }
 
-function resolveLegalRouteFromPath(pathname: string): LegalRouteKey | null {
+function resolveLegalRouteFromPath(pathname: string): SiteInfoRouteKey | null {
   const clean = pathname.replace(/\/+$/, '') || '/';
+  if (clean === ZOYA_LEGAL_INFO.routes.about) return 'about';
+  if (clean === ZOYA_LEGAL_INFO.routes.contact) return 'contact';
   if (clean === ZOYA_LEGAL_INFO.routes.privacy || clean === ZOYA_LEGAL_INFO.routes.privacyLegacy) {
     return 'privacy';
   }
@@ -48,6 +53,7 @@ function resolveLegalRouteFromPath(pathname: string): LegalRouteKey | null {
 export default function App() {
   const [latestRelease, setLatestRelease] = useState<ReleaseMetadata | null>(null);
   const [loadingRelease, setLoadingRelease] = useState(true);
+  const [releaseError, setReleaseError] = useState<string | null>(null);
   const [termsOpen, setTermsOpen] = useState(false);
   const [contactOpen, setContactOpen] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
@@ -65,26 +71,42 @@ export default function App() {
     return 'home';
   });
 
-  // Fetch real latest published release from backend
+  // Fetch real latest published release from backend with honest error state
   const fetchLatestRelease = useCallback(async () => {
     setLoadingRelease(true);
+    setReleaseError(null);
     try {
-      const res = await fetch('/api/releases/latest');
+      const res = await fetch('/api/releases/latest', {
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+      });
       const text = await res.text();
-      let data: any = {};
-      try {
-        data = text ? JSON.parse(text) : {};
-      } catch {
-        // Fallback
+      if (!res.ok) {
+        setLatestRelease(null);
+        setReleaseError(`The release server returned an error (HTTP ${res.status}). Please try again.`);
+        return;
       }
-      if (res.ok && data.published && data.release) {
+
+      let data: { published?: boolean; release?: ReleaseMetadata | null } | null = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        setLatestRelease(null);
+        setReleaseError('Could not read release information from the server. Please try again.');
+        return;
+      }
+
+      if (data && data.published && data.release) {
         setLatestRelease(data.release);
+        setReleaseError(null);
       } else {
         setLatestRelease(null);
+        setReleaseError(null);
       }
     } catch (err) {
       console.warn('Could not query releases backend:', err);
       setLatestRelease(null);
+      setReleaseError('Could not reach the release server. Please check your connection and try again.');
     } finally {
       setLoadingRelease(false);
     }
@@ -158,7 +180,7 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
-  const navigateToLegal = useCallback((route: LegalRouteKey, replaceHistory = false) => {
+  const navigateToLegal = useCallback((route: SiteInfoRouteKey, replaceHistory = false) => {
     setActiveView(route);
     setLoginOpen(false);
     if (typeof window !== 'undefined') {
@@ -363,7 +385,21 @@ export default function App() {
       {/* Lightweight Living Particle & Flowing-Light Background */}
       <LivingBackground />
 
-      {activeView === 'privacy' ? (
+      {activeView === 'about' ? (
+        <AboutPage
+          onBackHome={() => navigateToHome(false)}
+          onOpenAdmin={() => setAdminOpen(true)}
+          onNavigateLegal={(route) => navigateToLegal(route, false)}
+          onOpenContact={() => setContactOpen(true)}
+        />
+      ) : activeView === 'contact' ? (
+        <ContactPage
+          onBackHome={() => navigateToHome(false)}
+          onOpenAdmin={() => setAdminOpen(true)}
+          onNavigateLegal={(route) => navigateToLegal(route, false)}
+          onOpenContact={() => setContactOpen(true)}
+        />
+      ) : activeView === 'privacy' ? (
         <PrivacyPolicyPage
           onBackHome={() => navigateToHome(false)}
           onOpenAdmin={() => setAdminOpen(true)}
@@ -419,6 +455,8 @@ export default function App() {
             }}
             onOpenAccount={() => navigateToAccount(false)}
             onOpenPrivacy={() => navigateToPrivacy(false)}
+            onOpenAbout={() => navigateToLegal('about', false)}
+            onOpenContactPage={() => navigateToLegal('contact', false)}
             onOpenContact={() => setContactOpen(true)}
             authUser={authUser}
             authLoading={authLoading}
@@ -434,13 +472,22 @@ export default function App() {
               onDownloadClick={scrollToDownload}
             />
 
-            {/* Section 1 — Simple Setup */}
-            <InstallationGuide />
+            {/* Standalone Zoya Lifetime License Pricing Card (separate from Download section) */}
+            <LifetimeLicenseCard
+              onNavigateLegal={(route) => navigateToLegal(route, false)}
+            />
 
-            {/* Official Android Release / APK Download Area */}
+            {/* Section 1 — Simple Setup */}
+            <InstallationGuide
+              minAndroidVersion={latestRelease?.minAndroidVersion || DEFAULT_APK_CONFIG.minAndroidVersion}
+            />
+
+            {/* Official Android Release / APK Download Area (APK-only information) */}
             <ApkDownload
               latestRelease={latestRelease}
               loading={loadingRelease}
+              error={releaseError}
+              onRetry={fetchLatestRelease}
               onOpenAdmin={() => setAdminOpen(true)}
             />
 
@@ -448,7 +495,17 @@ export default function App() {
             <FeatureGrid />
 
             {/* Frequently Asked Questions */}
-            <Faq apkConfig={DEFAULT_APK_CONFIG} />
+            <Faq
+              apkConfig={
+                latestRelease?.minAndroidVersion
+                  ? {
+                      ...DEFAULT_APK_CONFIG,
+                      minAndroidVersion: latestRelease.minAndroidVersion,
+                      minSdkVersion: latestRelease.minSdkVersion ?? DEFAULT_APK_CONFIG.minSdkVersion,
+                    }
+                  : DEFAULT_APK_CONFIG
+              }
+            />
           </main>
 
           {/* Footer with Creator Credit and Admin Link */}
