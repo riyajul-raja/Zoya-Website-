@@ -28,6 +28,12 @@ import type {
   UserLicenseSummary,
   AccountDashboardPayload,
 } from '../types/account';
+import {
+  extractVerifiedOrderIdFromSearch,
+  mapVerifiedOrderToUiState,
+  verifyCashfreeOrderWithBackend,
+  type MappedPaymentUiState,
+} from '../utils/cashfreeCheckout';
 
 interface AccountDashboardProps {
   user: AuthenticatedUser;
@@ -261,6 +267,13 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const unlinkInFlightRef = useRef(false);
 
+  const [paymentOrderId, setPaymentOrderId] = useState<string | null>(() =>
+    typeof window !== 'undefined' ? extractVerifiedOrderIdFromSearch(window.location.search) : null
+  );
+  const [verifyingPayment, setVerifyingPayment] = useState(false);
+  const [paymentReturnState, setPaymentReturnState] = useState<MappedPaymentUiState | null>(null);
+  const verifiedOrderAttemptRef = useRef<string | null>(null);
+
   const shouldReduceMotion = useReducedMotion();
 
   useEffect(() => {
@@ -318,6 +331,86 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
   useEffect(() => {
     fetchDashboard(false);
   }, [fetchDashboard]);
+
+  const stripOrderIdParam = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (!params.has('order_id')) return;
+    params.delete('order_id');
+    const query = params.toString();
+    const cleanUrl = `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`;
+    window.history.replaceState(window.history.state, '', cleanUrl);
+  }, []);
+
+  const verifyReturnedOrder = useCallback(
+    async (orderId: string) => {
+      setVerifyingPayment(true);
+      try {
+        const result = await verifyCashfreeOrderWithBackend(orderId);
+        if (!result.ok) {
+          if (result.status === 401) {
+            onSessionExpired();
+            return;
+          }
+          if (
+            result.code === 'DUPLICATE_PAYMENT' ||
+            result.code === 'LICENSE_ALREADY_PURCHASED'
+          ) {
+            setPaymentReturnState({
+              kind: 'already_owned',
+              title: 'Already Purchased',
+              message:
+                'Your Google account already has a fulfilled Zoya Lifetime License. It is shown below.',
+              terminal: true,
+            });
+            stripOrderIdParam();
+            setPaymentOrderId(null);
+            await fetchDashboard(true);
+            return;
+          }
+          if (result.order) {
+            const mapped = mapVerifiedOrderToUiState(result.order);
+            setPaymentReturnState(mapped);
+            if (mapped.terminal) {
+              stripOrderIdParam();
+              setPaymentOrderId(null);
+            }
+            if (mapped.kind === 'success' || mapped.kind === 'already_owned') {
+              await fetchDashboard(true);
+            }
+            return;
+          }
+          setPaymentReturnState({
+            kind: 'pending',
+            title: 'Payment Verification Pending',
+            message: result.error,
+            terminal: false,
+          });
+          return;
+        }
+
+        const mapped = mapVerifiedOrderToUiState(result.order);
+        setPaymentReturnState(mapped);
+        if (mapped.terminal) {
+          stripOrderIdParam();
+          setPaymentOrderId(null);
+        }
+        if (mapped.kind === 'success' || mapped.kind === 'already_owned') {
+          await fetchDashboard(true);
+        }
+      } finally {
+        setVerifyingPayment(false);
+      }
+    },
+    [fetchDashboard, onSessionExpired, stripOrderIdParam]
+  );
+
+  useEffect(() => {
+    if (!paymentOrderId) return;
+    if (verifiedOrderAttemptRef.current === paymentOrderId) return;
+    verifiedOrderAttemptRef.current = paymentOrderId;
+    void verifyReturnedOrder(paymentOrderId);
+  }, [paymentOrderId, verifyReturnedOrder]);
 
   const authoritativeLastUserUnboundAt = resolveAuthoritativeUserUnboundAt(
     licenseSummary?.license
@@ -635,6 +728,54 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
               >
                 Retry
               </button>
+            </div>
+          )}
+
+          {(verifyingPayment || paymentReturnState) && (
+            <div
+              role={paymentReturnState?.kind === 'error' ? 'alert' : 'status'}
+              className={`rounded-2xl border p-4 flex flex-col sm:flex-row sm:items-center gap-3 text-sm ${
+                verifyingPayment || paymentReturnState?.kind === 'pending'
+                  ? 'bg-amber-50/95 border-amber-200 text-amber-900'
+                  : paymentReturnState?.kind === 'success' ||
+                      paymentReturnState?.kind === 'already_owned'
+                    ? 'bg-emerald-50/95 border-emerald-200 text-emerald-900'
+                    : 'bg-rose-50/95 border-rose-200 text-rose-900'
+              }`}
+            >
+              <div className="flex items-start gap-3 flex-1 min-w-0">
+                {verifyingPayment ? (
+                  <Loader2 className="w-5 h-5 text-amber-600 animate-spin shrink-0 mt-0.5" aria-hidden="true" />
+                ) : paymentReturnState?.kind === 'success' ||
+                  paymentReturnState?.kind === 'already_owned' ? (
+                  <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
+                ) : paymentReturnState?.kind === 'pending' ? (
+                  <Clock className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+                ) : (
+                  <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+                )}
+                <div className="min-w-0">
+                  <p className="font-semibold">
+                    {verifyingPayment
+                      ? 'Verifying Your Payment...'
+                      : paymentReturnState?.title}
+                  </p>
+                  <p className="text-xs mt-0.5 break-words">
+                    {verifyingPayment
+                      ? 'Confirming your ₹299 Sandbox payment directly with the Zoya server. Please wait.'
+                      : paymentReturnState?.message}
+                  </p>
+                </div>
+              </div>
+              {!verifyingPayment && paymentReturnState?.kind === 'pending' && paymentOrderId && (
+                <button
+                  type="button"
+                  onClick={() => void verifyReturnedOrder(paymentOrderId)}
+                  className="px-3.5 py-2 min-h-[44px] sm:min-h-[38px] rounded-xl text-xs font-semibold bg-white text-amber-900 border border-amber-300 hover:bg-amber-100/60 transition-colors cursor-pointer shrink-0 self-start sm:self-auto"
+                >
+                  Check Status
+                </button>
+              )}
             </div>
           )}
 

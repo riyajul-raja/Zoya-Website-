@@ -475,6 +475,14 @@ export default function App() {
             {/* Standalone Zoya Lifetime License Pricing Card (separate from Download section) */}
             <LifetimeLicenseCard
               onNavigateLegal={(route) => navigateToLegal(route, false)}
+              authUser={authUser}
+              authLoading={authLoading}
+              onRequireLogin={(message) => {
+                setLoginError(message || 'Please sign in with Google to continue.');
+                setLoginOpen(true);
+              }}
+              onSessionExpired={handleSessionExpired}
+              onOpenAccount={() => navigateToAccount(false)}
             />
 
             {/* Section 1 — Simple Setup */}

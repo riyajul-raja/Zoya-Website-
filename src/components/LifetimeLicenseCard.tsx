@@ -1,22 +1,60 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   motion,
   useReducedMotion,
   useScroll,
   useTransform,
 } from 'motion/react';
+import { Loader2 } from 'lucide-react';
 import { MagneticWrapper } from './LivingBackground';
 import type { SiteInfoRouteKey } from '../config/legalConfig';
+import type { AuthenticatedUser } from '../types/account';
+import {
+  createCashfreeSandboxOrder,
+  fetchAccountLicenseOwnership,
+  launchCashfreeSandboxCheckout,
+  mapVerifiedOrderToUiState,
+  normalizeIndianMobileInput,
+  verifyCashfreeOrderWithBackend,
+  type MappedPaymentUiState,
+} from '../utils/cashfreeCheckout';
 
 interface LifetimeLicenseCardProps {
   onNavigateLegal?: (route: SiteInfoRouteKey) => void;
+  authUser?: AuthenticatedUser | null;
+  authLoading?: boolean;
+  onRequireLogin?: (message?: string) => void;
+  onSessionExpired?: () => void;
+  onOpenAccount?: () => void;
 }
+
+type CheckoutPhase =
+  | 'idle'
+  | 'creating_order'
+  | 'checkout_open'
+  | 'verifying';
 
 const CUBIC_EASE = [0.16, 1, 0.3, 1] as const;
 
-export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = () => {
+export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = ({
+  authUser = null,
+  authLoading = false,
+  onRequireLogin,
+  onSessionExpired,
+  onOpenAccount,
+}) => {
   const sectionRef = useRef<HTMLElement>(null);
+  const phoneInputRef = useRef<HTMLInputElement>(null);
+  const inFlightRef = useRef(false);
   const shouldReduceMotion = useReducedMotion();
+
+  const [showPhoneInput, setShowPhoneInput] = useState(false);
+  const [customerPhone, setCustomerPhone] = useState('');
+  const [phoneError, setPhoneError] = useState<string | null>(null);
+  const [phase, setPhase] = useState<CheckoutPhase>('idle');
+  const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
+  const [paymentState, setPaymentState] = useState<MappedPaymentUiState | null>(null);
+  const [ownershipState, setOwnershipState] = useState<'none' | 'checking' | 'owned'>('none');
 
   const { scrollYProgress } = useScroll({
     target: sectionRef,
@@ -25,6 +63,260 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = () => {
   const storyY = useTransform(scrollYProgress, [0, 0.5, 1], [18, 0, -18]);
   const storyScale = useTransform(scrollYProgress, [0, 0.2, 0.82, 1], [0.985, 1, 1, 0.985]);
   const storyOpacity = useTransform(scrollYProgress, [0, 0.14, 0.86, 1], [0.82, 1, 1, 0.84]);
+
+  useEffect(() => {
+    if (showPhoneInput && phoneInputRef.current) {
+      phoneInputRef.current.focus();
+    }
+  }, [showPhoneInput]);
+
+  useEffect(() => {
+    if (!authUser) {
+      setShowPhoneInput(false);
+      setCustomerPhone('');
+      setPhoneError(null);
+      setActiveOrderId(null);
+      setPaymentState(null);
+      setPhase('idle');
+      setOwnershipState('none');
+      return;
+    }
+
+    let cancelled = false;
+    setOwnershipState('checking');
+    setShowPhoneInput(false);
+    setPhoneError(null);
+
+    fetchAccountLicenseOwnership().then((result) => {
+      if (cancelled) return;
+      if (!result.ok) {
+        if (result.status === 401) {
+          setOwnershipState('none');
+          onSessionExpired?.();
+          return;
+        }
+        // Fail open to 'none' in UI only; backend strictly enforces duplicate-purchase prevention on order creation.
+        setOwnershipState('none');
+        return;
+      }
+
+      if (result.ownsValidLifetimeLicense) {
+        setOwnershipState('owned');
+        setShowPhoneInput(false);
+        setCustomerPhone('');
+        setPhoneError(null);
+        setActiveOrderId(null);
+        setPaymentState(null);
+      } else {
+        setOwnershipState('none');
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authUser?.id, onSessionExpired]);
+
+  const verifyOrderStatus = async (
+    orderId: string,
+    options?: { checkoutClosedWithError?: boolean }
+  ) => {
+    setPhase('verifying');
+    try {
+      const result = await verifyCashfreeOrderWithBackend(orderId);
+      if (!result.ok) {
+        if (result.status === 401) {
+          setPaymentState(null);
+          onSessionExpired?.();
+          return;
+        }
+        if (
+          result.code === 'DUPLICATE_PAYMENT' ||
+          result.code === 'LICENSE_ALREADY_PURCHASED'
+        ) {
+          setOwnershipState('owned');
+          setShowPhoneInput(false);
+          setCustomerPhone('');
+          setPhoneError(null);
+          setPaymentState(null);
+          setActiveOrderId(null);
+          return;
+        }
+        if (result.order) {
+          const mapped = mapVerifiedOrderToUiState(result.order, options);
+          if (mapped.kind === 'success' || mapped.kind === 'already_owned') {
+            setOwnershipState('owned');
+            setShowPhoneInput(false);
+            setCustomerPhone('');
+            setPaymentState(null);
+            setActiveOrderId(null);
+            return;
+          }
+          setPaymentState(mapped);
+          if (result.order.status !== 'PENDING') {
+            setActiveOrderId(null);
+          }
+          return;
+        }
+        setPaymentState({
+          kind: 'pending',
+          title: 'Verification Pending',
+          message: result.error,
+          terminal: false,
+        });
+        return;
+      }
+
+      const mapped = mapVerifiedOrderToUiState(result.order, options);
+      if (mapped.kind === 'success' || mapped.kind === 'already_owned') {
+        setOwnershipState('owned');
+        setShowPhoneInput(false);
+        setCustomerPhone('');
+        setPhoneError(null);
+        setPaymentState(null);
+        setActiveOrderId(null);
+        return;
+      }
+      setPaymentState(mapped);
+      if (mapped.terminal) {
+        setActiveOrderId(null);
+        setShowPhoneInput(false);
+      }
+    } finally {
+      setPhase('idle');
+    }
+  };
+
+  const handleCheckStatusClick = async () => {
+    if (!activeOrderId || inFlightRef.current || phase !== 'idle') return;
+    inFlightRef.current = true;
+    try {
+      await verifyOrderStatus(activeOrderId);
+    } finally {
+      inFlightRef.current = false;
+    }
+  };
+
+  const handlePaymentClick = async () => {
+    if (inFlightRef.current || phase !== 'idle' || authLoading || ownershipState === 'checking') {
+      return;
+    }
+
+    if (!authUser) {
+      onRequireLogin?.('Please sign in with Google to purchase your Zoya Lifetime License.');
+      return;
+    }
+
+    if (ownershipState === 'owned') {
+      onOpenAccount?.();
+      return;
+    }
+
+    if (paymentState?.kind === 'success' || paymentState?.kind === 'already_owned') {
+      onOpenAccount?.();
+      return;
+    }
+
+    if (!showPhoneInput) {
+      setShowPhoneInput(true);
+      setPhoneError(null);
+      setPaymentState(null);
+      return;
+    }
+
+    const normalizedPhone = normalizeIndianMobileInput(customerPhone);
+    if (!normalizedPhone) {
+      setPhoneError('Enter a valid 10-digit Indian mobile number.');
+      phoneInputRef.current?.focus();
+      return;
+    }
+
+    inFlightRef.current = true;
+    setPhoneError(null);
+    setPaymentState(null);
+    setPhase('creating_order');
+
+    try {
+      const orderResult = await createCashfreeSandboxOrder(normalizedPhone);
+      if (!orderResult.ok) {
+        if (orderResult.status === 401) {
+          onSessionExpired?.();
+          return;
+        }
+        if (orderResult.status === 409) {
+          setOwnershipState('owned');
+          setShowPhoneInput(false);
+          setCustomerPhone('');
+          setPhoneError(null);
+          setPaymentState(null);
+          setActiveOrderId(null);
+          return;
+        }
+        if (orderResult.code === 'INVALID_CUSTOMER_PHONE') {
+          setPhoneError(orderResult.error);
+          phoneInputRef.current?.focus();
+          return;
+        }
+        setPaymentState({
+          kind: 'error',
+          title: 'Checkout Unavailable',
+          message: orderResult.error,
+          terminal: true,
+        });
+        return;
+      }
+
+      const { orderId, paymentSessionId } = orderResult.order;
+      setActiveOrderId(orderId);
+      setPhase('checkout_open');
+
+      let checkoutResult;
+      try {
+        checkoutResult = await launchCashfreeSandboxCheckout(paymentSessionId || '');
+      } catch {
+        setActiveOrderId(null);
+        setPaymentState({
+          kind: 'error',
+          title: 'Unable to Load Checkout',
+          message: 'Cashfree Sandbox checkout could not be opened. Please retry in a moment.',
+          terminal: true,
+        });
+        return;
+      }
+
+      if (checkoutResult?.redirect) {
+        setPaymentState({
+          kind: 'pending',
+          title: 'Redirecting to Checkout',
+          message: 'Completing payment via Cashfree Sandbox. Your payment will be verified automatically on return.',
+          terminal: false,
+        });
+        return;
+      }
+
+      // Never trust browser checkout callbacks as payment proof — always verify server-side.
+      await verifyOrderStatus(orderId, {
+        checkoutClosedWithError: Boolean(checkoutResult?.error),
+      });
+    } finally {
+      inFlightRef.current = false;
+      setPhase('idle');
+    }
+  };
+
+  const isBusy = phase !== 'idle';
+  const isCheckingOwnership = Boolean(authUser) && ownershipState === 'checking';
+  const ownsValidLicense = Boolean(authUser) && ownershipState === 'owned';
+  const ctaLabel =
+    isCheckingOwnership
+      ? 'Checking License Status...'
+      : phase === 'creating_order'
+        ? 'Starting Sandbox Checkout...'
+        : phase === 'checkout_open'
+          ? 'Checkout Open...'
+          : phase === 'verifying'
+            ? 'Verifying Payment...'
+            : '🔒 Secure Payment · ₹299';
 
   return (
     <section
@@ -116,21 +408,140 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = () => {
                 </p>
               </div>
 
-              {/* 6. Bottom Pink Gradient Payment CTA (UI-only) */}
-              <div className="mt-6 w-full">
-                <MagneticWrapper className="w-full min-w-0">
-                  <button
-                    type="button"
-                    className="group relative w-full min-h-[50px] sm:min-h-[54px] px-5 py-3 sm:py-3.5 rounded-2xl overflow-hidden font-semibold text-fluid-cta tracking-tight text-white bg-gradient-to-r from-[#4a1942] via-pink-600 to-rose-500 hover:from-[#3d1437] hover:via-pink-500 hover:to-rose-400 border border-pink-300/40 shadow-[0_12px_30px_-8px_rgba(219,39,119,0.48),inset_0_1px_0_rgba(255,255,255,0.28)] hover:shadow-[0_16px_36px_-8px_rgba(236,72,153,0.58),inset_0_1px_0_rgba(255,255,255,0.38)] hover:-translate-y-0.5 active:translate-y-0 active:scale-[0.99] transition-all duration-200 flex items-center justify-center cursor-pointer text-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pink-600 tabular-nums"
-                  >
-                    <span
-                      aria-hidden="true"
-                      className="pointer-events-none absolute inset-x-0 top-0 h-1/2 bg-gradient-to-b from-white/20 to-transparent"
-                    />
-                    <span className="relative z-10">🔒 Secure Payment · ₹299</span>
-                  </button>
-                </MagneticWrapper>
-              </div>
+              {ownsValidLicense ? (
+                /* Verified Lifetime License Owned State — Purchase CTA & mobile input strictly hidden */
+                <div
+                  role="status"
+                  className="mt-6 w-full space-y-4"
+                >
+                  <div className="w-full rounded-2xl bg-[linear-gradient(135deg,rgba(236,253,245,0.92)_0%,rgba(253,242,248,0.88)_100%)] border border-emerald-300/75 px-4 py-3.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.9)]">
+                    <p className="text-sm sm:text-[15px] font-bold text-[#2d1238] leading-snug">
+                      ✓ Aapne Zoya Lifetime License pehle hi purchase kar liya hai.
+                    </p>
+                    <p className="mt-1.5 text-xs sm:text-[13px] text-[#4a1942]/85 leading-relaxed">
+                      Ab dobara payment karne ki zaroorat nahi hai. Apna license Account Dashboard mein dekhein.
+                    </p>
+                  </div>
+
+                  {onOpenAccount && (
+                    <MagneticWrapper className="w-full min-w-0">
+                      <button
+                        type="button"
+                        onClick={onOpenAccount}
+                        className="group relative w-full min-h-[50px] sm:min-h-[54px] px-5 py-3 sm:py-3.5 rounded-2xl overflow-hidden font-semibold text-fluid-cta tracking-tight text-white bg-gradient-to-r from-[#4a1942] via-pink-600 to-rose-500 hover:from-[#3d1437] hover:via-pink-500 hover:to-rose-400 border border-pink-300/40 shadow-[0_12px_30px_-8px_rgba(219,39,119,0.48),inset_0_1px_0_rgba(255,255,255,0.28)] hover:shadow-[0_16px_36px_-8px_rgba(236,72,153,0.58),inset_0_1px_0_rgba(255,255,255,0.38)] hover:-translate-y-0.5 active:translate-y-0 active:scale-[0.99] transition-all duration-200 flex items-center justify-center cursor-pointer text-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pink-600"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="pointer-events-none absolute inset-x-0 top-0 h-1/2 bg-gradient-to-b from-white/20 to-transparent"
+                        />
+                        <span className="relative z-10">Open Account Dashboard →</span>
+                      </button>
+                    </MagneticWrapper>
+                  )}
+                </div>
+              ) : (
+                <>
+                  {/* Progressive inline mobile input (only shown after signed-in click when missing) */}
+                  {showPhoneInput && authUser && (
+                    <div className="mt-4 w-full">
+                      <label
+                        htmlFor="cashfree-customer-phone"
+                        className="block text-xs font-semibold text-[#4a1942] mb-1.5"
+                      >
+                        Mobile number (required for Cashfree Sandbox checkout)
+                      </label>
+                      <input
+                        ref={phoneInputRef}
+                        id="cashfree-customer-phone"
+                        type="tel"
+                        inputMode="tel"
+                        autoComplete="tel-national"
+                        maxLength={15}
+                        value={customerPhone}
+                        onChange={(e) => {
+                          setCustomerPhone(e.target.value);
+                          if (phoneError) setPhoneError(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handlePaymentClick();
+                          }
+                        }}
+                        disabled={isBusy}
+                        placeholder="10-digit Indian mobile number"
+                        className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-white/85 border border-pink-300/70 text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-pink-500/40 focus:border-pink-500 disabled:opacity-60 tabular-nums"
+                      />
+                      {phoneError && (
+                        <p role="alert" className="mt-1.5 text-xs font-medium text-rose-700">
+                          {phoneError}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Compact inline payment verification / result feedback */}
+                  {paymentState && (
+                    <div
+                      role={paymentState.kind === 'error' ? 'alert' : 'status'}
+                      className={`mt-4 w-full rounded-xl px-3.5 py-2.5 text-xs sm:text-[13px] leading-relaxed border ${
+                        paymentState.kind === 'success' || paymentState.kind === 'already_owned'
+                          ? 'bg-emerald-50/90 border-emerald-200 text-emerald-900'
+                          : paymentState.kind === 'pending'
+                            ? 'bg-amber-50/90 border-amber-200 text-amber-900'
+                            : 'bg-rose-50/90 border-rose-200 text-rose-900'
+                      }`}
+                    >
+                      <p className="font-semibold">{paymentState.title}</p>
+                      <p className="mt-0.5">{paymentState.message}</p>
+                      <div className="mt-2 flex flex-wrap items-center gap-3">
+                        {paymentState.kind === 'pending' && activeOrderId && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCheckStatusClick()}
+                            disabled={isBusy}
+                            className="font-semibold text-[#4a1942] underline underline-offset-2 hover:text-pink-700 cursor-pointer disabled:opacity-50"
+                          >
+                            Check Status
+                          </button>
+                        )}
+                        {(paymentState.kind === 'success' || paymentState.kind === 'already_owned') &&
+                          onOpenAccount && (
+                            <button
+                              type="button"
+                              onClick={onOpenAccount}
+                              className="font-semibold text-emerald-800 underline underline-offset-2 hover:text-emerald-950 cursor-pointer"
+                            >
+                              Open Account Dashboard →
+                            </button>
+                          )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 6. Bottom Pink Gradient Payment CTA */}
+                  <div className="mt-6 w-full">
+                    <MagneticWrapper className="w-full min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => void handlePaymentClick()}
+                        disabled={isBusy || authLoading || isCheckingOwnership}
+                        aria-busy={isBusy || isCheckingOwnership}
+                        className="group relative w-full min-h-[50px] sm:min-h-[54px] px-5 py-3 sm:py-3.5 rounded-2xl overflow-hidden font-semibold text-fluid-cta tracking-tight text-white bg-gradient-to-r from-[#4a1942] via-pink-600 to-rose-500 hover:from-[#3d1437] hover:via-pink-500 hover:to-rose-400 border border-pink-300/40 shadow-[0_12px_30px_-8px_rgba(219,39,119,0.48),inset_0_1px_0_rgba(255,255,255,0.28)] hover:shadow-[0_16px_36px_-8px_rgba(236,72,153,0.58),inset_0_1px_0_rgba(255,255,255,0.38)] hover:-translate-y-0.5 active:translate-y-0 active:scale-[0.99] transition-all duration-200 flex items-center justify-center gap-2 cursor-pointer text-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pink-600 tabular-nums disabled:opacity-70 disabled:cursor-wait disabled:hover:translate-y-0"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="pointer-events-none absolute inset-x-0 top-0 h-1/2 bg-gradient-to-b from-white/20 to-transparent"
+                        />
+                        {(isBusy || isCheckingOwnership) && (
+                          <Loader2 className="relative z-10 w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+                        )}
+                        <span className="relative z-10">{ctaLabel}</span>
+                      </button>
+                    </MagneticWrapper>
+                  </div>
+                </>
+              )}
             </div>
           </div>
         </motion.div>

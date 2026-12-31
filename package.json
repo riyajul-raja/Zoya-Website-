@@ -24,6 +24,7 @@
     "cf:test:v102-migration": "tsx scripts/test-worker-v102-migration.ts"
   },
   "dependencies": {
+    "@cashfreepayments/cashfree-js": "^1.0.7",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
