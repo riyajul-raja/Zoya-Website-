@@ -1366,6 +1366,12 @@ export async function handleCashfreeWebhook(
   const eventType = sanitizeText(payload.type, 80).toUpperCase();
   const orderData =
     payload.data?.order && typeof payload.data.order === 'object' ? payload.data.order : {};
+  const orderDetailsData =
+    payload.data?.order_details &&
+    typeof payload.data.order_details === 'object' &&
+    !Array.isArray(payload.data.order_details)
+      ? payload.data.order_details
+      : {};
   const paymentData =
     payload.data?.payment && typeof payload.data.payment === 'object' ? payload.data.payment : {};
   const refundData =
@@ -1375,11 +1381,13 @@ export async function handleCashfreeWebhook(
 
   const orderId =
     (typeof orderData.order_id === 'string' && orderData.order_id.trim()) ||
+    (typeof orderDetailsData.order_id === 'string' && orderDetailsData.order_id.trim()) ||
     (typeof refundData.order_id === 'string' && refundData.order_id.trim()) ||
     (typeof disputeData.order_id === 'string' && disputeData.order_id.trim()) ||
     '';
   const cfPaymentId =
     sanitizeCfPaymentId(paymentData.cf_payment_id) ||
+    sanitizeCfPaymentId(orderDetailsData.cf_payment_id) ||
     sanitizeCfPaymentId(refundData.cf_payment_id) ||
     sanitizeCfPaymentId(disputeData.cf_payment_id);
   const paymentStatus = sanitizeText(paymentData.payment_status, 40).toUpperCase();
@@ -1423,9 +1431,12 @@ export async function handleCashfreeWebhook(
         ? rawRefundAmount
         : null;
 
+    const validOrder = Boolean(orderId) && isValidPaymentOrderId(orderId);
+    const safeOrderId = validOrder ? orderId : null;
+
     const eventDocId = (
       await sha256Hex(
-        `${eventType}:${orderId || 'none'}:${cfPaymentId || 'none'}:${cfRefundId || 'none'}:${refundStatus || 'none'}`
+        `${eventType}:${safeOrderId || 'none'}:${cfPaymentId || 'none'}:${cfRefundId || 'none'}:${refundStatus || 'none'}`
       )
     ).slice(0, 48);
 
@@ -1450,9 +1461,8 @@ export async function handleCashfreeWebhook(
         };
       }
 
-      const validOrder = Boolean(orderId) && isValidPaymentOrderId(orderId);
-      const orderSnap = validOrder
-        ? await tx.get(PAYMENT_ORDERS_COLLECTION, orderId)
+      const orderSnap = safeOrderId
+        ? await tx.get(PAYMENT_ORDERS_COLLECTION, safeOrderId)
         : null;
 
       if (orderSnap && orderSnap.exists && orderSnap.data) {
@@ -1472,7 +1482,7 @@ export async function handleCashfreeWebhook(
       const linkedLicenseId = orderRecord?.licenseId || null;
       const licenseSnap = linkedLicenseId ? await tx.get('licenses', linkedLicenseId) : null;
 
-      if (orderRecord) {
+      if (orderRecord && safeOrderId) {
         const updatedOrder: PaymentOrderRecord = {
           ...orderRecord,
           status:
@@ -1493,7 +1503,7 @@ export async function handleCashfreeWebhook(
               }),
           updatedAt: nowIso,
         };
-        tx.set(PAYMENT_ORDERS_COLLECTION, orderId, updatedOrder);
+        tx.set(PAYMENT_ORDERS_COLLECTION, safeOrderId, updatedOrder);
       }
 
       let adminReviewFlagged = false;
@@ -1505,7 +1515,7 @@ export async function handleCashfreeWebhook(
           timestamp: nowIso,
           actor: 'Cashfree Production (webhook)',
           details: sanitizeText(
-            `${reviewSummary} Order ${orderId || 'unknown'}${cfPaymentId ? ` (payment ${cfPaymentId})` : ''}.`,
+            `${reviewSummary} Order ${safeOrderId || 'unknown'}${cfPaymentId ? ` (payment ${cfPaymentId})` : ''}.`,
             300
           ),
         };
@@ -1527,7 +1537,7 @@ export async function handleCashfreeWebhook(
           eventDocId,
           eventType,
           environment: cfConfig.environment,
-          orderId: orderId || null,
+          orderId: safeOrderId,
           cfPaymentId: cfPaymentId || null,
           cfRefundId: cfRefundId || null,
           refundStatus: refundStatus || null,
@@ -1569,7 +1579,7 @@ export async function handleCashfreeWebhook(
           duplicate: true,
           licenseIssued: false,
           reviewRequired: true,
-          orderId: orderId || null,
+          orderId: safeOrderId,
         },
       };
     }
@@ -1584,7 +1594,7 @@ export async function handleCashfreeWebhook(
         licenseIssued: false,
         reviewRequired: true,
         adminReviewFlagged: txResult.adminReviewFlagged,
-        orderId: orderId || null,
+        orderId: safeOrderId,
       },
     };
   }

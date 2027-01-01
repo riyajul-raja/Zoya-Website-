@@ -2760,6 +2760,249 @@ async function runTests() {
     assert.equal(((await forcedBlockedRes.json()) as any).code, 'NON_PRODUCTION_ENVIRONMENT_BLOCKED');
   });
 
+  // 23. Cashfree API 2025-01-01 dispute payload structure (data.order_details) + lifecycle + missing/malformed identifiers
+  await check('Dispute webhooks (2025-01-01) read data.order_details, preserve review flags/audit without revoking, and handle missing/malformed IDs safely', async () => {
+    const { adapter, collections, getCol } = createStrictMockFirestoreAdapter();
+    const env = makeBaseEnv();
+    const cookie = await seedUserSession({
+      collections,
+      userSub: 'google_sub_dispute_2025',
+      email: 'dispute2025@example.com',
+      name: 'Dispute Tester',
+      nowMs,
+    });
+
+    const mockFetch: FetchLike = async (_url, init) => {
+      const reqBody = JSON.parse(String(init?.body || '{}'));
+      return new Response(
+        JSON.stringify({
+          order_id: reqBody.order_id,
+          cf_order_id: 'cf_ord_disp_2025',
+          order_amount: 299,
+          order_currency: 'INR',
+          payment_session_id: 'session_disp_2025',
+          order_status: 'ACTIVE',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const orderRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/payments/cashfree/orders`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: SITE_ORIGIN,
+          Cookie: cookie,
+        },
+        body: JSON.stringify({ customerPhone: '9876543210' }),
+      }),
+      env,
+      makeCtx(),
+      { firestore: adapter, fetchFn: mockFetch, nowMsFn: nowFn }
+    );
+    assert.equal(orderRes.status, 201);
+    const orderId = ((await orderRes.json()) as any).order.orderId as string;
+
+    const sendSigned = async (bodyObj: Record<string, unknown>) => {
+      const raw = JSON.stringify(bodyObj);
+      const ts = String(nowMs);
+      const sig = nodeSignCashfreeWebhook(ts, raw, TEST_CF_SECRET_KEY);
+      return handleWorkerApiRequest(
+        new Request(`${SITE_ORIGIN}/api/payments/cashfree/webhook`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-webhook-timestamp': ts,
+            'x-webhook-signature': sig,
+            'x-webhook-version': '2025-01-01',
+          },
+          body: raw,
+        }),
+        env,
+        makeCtx(),
+        { firestore: adapter, nowMsFn: nowFn }
+      );
+    };
+
+    // Fulfill order with numeric-style Cashfree payment ID matching 2025-01-01 docs
+    const numericPaymentId = 885473311;
+    const fulfillRes = await sendSigned(
+      JSON.parse(buildWebhookPayload({ orderId, cfPaymentId: String(numericPaymentId) }))
+    );
+    assert.equal(fulfillRes.status, 200);
+    const licenseId = getCol('payment_orders').get(orderId)?.licenseId as string;
+    assert.ok(licenseId);
+    assert.equal(getCol('licenses').get(licenseId)?.status, 'unactivated');
+
+    // DISPUTE_CREATED using documented Cashfree 2025-01-01 structure (order_id & numeric cf_payment_id in data.order_details)
+    const disputeCreatedPayload = {
+      type: 'DISPUTE_CREATED',
+      event_time: '2026-12-31T18:00:00+05:30',
+      data: {
+        dispute: {
+          dispute_id: '433475258',
+          dispute_type: 'DISPUTE',
+          reason_code: '1402',
+          reason_description: 'Duplicate Processing',
+          dispute_amount: 299,
+          dispute_status: 'DISPUTE_CREATED',
+          dispute_amount_currency: 'INR',
+        },
+        order_details: {
+          order_id: orderId,
+          order_amount: 299,
+          order_currency: 'INR',
+          cf_payment_id: numericPaymentId,
+          payment_amount: 299,
+          payment_currency: 'INR',
+        },
+        customer_details: {
+          customer_name: 'Dispute Tester',
+          customer_id: 'cust_disp_2025',
+          customer_email: 'dispute2025@example.com',
+          customer_phone: '9876543210',
+        },
+      },
+    };
+
+    const createdRes = await sendSigned(disputeCreatedPayload);
+    assert.equal(createdRes.status, 200);
+    const createdJson = (await createdRes.json()) as any;
+    assert.equal(createdJson.status, 'DISPUTE_REVIEW_REQUIRED');
+    assert.equal(createdJson.orderId, orderId);
+    assert.equal(createdJson.adminReviewFlagged, true);
+    assert.equal(createdJson.licenseIssued, false);
+
+    assert.equal(getCol('payment_orders').get(orderId)?.status, 'FULFILLED');
+    assert.equal(getCol('payment_orders').get(orderId)?.reviewRequired, true);
+    assert.equal(getCol('payment_orders').get(orderId)?.disputeStatus, 'DISPUTE_CREATED');
+    assert.equal(getCol('licenses').get(licenseId)?.status, 'unactivated');
+    assert.equal(getCol('licenses').get(licenseId)?.paymentReviewRequired, true);
+    assert.match(String(getCol('licenses').get(licenseId)?.paymentReviewReason || ''), /DISPUTE_CREATED/);
+    assert.ok(getCol('licenses').get(licenseId)?.paymentReviewAt);
+
+    // Webhook event doc captures orderId, stringified cfPaymentId, and linked licenseId
+    const webhookEventsAfterCreated = Array.from(getCol('payment_webhook_events').values());
+    const createdEventDoc = webhookEventsAfterCreated.find((e) => e.eventType === 'DISPUTE_CREATED');
+    assert.ok(createdEventDoc);
+    assert.equal(createdEventDoc.orderId, orderId);
+    assert.equal(createdEventDoc.cfPaymentId, String(numericPaymentId));
+    assert.equal(createdEventDoc.cfRefundId, '433475258');
+    assert.equal(createdEventDoc.licenseId, licenseId);
+
+    // Replay of DISPUTE_CREATED is idempotent
+    const replayRes = await sendSigned(disputeCreatedPayload);
+    assert.equal(replayRes.status, 200);
+    assert.equal(((await replayRes.json()) as any).duplicate, true);
+    const auditCountAfterReplay = getCol('licenses').get(licenseId)?.auditLog?.length || 0;
+
+    // DISPUTE_UPDATED using documented Cashfree 2025-01-01 structure
+    const updatedRes = await sendSigned({
+      ...disputeCreatedPayload,
+      type: 'DISPUTE_UPDATED',
+      data: {
+        ...disputeCreatedPayload.data,
+        dispute: {
+          ...disputeCreatedPayload.data.dispute,
+          dispute_status: 'DISPUTE_UNDER_REVIEW',
+        },
+      },
+    });
+    assert.equal(updatedRes.status, 200);
+    const updatedJson = (await updatedRes.json()) as any;
+    assert.equal(updatedJson.orderId, orderId);
+    assert.equal(updatedJson.adminReviewFlagged, true);
+    assert.equal(getCol('payment_orders').get(orderId)?.disputeStatus, 'DISPUTE_UNDER_REVIEW');
+    assert.equal(getCol('licenses').get(licenseId)?.status, 'unactivated');
+    assert.equal(getCol('licenses').get(licenseId)?.paymentReviewRequired, true);
+    assert.equal((getCol('licenses').get(licenseId)?.auditLog?.length || 0), auditCountAfterReplay + 1);
+
+    // DISPUTE_CLOSED using documented Cashfree 2025-01-01 structure
+    const closedRes = await sendSigned({
+      ...disputeCreatedPayload,
+      type: 'DISPUTE_CLOSED',
+      data: {
+        ...disputeCreatedPayload.data,
+        dispute: {
+          ...disputeCreatedPayload.data.dispute,
+          dispute_status: 'DISPUTE_CLOSED',
+        },
+      },
+    });
+    assert.equal(closedRes.status, 200);
+    const closedJson = (await closedRes.json()) as any;
+    assert.equal(closedJson.orderId, orderId);
+    assert.equal(closedJson.adminReviewFlagged, true);
+    assert.equal(getCol('payment_orders').get(orderId)?.disputeStatus, 'DISPUTE_CLOSED');
+    assert.equal(getCol('licenses').get(licenseId)?.status, 'unactivated');
+    assert.equal(getCol('licenses').get(licenseId)?.paymentReviewRequired, true);
+    const chargebackEntries = (getCol('licenses').get(licenseId)?.auditLog || []).filter(
+      (e: any) => e.action === 'chargeback_review'
+    );
+    assert.equal(chargebackEntries.length, 3);
+
+    // Missing order_details & missing IDs are handled safely without modifying the linked order/license
+    const auditBeforeBad = getCol('licenses').get(licenseId)?.auditLog?.length || 0;
+    const missingIdsRes = await sendSigned({
+      type: 'DISPUTE_CREATED',
+      data: {
+        dispute: {
+          dispute_id: 'disp_missing_order',
+          dispute_status: 'DISPUTE_CREATED',
+          dispute_amount: 299,
+        },
+      },
+    });
+    assert.equal(missingIdsRes.status, 200);
+    const missingIdsJson = (await missingIdsRes.json()) as any;
+    assert.equal(missingIdsJson.orderId, null);
+    assert.equal(missingIdsJson.adminReviewFlagged, false);
+    assert.equal(getCol('licenses').get(licenseId)?.auditLog?.length || 0, auditBeforeBad);
+
+    // Malformed order_id, cf_payment_id, and dispute_id fail safely without touching orders or crashing
+    const malformedRes = await sendSigned({
+      type: 'DISPUTE_CREATED',
+      data: {
+        dispute: {
+          dispute_id: { bad: true },
+          dispute_status: 'DISPUTE_CREATED',
+          dispute_amount: 'not-a-number',
+        },
+        order_details: {
+          order_id: '../invalid order id!!',
+          cf_payment_id: 'bad id!@#',
+        },
+      },
+    });
+    assert.equal(malformedRes.status, 200);
+    const malformedJson = (await malformedRes.json()) as any;
+    assert.equal(malformedJson.orderId, null);
+    assert.equal(malformedJson.adminReviewFlagged, false);
+    assert.equal(getCol('licenses').get(licenseId)?.auditLog?.length || 0, auditBeforeBad);
+
+    const malformedEventDoc = Array.from(getCol('payment_webhook_events').values()).find(
+      (e) => e.orderId === null && e.cfPaymentId === null && e.cfRefundId === null
+    );
+    assert.ok(malformedEventDoc, 'Malformed dispute webhook should be safely recorded with null identifiers');
+
+    // Non-object order_details (array / null) does not crash or misroute
+    const arrayOrderDetailsRes = await sendSigned({
+      type: 'DISPUTE_UPDATED',
+      data: {
+        dispute: {
+          dispute_id: 'disp_array_case',
+          dispute_status: 'DISPUTE_UNDER_REVIEW',
+        },
+        order_details: ['not', 'an', 'object'],
+      },
+    });
+    assert.equal(arrayOrderDetailsRes.status, 200);
+    const arrayOrderDetailsJson = (await arrayOrderDetailsRes.json()) as any;
+    assert.equal(arrayOrderDetailsJson.orderId, null);
+    assert.equal(arrayOrderDetailsJson.adminReviewFlagged, false);
+  });
+
   console.log(`\nALL ${passed} CASHFREE PAYMENT TESTS PASSED.`);
 }
 
