@@ -492,6 +492,29 @@ export function normalizeLicenseRecordOnRead(
       raw.deviceFcmTokenUpdatedAt && typeof raw.deviceFcmTokenUpdatedAt === 'string'
         ? raw.deviceFcmTokenUpdatedAt.trim()
         : null,
+    ...(typeof raw.paymentReviewRequired === 'boolean'
+      ? { paymentReviewRequired: raw.paymentReviewRequired }
+      : {}),
+    ...(raw.paymentReviewReason !== undefined
+      ? {
+          paymentReviewReason:
+            raw.paymentReviewReason && typeof raw.paymentReviewReason === 'string'
+              ? raw.paymentReviewReason.trim() || null
+              : null,
+        }
+      : raw.paymentReviewRequired === true
+        ? { paymentReviewReason: null }
+        : {}),
+    ...(raw.paymentReviewAt !== undefined
+      ? {
+          paymentReviewAt:
+            raw.paymentReviewAt && typeof raw.paymentReviewAt === 'string'
+              ? raw.paymentReviewAt.trim() || null
+              : null,
+        }
+      : raw.paymentReviewRequired === true
+        ? { paymentReviewAt: null }
+        : {}),
     auditLog: Array.isArray(raw.auditLog) ? raw.auditLog : [],
   };
 

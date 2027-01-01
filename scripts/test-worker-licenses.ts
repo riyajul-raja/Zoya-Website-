@@ -21,6 +21,7 @@ import {
   signEs256EntitlementToken as workerSignEs256,
   verifyEs256EntitlementToken as workerVerifyEs256,
 } from '../server/worker/licenses/entitlementSigning';
+import { normalizeLicenseRecordOnRead } from '../server/worker/licenses/service';
 import { resetWorkerRateLimits } from '../server/worker/rateLimit';
 import { handleWorkerApiRequest } from '../server/worker/router';
 import type { WorkerEnv, WorkerExecutionContext } from '../server/worker/types';
@@ -1742,6 +1743,206 @@ async function runTests(): Promise<void> {
       assert.ok(finalDoc.linkedDevice?.deviceId === devC.deviceId || finalDoc.linkedDevice?.deviceId === devD.deviceId);
 
       console.log('  ✓ Test 8: Same device reactivates after unlink, different device activation, old device rejection after another device binds, 24h cooldown unbind block vs activation, and concurrent activation safety verified.');
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 9: Payment Review Flags Survive Normalization & All License Mutations
+    // -------------------------------------------------------------------------
+    {
+      const reviewAtIso = new Date(fakeNowMs - 60_000).toISOString();
+      const reviewReason = 'Cashfree refund initiated — manual review required';
+      const refundAudit = {
+        id: 'aud_refund_review_001',
+        action: 'refund_review' as const,
+        timestamp: reviewAtIso,
+        actor: 'Cashfree Production (webhook)',
+        details: 'Refund webhook received; license kept active pending admin review.',
+      };
+      const chargebackAudit = {
+        id: 'aud_chargeback_review_001',
+        action: 'chargeback_review' as const,
+        timestamp: new Date(fakeNowMs - 30_000).toISOString(),
+        actor: 'Cashfree Production (webhook)',
+        details: 'Dispute webhook received; license kept active pending admin review.',
+      };
+
+      const testLicId = 'lic_payment_review_persist_001';
+      const rawKey = 'ZOYA-REVW-FLGS-TEST';
+      const keyHash = await workerHashLicenseKey(rawKey);
+      const encryptedKey = await workerEncryptLicenseKey(rawKey, testLicId, baseEnv);
+
+      const rawSeedDoc = {
+        id: testLicId,
+        keyHash,
+        maskedKey: 'ZOYA-••••-••••-TEST',
+        keyLastFour: 'TEST',
+        encryptedKey,
+        customerName: 'Review Persist Tester',
+        customerEmail: 'review-persist@zoyatest.internal',
+        userSub: 'google_sub_review_persist',
+        licenseType: 'Lifetime' as const,
+        status: 'unactivated' as const,
+        createdBy: { email: 'admin@zoya.ai', name: 'Admin' },
+        createdAt: new Date(fakeNowMs - 200_000).toISOString(),
+        updatedAt: reviewAtIso,
+        activatedAt: null,
+        revokedAt: null,
+        revokedBy: null,
+        revokeReason: null,
+        linkedDevice: null,
+        lastSeenAt: null,
+        validationCount: 0,
+        bindingVersion: 1,
+        lastUnboundAt: null,
+        lastUserUnboundAt: null,
+        unbindCount: 0,
+        lastUnboundDeviceId: null,
+        deviceFcmToken: null,
+        deviceFcmTokenUpdatedAt: null,
+        paymentReviewRequired: true,
+        paymentReviewReason: `  ${reviewReason}  `,
+        paymentReviewAt: `  ${reviewAtIso}  `,
+        auditLog: [refundAudit, chargebackAudit],
+      };
+
+      // 1. Direct normalizeLicenseRecordOnRead preserves review flags and audit entries
+      const normalized = normalizeLicenseRecordOnRead(rawSeedDoc, fakeNowMs);
+      assert.equal(normalized.paymentReviewRequired, true);
+      assert.equal(normalized.paymentReviewReason, reviewReason);
+      assert.equal(normalized.paymentReviewAt, reviewAtIso);
+      assert.deepEqual(
+        normalized.auditLog.map((e) => e.action),
+        ['refund_review', 'chargeback_review']
+      );
+
+      // Non-boolean malformed value must NOT coerce to true; legacy docs omit fields cleanly
+      const malformed = normalizeLicenseRecordOnRead(
+        { ...rawSeedDoc, paymentReviewRequired: 'true', paymentReviewReason: '', paymentReviewAt: '  ' },
+        fakeNowMs
+      );
+      assert.equal(malformed.paymentReviewRequired, undefined);
+      assert.equal(malformed.paymentReviewReason, null);
+      assert.equal(malformed.paymentReviewAt, null);
+
+      const legacyNormalized = normalizeLicenseRecordOnRead(
+        {
+          id: 'lic_legacy_no_review',
+          keyHash,
+          maskedKey: 'ZOYA-••••-••••-TEST',
+          status: 'unactivated',
+        },
+        fakeNowMs
+      );
+      assert.equal('paymentReviewRequired' in legacyNormalized, false);
+      assert.equal('paymentReviewReason' in legacyNormalized, false);
+      assert.equal('paymentReviewAt' in legacyNormalized, false);
+
+      // Seed document for end-to-end mutation checks
+      licensesCol.set(testLicId, structuredClone(rawSeedDoc));
+
+      const adminToken = await createAdminToken(
+        { email: 'admin@zoya.ai', name: 'Admin Reviewer', role: 'admin' },
+        baseEnv,
+        fakeNowMs
+      );
+
+      const assertReviewFlagsPreserved = (doc: Record<string, any> | undefined, stage: string) => {
+        assert.ok(doc, `${stage}: license doc must exist`);
+        assert.equal(doc.paymentReviewRequired, true, `${stage}: paymentReviewRequired must stay true`);
+        assert.equal(doc.paymentReviewReason, reviewReason, `${stage}: paymentReviewReason must survive`);
+        assert.equal(doc.paymentReviewAt, reviewAtIso, `${stage}: paymentReviewAt must survive`);
+        const actions = Array.isArray(doc.auditLog) ? doc.auditLog.map((e: any) => e.action) : [];
+        assert.ok(actions.includes('refund_review'), `${stage}: refund_review audit entry must survive`);
+        assert.ok(actions.includes('chargeback_review'), `${stage}: chargeback_review audit entry must survive`);
+      };
+
+      // 2. Admin list endpoint returns review flags + reason + timestamp
+      const listRes = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/admin/licenses', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(listRes.status, 200);
+      const listJson = (await listRes.json()) as { licenses: Array<Record<string, any>> };
+      const listedLic = listJson.licenses.find((item) => item.id === testLicId);
+      assertReviewFlagsPreserved(listedLic, 'GET /api/admin/licenses');
+
+      // 3. Android activation preserves review flags and does not auto-revoke
+      const actRes = await handleWorkerApiRequest(
+        new Request('https://zoyalive.workers.dev/api/licenses/activate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            licenseKey: rawKey,
+            deviceInfo: {
+              deviceId: 'dev_review_android_01',
+              deviceModel: 'Pixel 9 Review',
+              androidVersion: '15',
+              appVersion: '2.9.0',
+            },
+          }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(actRes.status, 200);
+      assert.equal(licensesCol.get(testLicId)?.status, 'active');
+      assertReviewFlagsPreserved(licensesCol.get(testLicId), 'Android activation');
+
+      // 4. Admin device rebind preserves review flags
+      const rebindRes = await handleWorkerApiRequest(
+        new Request(`https://zoyalive.workers.dev/api/admin/licenses/${testLicId}`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            'Content-Type': 'application/json',
+            Origin: 'https://zoyalive.workers.dev',
+          },
+          body: JSON.stringify({
+            action: 'rebind',
+            confirm: true,
+            reason: 'Customer switched phone during payment review',
+          }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(rebindRes.status, 200);
+      assert.equal(licensesCol.get(testLicId)?.status, 'unactivated');
+      assertReviewFlagsPreserved(licensesCol.get(testLicId), 'Admin device rebind');
+
+      // 5. Admin revoke preserves review flags and audit entries
+      const revokeRes = await handleWorkerApiRequest(
+        new Request(`https://zoyalive.workers.dev/api/admin/licenses/${testLicId}`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            'Content-Type': 'application/json',
+            Origin: 'https://zoyalive.workers.dev',
+          },
+          body: JSON.stringify({
+            action: 'revoke',
+            confirm: true,
+            reason: 'Confirmed refund after manual admin review',
+          }),
+        }),
+        baseEnv,
+        mockCtx,
+        { firestore: adapter, nowMsFn: () => fakeNowMs }
+      );
+      assert.equal(revokeRes.status, 200);
+      assert.equal(licensesCol.get(testLicId)?.status, 'revoked');
+      assertReviewFlagsPreserved(licensesCol.get(testLicId), 'Admin revoke');
+
+      console.log(
+        '  ✓ Test 9: Payment review flags & refund_review/chargeback_review audit entries survive normalization, admin list, Android activation, device rebind, and revoke.'
+      );
     }
 
     console.log('\nAll Phase 1D Account & License Worker tests passed!');

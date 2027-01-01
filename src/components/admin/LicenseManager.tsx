@@ -959,6 +959,24 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
     );
   };
 
+  const renderPaymentReviewBadge = (lic: LicenseRecord) => {
+    if (lic.paymentReviewRequired !== true) return null;
+    return (
+      <span
+        data-testid={`payment-review-badge-${lic.id}`}
+        title={
+          lic.paymentReviewReason
+            ? `Payment Review Required: ${lic.paymentReviewReason}`
+            : 'Payment Review Required'
+        }
+        className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-amber-500/20 border border-amber-400/50 text-amber-200 text-[11px] font-semibold"
+      >
+        <ShieldAlert className="w-3 h-3 text-amber-300 shrink-0" />
+        <span>Payment Review Required</span>
+      </span>
+    );
+  };
+
   const formatTimestamp = (iso: string | null | undefined, fallback = 'Not available') => {
     if (!iso) return fallback;
     try {
@@ -1439,6 +1457,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                                 )}
                               </div>
                               {renderStatusBadge(lic.status)}
+                              {renderPaymentReviewBadge(lic)}
                             </div>
                           );
                         })()}
@@ -1591,6 +1610,7 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 {renderStatusBadge(selectedLicense.status)}
+                {renderPaymentReviewBadge(selectedLicense)}
                 <button
                   type="button"
                   onClick={handleCloseLicenseDetails}
@@ -1619,6 +1639,38 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                   <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
                 )}
                 <span>{actionFeedback.text}</span>
+              </div>
+            )}
+
+            {selectedLicense.paymentReviewRequired === true && (
+              <div
+                role="alert"
+                data-testid="payment-review-details-banner"
+                className="p-3.5 rounded-xl bg-amber-950/35 border border-amber-400/45 text-amber-100 space-y-1.5 text-xs"
+              >
+                <div className="flex items-center gap-2 font-semibold text-amber-200">
+                  <ShieldAlert className="w-4 h-4 text-amber-300 shrink-0" />
+                  <span>Payment Review Required</span>
+                </div>
+                <div className="text-[11px] text-amber-100/95 leading-relaxed space-y-1">
+                  <div>
+                    <strong className="text-amber-200">Reason:</strong>{' '}
+                    <span data-testid="payment-review-reason">
+                      {selectedLicense.paymentReviewReason ||
+                        'Refund or dispute event recorded for manual review.'}
+                    </span>
+                  </div>
+                  <div className="font-mono text-[10px] text-amber-200/85">
+                    <strong>Flagged At:</strong>{' '}
+                    <span data-testid="payment-review-at">
+                      {formatTimestamp(selectedLicense.paymentReviewAt, 'Not recorded')}
+                    </span>
+                  </div>
+                </div>
+                <p className="text-[10px] text-amber-200/75 leading-relaxed pt-0.5">
+                  This license is not automatically revoked. Inspect Audit History and Cashfree
+                  Dashboard before taking administrative action.
+                </p>
               </div>
             )}
 
