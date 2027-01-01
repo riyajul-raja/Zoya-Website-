@@ -628,7 +628,7 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
   };
 
   return (
-    <div className="min-h-screen flex flex-col relative z-10">
+    <div className="min-h-screen w-full min-w-0 overflow-x-clip flex flex-col relative z-10">
       {/* Top Account Navigation Bar */}
       <header className="sticky top-0 z-40 bg-white/80 backdrop-blur-xl border-b border-pink-200/75 shadow-[0_8px_30px_rgba(219,39,119,0.05)]">
         <div className="max-w-5xl xl:max-w-6xl mx-auto px-3 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2.5 sm:gap-4">
@@ -839,7 +839,7 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                       <Mail className="w-4 h-4 text-pink-500" aria-hidden="true" />
                       <span>Email</span>
                     </dt>
-                    <dd className="font-medium text-zinc-900 text-right break-all">
+                    <dd className="min-w-0 font-medium text-zinc-900 text-right break-all">
                       {dashboardUser.email}
                     </dd>
                   </div>
@@ -849,7 +849,7 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                       <Fingerprint className="w-4 h-4 text-pink-500" aria-hidden="true" />
                       <span>Account ID</span>
                     </dt>
-                    <dd className="font-mono text-xs text-zinc-800 text-right break-all">
+                    <dd className="min-w-0 font-mono text-xs text-zinc-800 text-right break-all">
                       {dashboardUser.id}
                     </dd>
                   </div>

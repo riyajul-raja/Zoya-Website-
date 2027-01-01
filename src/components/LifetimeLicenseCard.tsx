@@ -546,7 +546,7 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = ({
                         }}
                         disabled={isBusy}
                         placeholder="10-digit Indian mobile number"
-                        className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-white/85 border border-pink-300/70 text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-pink-500/40 focus:border-pink-500 disabled:opacity-60 tabular-nums"
+                        className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-white/85 border border-pink-300/70 text-base sm:text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-pink-500/40 focus:border-pink-500 disabled:opacity-60 tabular-nums"
                       />
                       {phoneError && (
                         <p role="alert" className="mt-1.5 text-xs font-medium text-rose-700">

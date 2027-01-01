@@ -968,6 +968,181 @@ async function runTests(): Promise<void> {
     console.log('  ✓ Test 9: Worker sliding-window rate limiting on OAuth start verified.');
   }
 
+  // -----------------------------------------------------------------------
+  // TEST 10: Mobile viewport meta tag & allowlisted returnTo preservation
+  // -----------------------------------------------------------------------
+  {
+    resetWorkerRateLimits();
+    const {
+      buildPopupCallbackHtml,
+      sanitizeOAuthReturnTo,
+      PURCHASE_RESUME_RETURN_TO,
+    } = await import('../server/worker/auth/userAuth');
+
+    // Open-redirect protection: only strict allowlisted relative paths accepted
+    assert.equal(sanitizeOAuthReturnTo(PURCHASE_RESUME_RETURN_TO), PURCHASE_RESUME_RETURN_TO);
+    assert.equal(sanitizeOAuthReturnTo('/#pricing'), '/#pricing');
+    assert.equal(sanitizeOAuthReturnTo('/'), '/');
+    assert.equal(sanitizeOAuthReturnTo('/account'), '/account');
+    assert.equal(sanitizeOAuthReturnTo('https://evil.example/account'), null);
+    assert.equal(sanitizeOAuthReturnTo('//evil.example'), null);
+    assert.equal(sanitizeOAuthReturnTo('/\\evil.example'), null);
+    assert.equal(sanitizeOAuthReturnTo('/arbitrary?foo=bar'), null);
+    assert.equal(sanitizeOAuthReturnTo(''), null);
+
+    // Popup HTML must include mobile viewport meta tag and honor fallbackUrl
+    const mobilePopupHtml = buildPopupCallbackHtml({
+      success: true,
+      returnTo: PURCHASE_RESUME_RETURN_TO,
+    });
+    assert.ok(
+      mobilePopupHtml.includes('<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />'),
+      'Popup callback HTML must declare a responsive mobile viewport meta tag'
+    );
+    assert.ok(mobilePopupHtml.includes(JSON.stringify(PURCHASE_RESUME_RETURN_TO)));
+
+    // Popup HTML rejects unsafe fallback URLs and falls back to /account
+    const safeFallbackHtml = buildPopupCallbackHtml({
+      success: true,
+      returnTo: 'https://evil.example',
+    });
+    assert.ok(safeFallbackHtml.includes('"/account"'));
+
+    // Redirect flow preserves /?resume_purchase=1#pricing on success and error
+    const startPurchaseRes = await handleWorkerApiRequest(
+      new Request(
+        `https://zoyalive.workers.dev/api/auth/google/start?mode=redirect&format=json&returnTo=${encodeURIComponent(PURCHASE_RESUME_RETURN_TO)}`,
+        { headers: { 'cf-connecting-ip': '203.0.113.51' } }
+      ),
+      baseEnv,
+      mockCtx,
+      { firestore: adapter, nowMsFn: () => fakeNowMs }
+    );
+    assert.equal(startPurchaseRes.status, 200);
+    const startPurchaseJson = await startPurchaseRes.json() as { authorizationUrl: string };
+    const startPurchaseState = new URL(startPurchaseJson.authorizationUrl).searchParams.get('state')!;
+    const startPurchaseNonce = new URL(startPurchaseJson.authorizationUrl).searchParams.get('nonce')!;
+    const startPurchaseTxCookie = extractCookiePair(getSetCookies(startPurchaseRes.headers), OAUTH_TX_COOKIE_NAME)!;
+
+    // Error redirect keeps user on #pricing with purchase resume flag
+    const cancelPurchaseRes = await handleWorkerApiRequest(
+      new Request(
+        `https://zoyalive.workers.dev/api/auth/google/callback?error=access_denied&state=${startPurchaseState}`,
+        { headers: { cookie: startPurchaseTxCookie, 'cf-connecting-ip': '203.0.113.51' } }
+      ),
+      baseEnv,
+      mockCtx,
+      { firestore: adapter, nowMsFn: () => fakeNowMs + 1000 }
+    );
+    assert.equal(cancelPurchaseRes.status, 302);
+    assert.equal(
+      cancelPurchaseRes.headers.get('location'),
+      '/?auth_error=access_denied&resume_purchase=1#pricing'
+    );
+
+    // Successful redirect returns straight to /?resume_purchase=1#pricing
+    const purchaseIdToken = signTestRs256Jwt(
+      rsaKey1.privateKey,
+      { alg: 'RS256', kid: 'google-kid-1', typ: 'JWT' },
+      {
+        iss: 'https://accounts.google.com',
+        aud: baseEnv.GOOGLE_CLIENT_ID,
+        sub: '108294827162534192837',
+        email: 'alice@example.com',
+        email_verified: true,
+        name: 'Alice Mobile',
+        nonce: startPurchaseNonce,
+        iat: Math.floor(fakeNowMs / 1000),
+        exp: Math.floor(fakeNowMs / 1000) + 3600,
+      }
+    );
+    const okPurchaseRes = await handleWorkerApiRequest(
+      new Request(
+        `https://zoyalive.workers.dev/api/auth/google/callback?code=purchase_code&state=${startPurchaseState}`,
+        { headers: { cookie: startPurchaseTxCookie, 'cf-connecting-ip': '203.0.113.51' } }
+      ),
+      baseEnv,
+      mockCtx,
+      {
+        firestore: adapter,
+        nowMsFn: () => fakeNowMs + 2000,
+        fetchFn: async (input) => {
+          if (String(input) === 'https://oauth2.googleapis.com/token') {
+            return new Response(JSON.stringify({ id_token: purchaseIdToken }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ keys: [jwk1] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        },
+      }
+    );
+    assert.equal(okPurchaseRes.status, 302);
+    assert.equal(okPurchaseRes.headers.get('location'), PURCHASE_RESUME_RETURN_TO);
+
+    // Unsafe returnTo on start is ignored and callback falls back to /account
+    const unsafeStartRes = await handleWorkerApiRequest(
+      new Request(
+        `https://zoyalive.workers.dev/api/auth/google/start?mode=redirect&format=json&returnTo=${encodeURIComponent('https://evil.example/phish')}`,
+        { headers: { 'cf-connecting-ip': '203.0.113.52' } }
+      ),
+      baseEnv,
+      mockCtx,
+      { firestore: adapter, nowMsFn: () => fakeNowMs }
+    );
+    assert.equal(unsafeStartRes.status, 200);
+    const unsafeStartJson = await unsafeStartRes.json() as { authorizationUrl: string };
+    const unsafeState = new URL(unsafeStartJson.authorizationUrl).searchParams.get('state')!;
+    const unsafeNonce = new URL(unsafeStartJson.authorizationUrl).searchParams.get('nonce')!;
+    const unsafeTxCookie = extractCookiePair(getSetCookies(unsafeStartRes.headers), OAUTH_TX_COOKIE_NAME)!;
+    const unsafeIdToken = signTestRs256Jwt(
+      rsaKey1.privateKey,
+      { alg: 'RS256', kid: 'google-kid-1', typ: 'JWT' },
+      {
+        iss: 'https://accounts.google.com',
+        aud: baseEnv.GOOGLE_CLIENT_ID,
+        sub: '108294827162534192837',
+        email: 'alice@example.com',
+        email_verified: true,
+        name: 'Alice Safe',
+        nonce: unsafeNonce,
+        iat: Math.floor(fakeNowMs / 1000),
+        exp: Math.floor(fakeNowMs / 1000) + 3600,
+      }
+    );
+    const unsafeCallbackRes = await handleWorkerApiRequest(
+      new Request(
+        `https://zoyalive.workers.dev/api/auth/google/callback?code=safe_code&state=${unsafeState}`,
+        { headers: { cookie: unsafeTxCookie, 'cf-connecting-ip': '203.0.113.52' } }
+      ),
+      baseEnv,
+      mockCtx,
+      {
+        firestore: adapter,
+        nowMsFn: () => fakeNowMs + 2000,
+        fetchFn: async (input) => {
+          if (String(input) === 'https://oauth2.googleapis.com/token') {
+            return new Response(JSON.stringify({ id_token: unsafeIdToken }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ keys: [jwk1] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        },
+      }
+    );
+    assert.equal(unsafeCallbackRes.status, 302);
+    assert.equal(unsafeCallbackRes.headers.get('location'), '/account');
+
+    console.log('  ✓ Test 10: Mobile viewport meta tag, returnTo preservation & open-redirect protection passed.');
+  }
+
   console.log('\nALL PHASE 1C CLOUDFLARE WORKER AUTHENTICATION & SESSION TESTS PASSED!');
 }
 

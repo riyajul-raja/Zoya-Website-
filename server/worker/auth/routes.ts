@@ -11,10 +11,12 @@ import { applyWorkerRateLimitHeaders, checkWorkerRateLimit } from '../rateLimit'
 import type { WorkerRequestContext } from '../types';
 import { timingSafeStringEqual, unsealOAuthTransaction, verifyGoogleIdToken } from './crypto';
 import {
+  DEFAULT_OAUTH_RETURN_TO,
   OAUTH_TX_COOKIE_NAME,
   WorkerUserAuthConfigError,
   WorkerUserAuthStorageError,
   applyWorkerAuthSecurityHeaders,
+  buildOAuthErrorRedirectUrl,
   buildPopupCallbackHtml,
   clearOAuthTxCookie,
   clearUserSessionCookie,
@@ -26,6 +28,7 @@ import {
   getGoogleOAuthConfigStatus,
   invalidateUserSessionFromRequest,
   parseRequestCookies,
+  sanitizeOAuthReturnTo,
   setOAuthTxCookie,
   setUserSessionCookie,
   upsertGoogleUser,
@@ -120,13 +123,15 @@ export async function handleWorkerAuthRoutes(
     const rawMode = (url.searchParams.get('mode') || 'redirect').trim().toLowerCase();
     const mode: 'redirect' | 'popup' = rawMode === 'popup' ? 'popup' : 'redirect';
     const formatJson = url.searchParams.get('format') === 'json';
+    const returnTo = sanitizeOAuthReturnTo(url.searchParams.get('returnTo'));
 
     try {
       const { authorizationUrl, sealedTxCookie } = await createGoogleAuthorizationStart(
         request,
         mode,
         env,
-        nowMsFn()
+        nowMsFn(),
+        returnTo
       );
       setOAuthTxCookie(request, headers, sealedTxCookie, mode, env);
 
@@ -178,18 +183,25 @@ export async function handleWorkerAuthRoutes(
     const respondCallbackResult = (
       mode: 'redirect' | 'popup',
       success: boolean,
-      errorCode?: string
+      errorCode?: string,
+      returnTo?: string | null
     ): Response => {
+      const safeReturnTo = sanitizeOAuthReturnTo(returnTo);
       if (mode === 'popup') {
         headers.set('Content-Type', 'text/html; charset=utf-8');
-        return new Response(buildPopupCallbackHtml({ success, errorCode }), {
-          status: 200,
-          headers,
-        });
+        return new Response(
+          buildPopupCallbackHtml({ success, errorCode, returnTo: safeReturnTo }),
+          {
+            status: 200,
+            headers,
+          }
+        );
       }
       return authRedirect(
         headers,
-        success ? '/account' : `/?auth_error=${encodeURIComponent(errorCode || 'auth_failed')}`
+        success
+          ? safeReturnTo || DEFAULT_OAUTH_RETURN_TO
+          : buildOAuthErrorRedirectUrl(errorCode, safeReturnTo)
       );
     };
 
@@ -206,11 +218,12 @@ export async function handleWorkerAuthRoutes(
       ? await unsealOAuthTransaction(rawTxCookie, config.sessionSecret, nowMsFn())
       : null;
     const mode: 'redirect' | 'popup' = tx?.mode === 'popup' ? 'popup' : 'redirect';
+    const txReturnTo = sanitizeOAuthReturnTo(tx?.returnTo);
 
     const oauthError = (url.searchParams.get('error') || '').trim();
     if (oauthError) {
       const safeCode = oauthError === 'access_denied' ? 'access_denied' : 'google_error';
-      return respondCallbackResult(mode, false, safeCode);
+      return respondCallbackResult(mode, false, safeCode, txReturnTo);
     }
 
     const code = (url.searchParams.get('code') || '').trim();
@@ -231,7 +244,7 @@ export async function handleWorkerAuthRoutes(
     }
 
     if (!tx || !code || !returnedState || !timingSafeStringEqual(tx.state, returnedState)) {
-      return respondCallbackResult(mode, false, 'invalid_state');
+      return respondCallbackResult(mode, false, 'invalid_state', txReturnTo);
     }
 
     try {
@@ -261,12 +274,12 @@ export async function handleWorkerAuthRoutes(
       );
       setUserSessionCookie(request, headers, signedCookie, env);
 
-      return respondCallbackResult(mode, true);
+      return respondCallbackResult(mode, true, undefined, txReturnTo);
     } catch (err) {
       console.error('Google OAuth callback failed:', err instanceof Error ? err.message : err);
       const errCode =
         err instanceof WorkerUserAuthStorageError ? 'storage_unavailable' : 'verification_failed';
-      return respondCallbackResult(mode, false, errCode);
+      return respondCallbackResult(mode, false, errCode, txReturnTo);
     }
   }
 

@@ -83,10 +83,12 @@ import {
   applyRateLimitHeaders,
 } from './rateLimit';
 import {
+  DEFAULT_OAUTH_RETURN_TO,
   OAUTH_TX_COOKIE_NAME,
   UserAuthConfigError,
   UserAuthStorageError,
   applyAuthSecurityHeaders,
+  buildOAuthErrorRedirectUrl,
   buildPopupCallbackHtml,
   clearOAuthTxCookie,
   clearUserSessionCookie,
@@ -100,6 +102,7 @@ import {
   isHttpsRequest,
   parseCookies,
   resolveRequestOrigin,
+  sanitizeOAuthReturnTo,
   setOAuthTxCookie,
   setUserSessionCookie,
   timingSafeStringEqual,
@@ -485,9 +488,14 @@ export async function handleApiRequest(
         const rawMode = (parsedUrl.searchParams.get('mode') || 'redirect').trim().toLowerCase();
         const mode: 'redirect' | 'popup' = rawMode === 'popup' ? 'popup' : 'redirect';
         const formatJson = parsedUrl.searchParams.get('format') === 'json';
+        const returnTo = sanitizeOAuthReturnTo(parsedUrl.searchParams.get('returnTo'));
 
         try {
-          const { authorizationUrl, sealedTxCookie } = createGoogleAuthorizationStart(req, mode);
+          const { authorizationUrl, sealedTxCookie } = createGoogleAuthorizationStart(
+            req,
+            mode,
+            returnTo
+          );
           setOAuthTxCookie(req, res, sealedTxCookie, mode);
 
           if (formatJson) {
@@ -542,18 +550,22 @@ export async function handleApiRequest(
         const respondCallbackResult = (
           mode: 'redirect' | 'popup',
           success: boolean,
-          errorCode?: string
+          errorCode?: string,
+          returnTo?: string | null
         ) => {
+          const safeReturnTo = sanitizeOAuthReturnTo(returnTo);
           if (mode === 'popup') {
             res.statusCode = 200;
             res.setHeader('Content-Type', 'text/html; charset=utf-8');
-            res.end(buildPopupCallbackHtml({ success, errorCode }));
+            res.end(buildPopupCallbackHtml({ success, errorCode, returnTo: safeReturnTo }));
             return;
           }
           res.statusCode = 302;
           res.setHeader(
             'Location',
-            success ? '/account' : `/?auth_error=${encodeURIComponent(errorCode || 'auth_failed')}`
+            success
+              ? safeReturnTo || DEFAULT_OAUTH_RETURN_TO
+              : buildOAuthErrorRedirectUrl(errorCode, safeReturnTo)
           );
           res.end();
         };
@@ -572,11 +584,12 @@ export async function handleApiRequest(
           ? unsealOAuthTransaction(rawTxCookie, config.sessionSecret)
           : null;
         const mode: 'redirect' | 'popup' = tx?.mode === 'popup' ? 'popup' : 'redirect';
+        const txReturnTo = sanitizeOAuthReturnTo(tx?.returnTo);
 
         const oauthError = (parsedUrl.searchParams.get('error') || '').trim();
         if (oauthError) {
           const safeCode = oauthError === 'access_denied' ? 'access_denied' : 'google_error';
-          respondCallbackResult(mode, false, safeCode);
+          respondCallbackResult(mode, false, safeCode, txReturnTo);
           return true;
         }
 
@@ -597,7 +610,7 @@ export async function handleApiRequest(
         }
 
         if (!tx || !code || !returnedState || !timingSafeStringEqual(tx.state, returnedState)) {
-          respondCallbackResult(mode, false, 'invalid_state');
+          respondCallbackResult(mode, false, 'invalid_state', txReturnTo);
           return true;
         }
 
@@ -620,12 +633,12 @@ export async function handleApiRequest(
           const { signedCookie } = await createUserSession(savedUser, req, config.sessionSecret);
           setUserSessionCookie(req, res, signedCookie);
 
-          respondCallbackResult(mode, true);
+          respondCallbackResult(mode, true, undefined, txReturnTo);
           return true;
         } catch (err) {
           console.error('Google OAuth callback failed:', err instanceof Error ? err.message : err);
           const errCode = err instanceof UserAuthStorageError ? 'storage_unavailable' : 'verification_failed';
-          respondCallbackResult(mode, false, errCode);
+          respondCallbackResult(mode, false, errCode, txReturnTo);
           return true;
         }
       }

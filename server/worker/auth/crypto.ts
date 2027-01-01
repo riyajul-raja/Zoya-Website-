@@ -18,6 +18,7 @@ export interface OAuthTransactionPayload {
   codeVerifier: string;
   redirectUri: string;
   mode: 'redirect' | 'popup';
+  returnTo?: string;
   createdAt: number;
   exp: number;
 }
@@ -265,7 +266,8 @@ export async function unsealOAuthTransaction(
       typeof parsed.nonce !== 'string' ||
       typeof parsed.codeVerifier !== 'string' ||
       typeof parsed.redirectUri !== 'string' ||
-      typeof parsed.exp !== 'number'
+      typeof parsed.exp !== 'number' ||
+      (parsed.returnTo !== undefined && typeof parsed.returnTo !== 'string')
     ) {
       return null;
     }

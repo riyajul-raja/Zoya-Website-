@@ -30,6 +30,52 @@ export const OAUTH_TX_COOKIE_NAME = 'zoya_oauth_tx';
 
 export const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 export const OAUTH_TX_TTL_SECONDS = 60 * 10; // 10 minutes
+export const DEFAULT_OAUTH_RETURN_TO = '/account';
+export const PURCHASE_RESUME_RETURN_TO = '/?resume_purchase=1#pricing';
+
+const ALLOWED_OAUTH_RETURN_PATHS = new Set<string>([
+  '/',
+  '/#pricing',
+  PURCHASE_RESUME_RETURN_TO,
+  '/account',
+  '/about',
+  '/contact',
+  '/privacy',
+  '/terms',
+  '/refund',
+  '/delivery',
+]);
+
+/**
+ * Strictly allowlists same-origin relative return targets for OAuth callbacks.
+ * Rejects external URLs, protocol-relative paths, control characters, and unknown paths.
+ */
+export function sanitizeOAuthReturnTo(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 128 ||
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('\\') ||
+    /[\s\r\n\0]/.test(trimmed)
+  ) {
+    return null;
+  }
+  return ALLOWED_OAUTH_RETURN_PATHS.has(trimmed) ? trimmed : null;
+}
+
+export function buildOAuthErrorRedirectUrl(
+  errorCode: string | undefined,
+  returnTo?: string | null
+): string {
+  const safeCode = encodeURIComponent(errorCode || 'auth_failed');
+  if (returnTo === PURCHASE_RESUME_RETURN_TO) {
+    return `/?auth_error=${safeCode}&resume_purchase=1#pricing`;
+  }
+  return `/?auth_error=${safeCode}`;
+}
 
 export class WorkerUserAuthConfigError extends Error {
   public readonly status = 503;
@@ -354,7 +400,8 @@ export async function createGoogleAuthorizationStart(
   request: Request,
   mode: 'redirect' | 'popup',
   env: Partial<WorkerEnv>,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  returnTo?: string | null
 ): Promise<{
   authorizationUrl: string;
   sealedTxCookie: string;
@@ -363,6 +410,7 @@ export async function createGoogleAuthorizationStart(
   const redirectUri = resolveGoogleRedirectUri(request, config.redirectUriOverride, env);
   const { state, nonce, codeVerifier, codeChallenge } = await generateOAuthSecurityParams();
   const nowSec = Math.floor(nowMs / 1000);
+  const safeReturnTo = sanitizeOAuthReturnTo(returnTo);
 
   const txPayload: OAuthTransactionPayload = {
     state,
@@ -370,6 +418,7 @@ export async function createGoogleAuthorizationStart(
     codeVerifier,
     redirectUri,
     mode,
+    ...(safeReturnTo ? { returnTo: safeReturnTo } : {}),
     createdAt: nowSec,
     exp: nowSec + OAUTH_TX_TTL_SECONDS,
   };
@@ -671,21 +720,24 @@ export async function invalidateUserSessionFromRequest(
 export function buildPopupCallbackHtml(options: {
   success: boolean;
   errorCode?: string;
+  returnTo?: string | null;
 }): string {
   const safeError = options.errorCode ? options.errorCode.replace(/[^a-z0-9_]/gi, '') : '';
+  const safeReturnTo = sanitizeOAuthReturnTo(options.returnTo);
   const fallbackUrl = options.success
-    ? '/account'
-    : `/?auth_error=${encodeURIComponent(safeError || 'auth_failed')}`;
+    ? safeReturnTo || DEFAULT_OAUTH_RETURN_TO
+    : buildOAuthErrorRedirectUrl(safeError || 'auth_failed', safeReturnTo);
 
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="robots" content="noindex, nofollow" />
   <title>Zoya Voice Assistant Sign-In</title>
 </head>
-<body style="background:#0d0a14;color:#f4f4f5;font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;">
-  <p style="font-size:14px;opacity:0.85;">${options.success ? 'Sign-in complete. Returning to Zoya Voice Assistant...' : 'Unable to complete sign-in. Returning to Zoya Voice Assistant...'}</p>
+<body style="box-sizing:border-box;background:#0d0a14;color:#f4f4f5;font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100dvh;margin:0;padding:16px;text-align:center;">
+  <p style="font-size:14px;opacity:0.85;line-height:1.5;">${options.success ? 'Sign-in complete. Returning to Zoya Voice Assistant...' : 'Unable to complete sign-in. Returning to Zoya Voice Assistant...'}</p>
   <script>
     (function () {
       try {

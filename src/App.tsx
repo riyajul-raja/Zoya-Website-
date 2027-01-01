@@ -128,6 +128,7 @@ export default function App() {
   const [loginOpen, setLoginOpen] = useState(false);
   const [loginMessage, setLoginMessage] = useState<string | null>(null);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginReturnTo, setLoginReturnTo] = useState<string>('/account');
   const [resumePurchaseSignal, setResumePurchaseSignal] = useState<ResumePurchaseSignal | null>(
     null
   );
@@ -282,10 +283,18 @@ export default function App() {
     let isCancelled = false;
     fetchLatestRelease();
 
-    const stripAuthErrorParam = () => {
+    const stripAuthQueryParams = () => {
       const currentParams = new URLSearchParams(window.location.search);
-      if (!currentParams.has('auth_error')) return;
-      currentParams.delete('auth_error');
+      let changed = false;
+      if (currentParams.has('auth_error')) {
+        currentParams.delete('auth_error');
+        changed = true;
+      }
+      if (currentParams.has('resume_purchase')) {
+        currentParams.delete('resume_purchase');
+        changed = true;
+      }
+      if (!changed) return;
       const remainingQuery = currentParams.toString();
       const cleanUrl = `${window.location.pathname}${remainingQuery ? `?${remainingQuery}` : ''}${window.location.hash}`;
       window.history.replaceState({}, '', cleanUrl);
@@ -295,19 +304,22 @@ export default function App() {
     const authErrorParam = params.get('auth_error');
     const normalizedAuthError = authErrorParam ? authErrorParam.trim().toLowerCase() : null;
     const isInvalidStateError = normalizedAuthError === 'invalid_state';
+    const hasResumePurchaseParam = params.get('resume_purchase') === '1';
 
     const pendingPurchaseAtLoad = readPendingPurchaseIntent();
+    const shouldResumePurchaseAtLoad = Boolean(pendingPurchaseAtLoad || hasResumePurchaseParam);
     if (authErrorParam && !isInvalidStateError) {
       const mapped = mapAuthErrorCode(authErrorParam);
+      setLoginReturnTo(shouldResumePurchaseAtLoad ? '/?resume_purchase=1#pricing' : '/account');
       setLoginMessage(
-        pendingPurchaseAtLoad
+        shouldResumePurchaseAtLoad
           ? 'Sign in with Google to purchase your Zoya Lifetime License.'
           : null
       );
       setLoginError(mapped);
       setLoginOpen(true);
-      stripAuthErrorParam();
-      if (pendingPurchaseAtLoad) {
+      stripAuthQueryParams();
+      if (shouldResumePurchaseAtLoad) {
         setActiveView('home');
         window.history.replaceState({ view: 'home' }, '', '/#pricing');
       }
@@ -319,21 +331,22 @@ export default function App() {
       if (isCancelled) return;
 
       const pendingPurchase = readPendingPurchaseIntent();
+      const shouldResumePurchase = Boolean(pendingPurchase || hasResumePurchaseParam);
 
       if (isInvalidStateError) {
-        stripAuthErrorParam();
+        stripAuthQueryParams();
         if (verifiedUser) {
           setAuthUser(verifiedUser);
           setLoginError(null);
           setLoginMessage(null);
           setLoginOpen(false);
-          if (pendingPurchase) {
+          if (shouldResumePurchase) {
             clearPendingPurchaseIntent();
             setActiveView('home');
             window.history.replaceState({ view: 'home' }, '', '/#pricing');
             setResumePurchaseSignal({
               nonce: Date.now(),
-              customerPhone: pendingPurchase.customerPhone,
+              customerPhone: pendingPurchase?.customerPhone,
             });
             return;
           }
@@ -341,21 +354,46 @@ export default function App() {
           return;
         }
 
-        if (requestedAccountRoute || pendingPurchase) {
+        if (requestedAccountRoute || shouldResumePurchase) {
           setActiveView('home');
-          window.history.replaceState({ view: 'home' }, '', pendingPurchase ? '/#pricing' : '/');
+          window.history.replaceState({ view: 'home' }, '', shouldResumePurchase ? '/#pricing' : '/');
         }
+        setLoginReturnTo(shouldResumePurchase ? '/?resume_purchase=1#pricing' : '/account');
         setLoginMessage(
-          pendingPurchase ? 'Sign in with Google to purchase your Zoya Lifetime License.' : null
+          shouldResumePurchase ? 'Sign in with Google to purchase your Zoya Lifetime License.' : null
         );
         setLoginError(mapAuthErrorCode(authErrorParam));
         setLoginOpen(true);
         return;
       }
 
+      if (hasResumePurchaseParam && !requestedAccountRoute) {
+        stripAuthQueryParams();
+        if (verifiedUser) {
+          clearPendingPurchaseIntent();
+          setActiveView('home');
+          setLoginOpen(false);
+          setLoginMessage(null);
+          setLoginError(null);
+          window.history.replaceState({ view: 'home' }, '', '/#pricing');
+          setResumePurchaseSignal({
+            nonce: Date.now(),
+            customerPhone: pendingPurchase?.customerPhone,
+          });
+          return;
+        }
+        if (!authErrorParam) {
+          setLoginReturnTo('/?resume_purchase=1#pricing');
+          setLoginMessage('Sign in with Google to purchase your Zoya Lifetime License.');
+          setLoginError(null);
+          setLoginOpen(true);
+        }
+        return;
+      }
+
       if (requestedAccountRoute) {
         if (verifiedUser) {
-          if (pendingPurchase) {
+          if (shouldResumePurchase) {
             clearPendingPurchaseIntent();
             setActiveView('home');
             setLoginOpen(false);
@@ -364,7 +402,7 @@ export default function App() {
             window.history.replaceState({ view: 'home' }, '', '/#pricing');
             setResumePurchaseSignal({
               nonce: Date.now(),
-              customerPhone: pendingPurchase.customerPhone,
+              customerPhone: pendingPurchase?.customerPhone,
             });
             return;
           }
@@ -372,9 +410,10 @@ export default function App() {
         } else {
           // Direct unauthenticated access to /account redirects to homepage and opens Login Card
           setActiveView('home');
-          window.history.replaceState({ view: 'home' }, '', pendingPurchase ? '/#pricing' : '/');
+          window.history.replaceState({ view: 'home' }, '', shouldResumePurchase ? '/#pricing' : '/');
+          setLoginReturnTo(shouldResumePurchase ? '/?resume_purchase=1#pricing' : '/account');
           setLoginMessage(
-            pendingPurchase
+            shouldResumePurchase
               ? 'Sign in with Google to purchase your Zoya Lifetime License.'
               : 'Sign in with Google to access your account dashboard.'
           );
@@ -589,6 +628,7 @@ export default function App() {
             onOpenLogin={() => {
               clearPendingPurchaseIntent();
               setResumePurchaseSignal(null);
+              setLoginReturnTo('/account');
               setLoginMessage(null);
               setLoginError(null);
               setLoginOpen(true);
@@ -619,6 +659,7 @@ export default function App() {
               authLoading={authLoading}
               onRequireLogin={(message, options) => {
                 savePendingPurchaseIntent(options?.customerPhone);
+                setLoginReturnTo('/?resume_purchase=1#pricing');
                 setLoginError(null);
                 setLoginMessage(
                   message || 'Sign in with Google to purchase your Zoya Lifetime License.'
@@ -693,6 +734,7 @@ export default function App() {
         onOpenTerms={() => setTermsOpen(true)}
         initialMessage={loginMessage}
         initialError={loginError}
+        returnTo={loginReturnTo}
       />
 
       {/* Modals for Terms of Service & Direct Creator Contact */}

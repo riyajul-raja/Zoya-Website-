@@ -13,6 +13,7 @@ interface LoginModalProps {
   onOpenTerms: () => void;
   initialMessage?: string | null;
   initialError?: string | null;
+  returnTo?: string | null;
 }
 
 const AUTH_ERROR_MESSAGES: Record<string, string> = {
@@ -43,6 +44,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   onOpenTerms,
   initialMessage = null,
   initialError = null,
+  returnTo = null,
 }) => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(initialError);
@@ -91,7 +93,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => {
-      document.body.style.overflow = previousOverflow;
+      document.body.style.overflow = previousOverflow === 'hidden' ? '' : previousOverflow;
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [isOpen, isSubmitting, onClose]);
@@ -140,14 +142,19 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     })();
 
     const mode: 'popup' | 'redirect' = isInsideIframe ? 'popup' : 'redirect';
+    const startParams = new URLSearchParams({ mode });
+    if (returnTo && returnTo.startsWith('/') && !returnTo.startsWith('//')) {
+      startParams.set('returnTo', returnTo);
+    }
 
     if (mode === 'redirect') {
-      window.location.assign('/api/auth/google/start?mode=redirect');
+      window.location.assign(`/api/auth/google/start?${startParams.toString()}`);
       return;
     }
 
     try {
-      const response = await fetch('/api/auth/google/start?mode=popup&format=json', {
+      startParams.set('format', 'json');
+      const response = await fetch(`/api/auth/google/start?${startParams.toString()}`, {
         method: 'GET',
         credentials: 'include',
         cache: 'no-store',
@@ -174,8 +181,14 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       }
 
       // Popup mode for embedded preview environments where Google blocks iframe navigation
-      const width = 520;
-      const height = 640;
+      const availWidth = typeof window.screen?.availWidth === 'number' && window.screen.availWidth > 0
+        ? window.screen.availWidth
+        : 520;
+      const availHeight = typeof window.screen?.availHeight === 'number' && window.screen.availHeight > 0
+        ? window.screen.availHeight
+        : 640;
+      const width = Math.min(520, availWidth);
+      const height = Math.min(640, availHeight);
       const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
       const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
 
