@@ -47,7 +47,7 @@ export interface FirestoreWorkerEnv {
   GITHUB_RELEASES_OWNER?: string;
   GITHUB_RELEASES_REPO?: string;
 
-  // Cashfree Payment Gateway bindings ('sandbox' | 'production')
+  // Cashfree Payment Gateway bindings (production-only)
   CASHFREE_CLIENT_ID?: string;
   CASHFREE_SECRET_KEY?: string;
   CASHFREE_ENV?: string;
@@ -55,7 +55,6 @@ export interface FirestoreWorkerEnv {
 
   // Deployment environment safety controls
   ZOYA_ENVIRONMENT?: string;
-  ALLOW_ISOLATED_SANDBOX_WORKER?: string;
   ALLOW_STAGING_RELEASE_PUBLISH?: string;
 }
 

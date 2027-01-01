@@ -3,8 +3,6 @@ import { handleWorkerAuthRoutes } from './auth/routes';
 import { createWorkerFirestoreAdapterFromEnv } from './firestore/adapter';
 import {
   PRODUCTION_ENVIRONMENT,
-  SANDBOX_ENVIRONMENT,
-  isIsolatedSandboxWorkerEnvironment,
   isNonProductionEnvironment,
 } from './firestore/auth';
 import { handleWorkerAccountRoutes, handleWorkerLicenseRoutes } from './licenses/routes';
@@ -54,14 +52,10 @@ function handleHealthCheck(context: WorkerRequestContext): Response {
     );
   }
 
-  const isIsolatedSandbox = isIsolatedSandboxWorkerEnvironment(context.env);
   const rawCashfreeEnv = String(context.env.CASHFREE_ENV || '').trim().toLowerCase();
-  const cashfreeEnvironment =
-    rawCashfreeEnv === 'sandbox' || rawCashfreeEnv === 'production'
-      ? rawCashfreeEnv
-      : 'unconfigured';
+  const cashfreeEnvironment = rawCashfreeEnv === 'production' ? 'production' : 'unconfigured';
   let cashfreePayments = false;
-  if (cashfreeEnvironment !== 'unconfigured') {
+  if (cashfreeEnvironment === 'production') {
     try {
       getCashfreeConfig(context.env);
       cashfreePayments = true;
@@ -76,7 +70,7 @@ function handleHealthCheck(context: WorkerRequestContext): Response {
     service: 'zoyalive-worker',
     status: 'healthy',
     runtime: 'cloudflare-workers',
-    environment: isIsolatedSandbox ? SANDBOX_ENVIRONMENT : PRODUCTION_ENVIRONMENT,
+    environment: PRODUCTION_ENVIRONMENT,
     phase: 'free-tier-github-stream',
     timestamp: new Date(context.nowMsFn()).toISOString(),
     capabilities: {
@@ -119,7 +113,7 @@ export async function handleWorkerApiRequest(
   ctx: WorkerExecutionContext,
   overrides?: WorkerRuntimeOverrides
 ): Promise<Response> {
-  if (isNonProductionEnvironment(env) && !isIsolatedSandboxWorkerEnvironment(env)) {
+  if (isNonProductionEnvironment(env)) {
     return errorResponse(
       503,
       'This Worker is production-only and refuses to run in a non-production environment.',

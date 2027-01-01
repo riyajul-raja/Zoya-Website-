@@ -1,9 +1,9 @@
 /**
- * Client-side Cashfree Web Checkout helper ('sandbox' | 'production').
+ * Client-side Cashfree Web Checkout helper (Production-only).
  *
  * Security boundaries:
- * - Selects checkout SDK mode strictly from the server-returned `order.environment`.
- * - Maintains an isolated SDK instance cache per environment.
+ * - Initializes Cashfree Web Checkout SDK exclusively in 'production' mode.
+ * - Rejects non-production environments fail-closed.
  * - Never holds or references any Cashfree secret key.
  * - Never sends or overrides payment amount/currency/discount from the frontend.
  * - Never treats browser checkout callbacks or redirect query params as proof of payment;
@@ -13,8 +13,9 @@
 import type { CashfreeCheckoutResult, CashfreeInstance } from '@cashfreepayments/cashfree-js';
 import type { AccountDashboardPayload, UserLicenseSummary } from '../types/account';
 
-export type CashfreeEnvironment = 'sandbox' | 'production';
+export type CashfreeEnvironment = 'production';
 
+export const CASHFREE_CHECKOUT_MODE: CashfreeEnvironment = 'production';
 export const EXPECTED_LIFETIME_AMOUNT_INR = 299;
 export const EXPECTED_CURRENCY = 'INR' as const;
 
@@ -98,7 +99,7 @@ export function extractVerifiedOrderIdFromSearch(search: string): string | null 
 }
 
 export function isValidCashfreeEnvironment(raw: unknown): raw is CashfreeEnvironment {
-  return raw === 'sandbox' || raw === 'production';
+  return raw === 'production';
 }
 
 export function isValidCashfreeOrderPayload(
@@ -420,59 +421,61 @@ export async function fetchCashfreeOrderStatus(
   };
 }
 
-const cashfreeSdkCache = new Map<CashfreeEnvironment, Promise<CashfreeInstance>>();
+let cachedProductionSdkPromise: Promise<CashfreeInstance> | null = null;
 
 export function resolveCashfreeSdkCacheSize(): number {
-  return cashfreeSdkCache.size;
+  return cachedProductionSdkPromise ? 1 : 0;
 }
 
 export function clearCashfreeSdkCache(): void {
-  cashfreeSdkCache.clear();
+  cachedProductionSdkPromise = null;
 }
 
 export async function loadCashfreeSdk(
-  mode: CashfreeEnvironment,
+  mode: CashfreeEnvironment = CASHFREE_CHECKOUT_MODE,
   loaderOverride?: (options: { mode: CashfreeEnvironment }) => Promise<CashfreeInstance | null>
 ): Promise<CashfreeInstance> {
   if (!isValidCashfreeEnvironment(mode)) {
-    throw new Error('Invalid Cashfree checkout environment.');
+    throw new Error('Only Cashfree production checkout mode is supported.');
   }
 
-  const cached = !loaderOverride ? cashfreeSdkCache.get(mode) : undefined;
-  if (cached) {
-    return cached;
+  if (!loaderOverride && cachedProductionSdkPromise) {
+    return cachedProductionSdkPromise;
   }
 
   const initPromise = (async () => {
     const loadFn =
       loaderOverride ?? (await import('@cashfreepayments/cashfree-js')).load;
-    const instance = await loadFn({ mode });
+    const instance = await loadFn({ mode: CASHFREE_CHECKOUT_MODE });
     if (!instance || typeof instance.checkout !== 'function') {
       throw new Error('Cashfree Web Checkout SDK failed to initialize.');
     }
     return instance;
   })().catch((err) => {
     if (!loaderOverride) {
-      cashfreeSdkCache.delete(mode);
+      cachedProductionSdkPromise = null;
     }
     throw err;
   });
 
   if (!loaderOverride) {
-    cashfreeSdkCache.set(mode, initPromise);
+    cachedProductionSdkPromise = initPromise;
   }
   return initPromise;
 }
 
 export async function launchCashfreeCheckout(
   paymentSessionId: string,
-  mode: CashfreeEnvironment
+  mode: CashfreeEnvironment = CASHFREE_CHECKOUT_MODE
 ): Promise<CashfreeCheckoutResult> {
   const cleanSessionId = typeof paymentSessionId === 'string' ? paymentSessionId.trim() : '';
   if (!cleanSessionId) {
     throw new Error('Missing Cashfree payment session ID.');
   }
-  const cashfree = await loadCashfreeSdk(mode);
+  if (!isValidCashfreeEnvironment(mode)) {
+    throw new Error('Only Cashfree production checkout mode is supported.');
+  }
+  const cashfree = await loadCashfreeSdk(CASHFREE_CHECKOUT_MODE);
   return cashfree.checkout({
     paymentSessionId: cleanSessionId,
     redirectTarget: '_modal',

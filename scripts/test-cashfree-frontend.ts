@@ -23,9 +23,9 @@ function makeOrder(overrides?: Partial<SafePaymentOrderView>): SafePaymentOrderV
     orderId: 'zoya_ord_1798710000000_abcdef1234',
     amount: 299,
     currency: 'INR',
-    environment: 'sandbox',
+    environment: 'production',
     status: 'PENDING',
-    paymentSessionId: 'session_sandbox_test_123',
+    paymentSessionId: 'session_prod_test_123',
     licenseId: null,
     maskedKey: null,
     cfPaymentId: null,
@@ -45,23 +45,26 @@ async function runTests() {
     console.log(`PASS: ${name}`);
   };
 
-  await check('Environment validator accepts only sandbox and production', () => {
-    assert.equal(isValidCashfreeEnvironment('sandbox'), true);
+  await check('Environment validator accepts only production and rejects sandbox/unknown values', () => {
     assert.equal(isValidCashfreeEnvironment('production'), true);
+    assert.equal(isValidCashfreeEnvironment('sandbox'), false);
     assert.equal(isValidCashfreeEnvironment('staging'), false);
     assert.equal(isValidCashfreeEnvironment('prod'), false);
     assert.equal(isValidCashfreeEnvironment(''), false);
-    assert.equal(isValidCashfreeOrderPayload(makeOrder({ environment: 'sandbox' })), true);
     assert.equal(isValidCashfreeOrderPayload(makeOrder({ environment: 'production' })), true);
     assert.equal(
-      isValidCashfreeOrderPayload(makeOrder({ environment: 'staging' as 'sandbox' })),
+      isValidCashfreeOrderPayload(makeOrder({ environment: 'sandbox' as 'production' })),
+      false
+    );
+    assert.equal(
+      isValidCashfreeOrderPayload(makeOrder({ environment: 'staging' as 'production' })),
       false
     );
   });
 
-  await check('SDK loader selects mode strictly and rejects invalid modes', async () => {
+  await check('SDK loader initializes strictly in production mode and rejects non-production modes', async () => {
     const loadedModes: string[] = [];
-    const mockLoader = async ({ mode }: { mode: 'sandbox' | 'production' }) => {
+    const mockLoader = async ({ mode }: { mode: 'production' }) => {
       loadedModes.push(mode);
       return {
         checkout: async () => ({}),
@@ -69,12 +72,12 @@ async function runTests() {
     };
 
     clearCashfreeSdkCache();
-    await loadCashfreeSdk('sandbox', mockLoader);
     await loadCashfreeSdk('production', mockLoader);
-    assert.deepEqual(loadedModes, ['sandbox', 'production']);
+    assert.deepEqual(loadedModes, ['production']);
     assert.equal(resolveCashfreeSdkCacheSize(), 0);
 
-    await assert.rejects(() => loadCashfreeSdk('staging' as 'sandbox', mockLoader));
+    await assert.rejects(() => loadCashfreeSdk('sandbox' as 'production', mockLoader));
+    await assert.rejects(() => loadCashfreeSdk('staging' as 'production', mockLoader));
   });
 
   await check('Mobile normalization accepts valid Indian formats and rejects invalid input', () => {
@@ -98,37 +101,28 @@ async function runTests() {
     assert.equal(isSafePaymentOrderId('not_a_zoya_order'), false);
   });
 
-  await check('Order creation sends ONLY customerPhone (never amount/currency) and validates sandbox & production responses', async () => {
+  await check('Order creation sends ONLY customerPhone (never amount/currency) and validates production responses', async () => {
     let sentUrl = '';
     let sentInit: RequestInit | undefined;
-    const sandboxResult = await createCashfreeOrder('+91 98765 43210', async (input, init) => {
+    const prodResult = await createCashfreeOrder('+91 98765 43210', async (input, init) => {
       sentUrl = String(input);
       sentInit = init;
-      return new Response(JSON.stringify({ success: true, order: makeOrder({ environment: 'sandbox' }) }), {
-        status: 201,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      return new Response(
+        JSON.stringify({
+          success: true,
+          order: makeOrder({ environment: 'production', paymentSessionId: 'session_prod_123' }),
+        }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } }
+      );
     });
-    assert.equal(sandboxResult.ok, true);
-    if (sandboxResult.ok) assert.equal(sandboxResult.order.environment, 'sandbox');
+    assert.equal(prodResult.ok, true);
+    if (prodResult.ok) assert.equal(prodResult.order.environment, 'production');
     assert.equal(sentUrl, '/api/payments/cashfree/orders');
     assert.equal(sentInit?.method, 'POST');
     assert.equal(sentInit?.credentials, 'include');
     const body = JSON.parse(String(sentInit?.body || '{}')) as Record<string, unknown>;
     assert.deepEqual(Object.keys(body), ['customerPhone']);
     assert.equal(body.customerPhone, '9876543210');
-
-    const prodResult = await createCashfreeOrder('9876543210', async () =>
-      new Response(
-        JSON.stringify({
-          success: true,
-          order: makeOrder({ environment: 'production', paymentSessionId: 'session_prod_123' }),
-        }),
-        { status: 201, headers: { 'Content-Type': 'application/json' } }
-      )
-    );
-    assert.equal(prodResult.ok, true);
-    if (prodResult.ok) assert.equal(prodResult.order.environment, 'production');
   });
 
   await check('Order creation rejects unauthenticated 401, duplicate 409, upstream 503, and tampered/unknown-env payloads', async () => {
@@ -163,11 +157,23 @@ async function runTests() {
     assert.equal(fail.ok, false);
     if (!fail.ok) assert.equal(fail.status, 503);
 
+    const sandboxEnvOrder = await createCashfreeOrder('9876543210', async () =>
+      new Response(
+        JSON.stringify({
+          success: true,
+          order: makeOrder({ environment: 'sandbox' as 'production' }),
+        }),
+        { status: 201 }
+      )
+    );
+    assert.equal(sandboxEnvOrder.ok, false);
+    if (!sandboxEnvOrder.ok) assert.equal(sandboxEnvOrder.code, 'INVALID_ORDER_RESPONSE');
+
     const wrongEnv = await createCashfreeOrder('9876543210', async () =>
       new Response(
         JSON.stringify({
           success: true,
-          order: makeOrder({ environment: 'staging' as 'sandbox' }),
+          order: makeOrder({ environment: 'staging' as 'production' }),
         }),
         { status: 201 }
       )

@@ -23,7 +23,7 @@
     "GITHUB_RELEASES_REPO": "Zoya-Releases",
     "PUBLIC_SITE_URL": "https://zoya.voicehq.workers.dev",
     "ALLOW_STAGING_RELEASE_PUBLISH": "false",
-    "CASHFREE_ENV": "sandbox",
+    "CASHFREE_ENV": "production",
     "CASHFREE_API_VERSION": "2025-01-01"
   },
   "secrets": {

@@ -1,13 +1,12 @@
 /**
  * Cashfree Payment Gateway types and server-locked constants.
- * Supports both 'sandbox' and 'production' environments with strict isolation.
+ * Production-only architecture ('production').
  */
 
-export type CashfreeEnvironment = 'sandbox' | 'production';
+export type CashfreeEnvironment = 'production';
 
 export const CASHFREE_LIFETIME_ORDER_AMOUNT_INR = 299;
 export const CASHFREE_ORDER_CURRENCY = 'INR' as const;
-export const CASHFREE_SANDBOX_BASE_URL = 'https://sandbox.cashfree.com/pg';
 export const CASHFREE_PRODUCTION_BASE_URL = 'https://api.cashfree.com/pg';
 export const CASHFREE_DEFAULT_API_VERSION = '2025-01-01';
 export const CASHFREE_WEBHOOK_MAX_SKEW_MS = 5 * 60 * 1000; // 5 minutes

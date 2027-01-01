@@ -1,5 +1,5 @@
 /**
- * Cloudflare Worker HTTP handlers for Cashfree Payment Gateway ('sandbox' | 'production'):
+ * Cloudflare Worker HTTP handlers for Cashfree Payment Gateway (Production):
  * - POST /api/payments/cashfree/orders (verified Google session + CSRF same-origin)
  * - GET  /api/payments/cashfree/orders/:orderId/status (verified Google session + owner check)
  * - POST /api/payments/cashfree/verify (verified Google session + CSRF same-origin + owner check)

@@ -2,11 +2,8 @@
  * Pure WebCrypto Cashfree PG API client & official webhook signature verifier.
  *
  * Security guarantees:
- * - Environment-aware ('sandbox' | 'production') with strict base URL selection:
- *   - sandbox    -> https://sandbox.cashfree.com/pg
- *   - production -> https://api.cashfree.com/pg
- * - Fails closed on unknown environment, missing/cross-environment credentials, or malformed API version.
- * - Blocks Cashfree production mode inside isolated sandbox Workers.
+ * - Production-only ('production') with strict base URL: https://api.cashfree.com/pg
+ * - Fails closed on non-production/unknown environment, missing/sandbox credentials, or malformed API version.
  * - Never logs or returns client secrets.
  * - Verifies Cashfree webhook HMAC-SHA256(timestamp + rawBody, secretKey) encoded in standard Base64
  *   using constant-time comparison and a replay-protection timestamp window.
@@ -14,7 +11,6 @@
 
 import { encodeUtf8, timingSafeStringEqual } from '../auth/crypto';
 import type { FetchLike } from '../firestore/auth';
-import { isIsolatedSandboxWorkerEnvironment } from '../firestore/auth';
 import type { WorkerEnv } from '../types';
 import {
   CASHFREE_DEFAULT_API_VERSION,
@@ -22,7 +18,6 @@ import {
   CASHFREE_ORDER_CURRENCY,
   CASHFREE_PRODUCTION_BASE_URL,
   CASHFREE_REQUEST_TIMEOUT_MS,
-  CASHFREE_SANDBOX_BASE_URL,
   CASHFREE_WEBHOOK_MAX_SKEW_MS,
   type CashfreeApiOrderResponse,
   type CashfreeApiPaymentItem,
@@ -34,7 +29,7 @@ export interface CashfreeConfig {
   secretKey: string;
   environment: CashfreeEnvironment;
   apiVersion: string;
-  baseUrl: typeof CASHFREE_SANDBOX_BASE_URL | typeof CASHFREE_PRODUCTION_BASE_URL;
+  baseUrl: typeof CASHFREE_PRODUCTION_BASE_URL;
 }
 
 export class CashfreeConfigError extends Error {
@@ -46,8 +41,7 @@ export class CashfreeConfigError extends Error {
       | 'CASHFREE_NOT_CONFIGURED'
       | 'CASHFREE_INVALID_ENVIRONMENT'
       | 'CASHFREE_INVALID_API_VERSION'
-      | 'CASHFREE_CREDENTIAL_ENVIRONMENT_MISMATCH'
-      | 'CASHFREE_SANDBOX_WORKER_PRODUCTION_BLOCKED' = 'CASHFREE_NOT_CONFIGURED'
+      | 'CASHFREE_CREDENTIAL_ENVIRONMENT_MISMATCH' = 'CASHFREE_NOT_CONFIGURED'
   ) {
     super(message);
     this.name = 'CashfreeConfigError';
@@ -97,10 +91,8 @@ function isValidApiVersionDate(raw: string): boolean {
   );
 }
 
-export function getCashfreeBaseUrl(
-  environment: CashfreeEnvironment
-): typeof CASHFREE_SANDBOX_BASE_URL | typeof CASHFREE_PRODUCTION_BASE_URL {
-  return environment === 'production' ? CASHFREE_PRODUCTION_BASE_URL : CASHFREE_SANDBOX_BASE_URL;
+export function getCashfreeBaseUrl(): typeof CASHFREE_PRODUCTION_BASE_URL {
+  return CASHFREE_PRODUCTION_BASE_URL;
 }
 
 /**
@@ -117,53 +109,37 @@ export function encodeStandardBase64(bytes: Uint8Array): string {
 }
 
 /**
- * Resolves and validates Cashfree PG credentials from server-side Worker bindings.
- * Strictly supports 'sandbox' and 'production' with fail-closed validation.
+ * Resolves and validates Cashfree PG production credentials from server-side Worker bindings.
+ * Strictly production-only: rejects sandbox or any unknown environment and fails closed.
  */
 export function getCashfreeConfig(env: Partial<WorkerEnv>): CashfreeConfig {
   const rawEnv = String(env.CASHFREE_ENV || '').trim().toLowerCase();
 
-  if (rawEnv !== 'sandbox' && rawEnv !== 'production') {
+  if (rawEnv !== 'production') {
     throw new CashfreeConfigError(
-      'CASHFREE_ENV must be explicitly set to "sandbox" or "production".',
+      'CASHFREE_ENV must be explicitly set to "production".',
       'CASHFREE_INVALID_ENVIRONMENT'
     );
   }
 
-  const environment: CashfreeEnvironment = rawEnv;
-
-  if (environment === 'production' && isIsolatedSandboxWorkerEnvironment(env)) {
-    throw new CashfreeConfigError(
-      'Cashfree production mode is not permitted on an isolated sandbox Worker.',
-      'CASHFREE_SANDBOX_WORKER_PRODUCTION_BLOCKED'
-    );
-  }
+  const environment: CashfreeEnvironment = 'production';
 
   const clientId = String(env.CASHFREE_CLIENT_ID || '').trim();
   const secretKey = String(env.CASHFREE_SECRET_KEY || '').trim();
 
   if (!clientId || !secretKey) {
     throw new CashfreeConfigError(
-      `Cashfree ${environment} credentials (CASHFREE_CLIENT_ID and CASHFREE_SECRET_KEY) are not configured on the server.`,
+      'Cashfree production credentials (CASHFREE_CLIENT_ID and CASHFREE_SECRET_KEY) are not configured on the server.',
       'CASHFREE_NOT_CONFIGURED'
     );
   }
 
-  // Fail closed when clearly mismatched sandbox/production key prefixes are configured
+  // Fail closed if sandbox/test key prefixes are ever configured in production
   const secretLower = secretKey.toLowerCase();
   const clientUpper = clientId.toUpperCase();
-  if (
-    environment === 'production' &&
-    (secretLower.startsWith('cfsk_ma_test_') || clientUpper.startsWith('TEST'))
-  ) {
+  if (secretLower.startsWith('cfsk_ma_test_') || clientUpper.startsWith('TEST')) {
     throw new CashfreeConfigError(
-      'Cashfree sandbox credentials cannot be used when CASHFREE_ENV is set to "production".',
-      'CASHFREE_CREDENTIAL_ENVIRONMENT_MISMATCH'
-    );
-  }
-  if (environment === 'sandbox' && secretLower.startsWith('cfsk_ma_prod_')) {
-    throw new CashfreeConfigError(
-      'Cashfree production credentials cannot be used when CASHFREE_ENV is set to "sandbox".',
+      'Cashfree sandbox credentials are not permitted. Production credentials are required.',
       'CASHFREE_CREDENTIAL_ENVIRONMENT_MISMATCH'
     );
   }
@@ -182,7 +158,7 @@ export function getCashfreeConfig(env: Partial<WorkerEnv>): CashfreeConfig {
     secretKey,
     environment,
     apiVersion,
-    baseUrl: getCashfreeBaseUrl(environment),
+    baseUrl: CASHFREE_PRODUCTION_BASE_URL,
   };
 }
 

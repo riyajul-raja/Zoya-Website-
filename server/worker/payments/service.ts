@@ -1,5 +1,5 @@
 /**
- * Cashfree Payment Gateway domain service ('sandbox' | 'production').
+ * Cashfree Payment Gateway domain service (Production-only).
  *
  * Guarantees:
  * - Server-locked ₹299 INR Lifetime License price (rejects tampered client values).
@@ -10,7 +10,7 @@
  *   enforces uniqueness via `payment_orders`, `payment_claims/{cfPaymentId}`,
  *   `payment_user_locks/{userSub}`, and `payment_webhook_events/{eventDocId}`
  *   with `{ exists: false }` preconditions.
- * - Strict environment isolation between 'sandbox' and 'production' orders and webhooks.
+ * - Strict production environment enforcement: legacy non-production orders are rejected fail-closed.
  * - Non-destructive refund/chargeback recording with immutable license audit log and admin review flags.
  */
 
@@ -296,7 +296,7 @@ export async function createPaymentOrder(
     };
   }
 
-  // Resolve and validate environment-aware Cashfree config ('sandbox' | 'production')
+  // Resolve and validate production Cashfree config
   let cfConfig;
   try {
     cfConfig = getCashfreeConfig(deps.env);
@@ -731,21 +731,17 @@ async function fulfillVerifiedOrderAtomically(
 
   // Prepare encrypted license record BEFORE entering transaction (fails closed if secret missing)
   const prepareNowMs = nowMsFn();
-  const envLabel = params.expectedEnvironment === 'production' ? 'Production' : 'Sandbox';
   const prepared = await prepareNewLifetimeLicenseRecord(
     {
       customerName: initialOrder.customerName,
       customerEmail: initialOrder.customerEmail,
       userSub: initialOrder.userSub,
       createdBy: {
-        email:
-          params.expectedEnvironment === 'production'
-            ? 'cashfree-production@zoya.ai'
-            : 'cashfree-sandbox@zoya.ai',
-        name: `Cashfree ${envLabel} Fulfillment`,
+        email: 'cashfree-production@zoya.ai',
+        name: 'Cashfree Production Fulfillment',
       },
-      actorLabel: `Cashfree ${envLabel} (${params.source})`,
-      auditDetails: `Issued Lifetime license ({{maskedKey}}) via Cashfree ${envLabel} order ${params.orderId} (payment ${params.cfPaymentId}).`,
+      actorLabel: `Cashfree Production (${params.source})`,
+      auditDetails: `Issued Lifetime license ({{maskedKey}}) via Cashfree Production order ${params.orderId} (payment ${params.cfPaymentId}).`,
       nowMs: prepareNowMs,
       customKeyGenerator: deps.customKeyGenerator,
     },
@@ -1071,7 +1067,7 @@ export interface VerifyOrderResult {
 }
 
 /**
- * Authoritative server-side verification against Cashfree PG API ('sandbox' | 'production').
+ * Authoritative server-side verification against Cashfree Production PG API.
  * Browser redirects/query strings are never trusted as proof of payment.
  */
 export async function verifyPaymentOrder(
@@ -1129,7 +1125,7 @@ export async function verifyPaymentOrder(
     throw err;
   }
 
-  // Strictly block cross-environment verification (sandbox <-> production)
+  // Strictly block non-production/legacy order verification under production mode
   if (order.environment !== cfConfig.environment) {
     return {
       success: false,
@@ -1301,7 +1297,7 @@ export interface WebhookHandlingResult {
 
 /**
  * Handles official Cashfree Webhook callbacks (`POST /api/payments/cashfree/webhook`)
- * across both 'sandbox' and 'production' environments.
+ * strictly in production mode.
  * - Strictly verifies raw-body HMAC-SHA256 Base64 signature + replay window before parsing JSON.
  * - Handles SUCCESS, FAILED, USER_DROPPED, REFUND, and CHARGEBACK/DISPUTE events securely.
  * - Rejects cross-environment mismatches fail closed.
@@ -1440,10 +1436,9 @@ export async function handleCashfreeWebhook(
         : 'REFUND_REVIEW_REQUIRED';
     const auditAction = isDisputeEvent ? 'chargeback_review' : 'refund_review';
     const nowIso = new Date(nowMs).toISOString();
-    const envLabel = cfConfig.environment === 'production' ? 'Production' : 'Sandbox';
     const reviewSummary = isDisputeEvent
-      ? `Cashfree ${envLabel} dispute/chargeback (${eventType}${cfRefundId ? `, ref ${cfRefundId}` : ''}${refundStatus ? `, status ${refundStatus}` : ''}). Admin review required.`
-      : `Cashfree ${envLabel} refund event (${eventType}${refundStatus ? `, status ${refundStatus}` : ''}${cfRefundId ? `, refund ${cfRefundId}` : ''}${refundAmount !== null ? `, amount ₹${refundAmount}` : ''}). Admin review required.`;
+      ? `Cashfree Production dispute/chargeback (${eventType}${cfRefundId ? `, ref ${cfRefundId}` : ''}${refundStatus ? `, status ${refundStatus}` : ''}). Admin review required.`
+      : `Cashfree Production refund event (${eventType}${refundStatus ? `, status ${refundStatus}` : ''}${cfRefundId ? `, refund ${cfRefundId}` : ''}${refundAmount !== null ? `, amount ₹${refundAmount}` : ''}). Admin review required.`;
 
     const txResult = await db.runTransaction(async (tx) => {
       // Firestore rule: all reads before writes
@@ -1508,7 +1503,7 @@ export async function handleCashfreeWebhook(
           id: `aud_${nowMs}_${randomHexBytes(4)}`,
           action: auditAction,
           timestamp: nowIso,
-          actor: `Cashfree ${envLabel} (webhook)`,
+          actor: 'Cashfree Production (webhook)',
           details: sanitizeText(
             `${reviewSummary} Order ${orderId || 'unknown'}${cfPaymentId ? ` (payment ${cfPaymentId})` : ''}.`,
             300
