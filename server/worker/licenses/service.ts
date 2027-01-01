@@ -39,7 +39,9 @@ export type LicenseAuditAction =
   | 'validated'
   | 'device_rebound'
   | 'device_unbound'
-  | 'revoked';
+  | 'revoked'
+  | 'refund_review'
+  | 'chargeback_review';
 
 export interface LicenseAuditEntry {
   id: string;
@@ -85,6 +87,9 @@ export interface LicenseRecord {
   lastUnboundDeviceId?: string | null;
   deviceFcmToken?: string | null;
   deviceFcmTokenUpdatedAt?: string | null;
+  paymentReviewRequired?: boolean;
+  paymentReviewReason?: string | null;
+  paymentReviewAt?: string | null;
   auditLog: LicenseAuditEntry[];
 }
 

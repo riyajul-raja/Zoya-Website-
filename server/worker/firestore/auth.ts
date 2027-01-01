@@ -10,10 +10,12 @@ export interface FirestoreEnvRecord {
   FIREBASE_PRIVATE_KEY?: string;
   FIRESTORE_DATABASE_ID?: string;
   ZOYA_ENVIRONMENT?: string;
+  ALLOW_ISOLATED_SANDBOX_WORKER?: string;
 }
 
 export const TARGET_FIREBASE_PROJECT_ID = 'zoya-updates';
 export const PRODUCTION_ENVIRONMENT = 'production';
+export const SANDBOX_ENVIRONMENT = 'sandbox';
 export const TARGET_FIRESTORE_DATABASE_ID = '(default)';
 export const TARGET_FIRESTORE_REGION = 'asia-south2';
 
@@ -50,6 +52,40 @@ function stripSurroundingQuotes(val: string): string {
 export function isNonProductionEnvironment(env: Partial<FirestoreEnvRecord>): boolean {
   const rawEnv = stripSurroundingQuotes(String(env.ZOYA_ENVIRONMENT || '')).toLowerCase();
   return rawEnv.length > 0 && rawEnv !== PRODUCTION_ENVIRONMENT;
+}
+
+function hasIsolatedSandboxFirestoreTarget(env: Partial<FirestoreEnvRecord>): boolean {
+  const configuredProjectId = stripSurroundingQuotes(String(env.FIREBASE_PROJECT_ID || ''));
+  const configuredDbId = stripSurroundingQuotes(String(env.FIRESTORE_DATABASE_ID || ''));
+  const resolvedProjectId =
+    !configuredProjectId || configuredProjectId === 'distinguished-arena-4wr9b'
+      ? TARGET_FIREBASE_PROJECT_ID
+      : configuredProjectId;
+  const resolvedDbId =
+    !configuredDbId ||
+    configuredDbId.startsWith('ai-studio-') ||
+    configuredDbId.includes('distinguished-arena')
+      ? TARGET_FIRESTORE_DATABASE_ID
+      : configuredDbId;
+
+  // Isolated sandbox workers must NEVER target production zoya-updates/(default)
+  return !(
+    resolvedProjectId === TARGET_FIREBASE_PROJECT_ID &&
+    resolvedDbId === TARGET_FIRESTORE_DATABASE_ID
+  );
+}
+
+/**
+ * Returns true ONLY for a dedicated sandbox Worker that explicitly opts in with
+ * `ALLOW_ISOLATED_SANDBOX_WORKER="true"` AND points to a Firestore project/database
+ * isolated from production `zoya-updates/(default)`.
+ */
+export function isIsolatedSandboxWorkerEnvironment(env: Partial<FirestoreEnvRecord>): boolean {
+  const rawEnv = stripSurroundingQuotes(String(env.ZOYA_ENVIRONMENT || '')).toLowerCase();
+  const allowIsolated =
+    stripSurroundingQuotes(String(env.ALLOW_ISOLATED_SANDBOX_WORKER || '')).toLowerCase() ===
+    'true';
+  return rawEnv === SANDBOX_ENVIRONMENT && allowIsolated && hasIsolatedSandboxFirestoreTarget(env);
 }
 
 function extractProjectIdFromServiceAccountEmail(clientEmail: string): string | null {
@@ -173,6 +209,68 @@ export function resolveWorkerServiceAccountCredentials(
   env: Partial<FirestoreEnvRecord>,
   defaultProjectId: string = TARGET_FIREBASE_PROJECT_ID
 ): FirestoreServiceAccountCredentials | null {
+  // Allow explicitly isolated sandbox Workers to resolve non-production Firestore credentials
+  if (isIsolatedSandboxWorkerEnvironment(env)) {
+    const configuredProjectId = stripSurroundingQuotes(String(env.FIREBASE_PROJECT_ID || ''));
+    const configuredDbId = stripSurroundingQuotes(String(env.FIRESTORE_DATABASE_ID || ''));
+    const databaseId = resolveCanonicalDatabaseId(configuredDbId);
+    const rawJson = String(env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+
+    let projectId = '';
+    let clientEmail = '';
+    let privateKey = '';
+
+    if (rawJson.length > 0) {
+      const parsed = parseServiceAccountJsonString(rawJson);
+      if (!parsed) return null;
+      projectId = stripSurroundingQuotes(
+        String(typeof parsed.project_id === 'string' ? parsed.project_id : configuredProjectId)
+      );
+      clientEmail = stripSurroundingQuotes(String(parsed.client_email || ''));
+      privateKey = stripSurroundingQuotes(String(parsed.private_key || ''))
+        .replace(/\\n/g, '\n')
+        .replace(/\r\n/g, '\n')
+        .trim();
+    } else {
+      projectId = configuredProjectId;
+      clientEmail = stripSurroundingQuotes(String(env.FIREBASE_CLIENT_EMAIL || ''));
+      privateKey = stripSurroundingQuotes(String(env.FIREBASE_PRIVATE_KEY || ''))
+        .replace(/\\n/g, '\n')
+        .replace(/\r\n/g, '\n')
+        .trim();
+    }
+
+    if (
+      !projectId ||
+      projectId === 'distinguished-arena-4wr9b' ||
+      !clientEmail ||
+      !privateKey.includes('PRIVATE KEY')
+    ) {
+      return null;
+    }
+
+    if (configuredProjectId && configuredProjectId !== projectId) {
+      return null;
+    }
+
+    // Hard database isolation barrier: never route sandbox Worker to production zoya-updates/(default)
+    if (projectId === TARGET_FIREBASE_PROJECT_ID && databaseId === TARGET_FIRESTORE_DATABASE_ID) {
+      return null;
+    }
+
+    const emailProjectId = extractProjectIdFromServiceAccountEmail(clientEmail);
+    if (emailProjectId !== null && emailProjectId !== projectId) {
+      return null;
+    }
+
+    return {
+      projectId,
+      databaseId,
+      clientEmail,
+      privateKey,
+    };
+  }
+
   // Production-only guard: fail closed immediately on any non-production environment
   if (isNonProductionEnvironment(env)) {
     return null;

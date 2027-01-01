@@ -21,5 +21,7 @@ declare module '@cashfreepayments/cashfree-js' {
     checkout(options: CashfreeCheckoutOptions): Promise<CashfreeCheckoutResult>;
   }
 
-  export function load(options: { mode: 'sandbox' }): Promise<CashfreeInstance | null>;
+  export type CashfreeMode = 'sandbox' | 'production';
+
+  export function load(options: { mode: CashfreeMode }): Promise<CashfreeInstance | null>;
 }

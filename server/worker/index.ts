@@ -1,4 +1,7 @@
-import { isNonProductionEnvironment } from './firestore/auth';
+import {
+  isIsolatedSandboxWorkerEnvironment,
+  isNonProductionEnvironment,
+} from './firestore/auth';
 import { errorResponse } from './response';
 import { handleWorkerApiRequest } from './router';
 import type { WorkerEnv, WorkerExecutionContext } from './types';
@@ -9,7 +12,7 @@ export default {
     env: WorkerEnv,
     ctx: WorkerExecutionContext
   ): Promise<Response> {
-    if (isNonProductionEnvironment(env)) {
+    if (isNonProductionEnvironment(env) && !isIsolatedSandboxWorkerEnvironment(env)) {
       return errorResponse(
         503,
         'This Worker is production-only and refuses to run in a non-production environment.',

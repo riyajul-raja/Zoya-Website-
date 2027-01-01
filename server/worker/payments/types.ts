@@ -1,11 +1,14 @@
 /**
- * Cashfree Sandbox Payment Gateway types and server-locked constants.
- * Strictly sandbox-only in this backend integration stage.
+ * Cashfree Payment Gateway types and server-locked constants.
+ * Supports both 'sandbox' and 'production' environments with strict isolation.
  */
+
+export type CashfreeEnvironment = 'sandbox' | 'production';
 
 export const CASHFREE_LIFETIME_ORDER_AMOUNT_INR = 299;
 export const CASHFREE_ORDER_CURRENCY = 'INR' as const;
 export const CASHFREE_SANDBOX_BASE_URL = 'https://sandbox.cashfree.com/pg';
+export const CASHFREE_PRODUCTION_BASE_URL = 'https://api.cashfree.com/pg';
 export const CASHFREE_DEFAULT_API_VERSION = '2025-01-01';
 export const CASHFREE_WEBHOOK_MAX_SKEW_MS = 5 * 60 * 1000; // 5 minutes
 export const CASHFREE_ORDER_TTL_MS = 30 * 60 * 1000; // 30 minutes
@@ -22,7 +25,8 @@ export type PaymentOrderStatus =
   | 'FAILED'
   | 'EXPIRED'
   | 'AMOUNT_MISMATCH'
-  | 'DUPLICATE_PAYMENT';
+  | 'DUPLICATE_PAYMENT'
+  | 'REFUNDED';
 
 export type FulfillmentSource = 'webhook' | 'server_verify';
 
@@ -30,7 +34,7 @@ export interface PaymentOrderRecord {
   orderId: string;
   cfOrderId: string | null;
   paymentSessionId: string | null;
-  environment: 'sandbox';
+  environment: CashfreeEnvironment;
   amount: number;
   currency: 'INR';
   status: PaymentOrderStatus;
@@ -45,6 +49,13 @@ export interface PaymentOrderRecord {
   fulfilledBy: FulfillmentSource | null;
   failureReason: string | null;
   mismatchDetails: string | null;
+  reviewRequired?: boolean;
+  reviewReason?: string | null;
+  lastRefundId?: string | null;
+  lastRefundStatus?: string | null;
+  lastRefundAmount?: number | null;
+  lastRefundAt?: string | null;
+  disputeStatus?: string | null;
   createdAt: string;
   updatedAt: string;
   expiresAt: string;
@@ -57,7 +68,7 @@ export interface PaymentClaimRecord {
   userSub: string;
   amount: number;
   currency: 'INR';
-  environment: 'sandbox';
+  environment: CashfreeEnvironment;
   source: FulfillmentSource;
   createdAt: string;
 }
@@ -67,19 +78,34 @@ export interface PaymentUserLockRecord {
   orderId: string;
   licenseId: string;
   cfPaymentId: string;
-  environment: 'sandbox';
+  environment: CashfreeEnvironment;
   createdAt: string;
   licenseDeletedAfterRevocation?: boolean;
   licenseDeletedAt?: string;
 }
 
+export type PaymentWebhookEventStatus =
+  | 'PROCESSED'
+  | 'IGNORED'
+  | 'AMOUNT_MISMATCH'
+  | 'DUPLICATE_PAYMENT'
+  | 'FAILED_ORDER'
+  | 'REFUND_RECORDED'
+  | 'REFUND_REVIEW_REQUIRED'
+  | 'DISPUTE_REVIEW_REQUIRED';
+
 export interface PaymentWebhookEventRecord {
   eventDocId: string;
   eventType: string;
+  environment?: CashfreeEnvironment;
   orderId: string | null;
   cfPaymentId: string | null;
+  cfRefundId?: string | null;
+  refundStatus?: string | null;
+  refundAmount?: number | null;
+  reviewRequired?: boolean;
   webhookTimestamp: string;
-  status: 'PROCESSED' | 'IGNORED' | 'AMOUNT_MISMATCH' | 'DUPLICATE_PAYMENT' | 'FAILED_ORDER';
+  status: PaymentWebhookEventStatus;
   licenseId: string | null;
   processedAt: string;
 }
@@ -111,13 +137,14 @@ export interface SafePaymentOrderView {
   orderId: string;
   amount: number;
   currency: 'INR';
-  environment: 'sandbox';
+  environment: CashfreeEnvironment;
   status: PaymentOrderStatus;
   paymentSessionId?: string | null;
   licenseId: string | null;
   maskedKey: string | null;
   cfPaymentId: string | null;
   fulfilledAt: string | null;
+  reviewRequired?: boolean;
   createdAt: string;
   updatedAt: string;
   expiresAt: string;

@@ -1,8 +1,12 @@
 /**
- * Pure WebCrypto Cashfree Sandbox PG API client & official webhook signature verifier.
+ * Pure WebCrypto Cashfree PG API client & official webhook signature verifier.
  *
  * Security guarantees:
- * - Strictly targets https://sandbox.cashfree.com/pg (fails closed if CASHFREE_ENV !== 'sandbox').
+ * - Environment-aware ('sandbox' | 'production') with strict base URL selection:
+ *   - sandbox    -> https://sandbox.cashfree.com/pg
+ *   - production -> https://api.cashfree.com/pg
+ * - Fails closed on unknown environment, missing/cross-environment credentials, or malformed API version.
+ * - Blocks Cashfree production mode inside isolated sandbox Workers.
  * - Never logs or returns client secrets.
  * - Verifies Cashfree webhook HMAC-SHA256(timestamp + rawBody, secretKey) encoded in standard Base64
  *   using constant-time comparison and a replay-protection timestamp window.
@@ -10,24 +14,27 @@
 
 import { encodeUtf8, timingSafeStringEqual } from '../auth/crypto';
 import type { FetchLike } from '../firestore/auth';
+import { isIsolatedSandboxWorkerEnvironment } from '../firestore/auth';
 import type { WorkerEnv } from '../types';
 import {
   CASHFREE_DEFAULT_API_VERSION,
   CASHFREE_LIFETIME_ORDER_AMOUNT_INR,
   CASHFREE_ORDER_CURRENCY,
+  CASHFREE_PRODUCTION_BASE_URL,
   CASHFREE_REQUEST_TIMEOUT_MS,
   CASHFREE_SANDBOX_BASE_URL,
   CASHFREE_WEBHOOK_MAX_SKEW_MS,
   type CashfreeApiOrderResponse,
   type CashfreeApiPaymentItem,
+  type CashfreeEnvironment,
 } from './types';
 
-export interface CashfreeSandboxConfig {
+export interface CashfreeConfig {
   clientId: string;
   secretKey: string;
-  environment: 'sandbox';
+  environment: CashfreeEnvironment;
   apiVersion: string;
-  baseUrl: typeof CASHFREE_SANDBOX_BASE_URL;
+  baseUrl: typeof CASHFREE_SANDBOX_BASE_URL | typeof CASHFREE_PRODUCTION_BASE_URL;
 }
 
 export class CashfreeConfigError extends Error {
@@ -37,8 +44,10 @@ export class CashfreeConfigError extends Error {
     message: string,
     public readonly code:
       | 'CASHFREE_NOT_CONFIGURED'
-      | 'CASHFREE_PRODUCTION_DISABLED'
-      | 'CASHFREE_INVALID_ENVIRONMENT' = 'CASHFREE_NOT_CONFIGURED'
+      | 'CASHFREE_INVALID_ENVIRONMENT'
+      | 'CASHFREE_INVALID_API_VERSION'
+      | 'CASHFREE_CREDENTIAL_ENVIRONMENT_MISMATCH'
+      | 'CASHFREE_SANDBOX_WORKER_PRODUCTION_BLOCKED' = 'CASHFREE_NOT_CONFIGURED'
   ) {
     super(message);
     this.name = 'CashfreeConfigError';
@@ -58,6 +67,7 @@ export class CashfreeApiError extends Error {
 
 const BASE64_CHUNK_SIZE = 0x2000;
 const NUMERIC_MS_TIMESTAMP_REGEX = /^\d{12,15}$/;
+const API_VERSION_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   if (
@@ -68,6 +78,29 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
     return bytes.buffer;
   }
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+function isValidApiVersionDate(raw: string): boolean {
+  const match = raw.match(API_VERSION_DATE_REGEX);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (!Number.isInteger(year) || year < 2020 || year > 2100) return false;
+  if (!Number.isInteger(month) || month < 1 || month > 12) return false;
+  if (!Number.isInteger(day) || day < 1 || day > 31) return false;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+}
+
+export function getCashfreeBaseUrl(
+  environment: CashfreeEnvironment
+): typeof CASHFREE_SANDBOX_BASE_URL | typeof CASHFREE_PRODUCTION_BASE_URL {
+  return environment === 'production' ? CASHFREE_PRODUCTION_BASE_URL : CASHFREE_SANDBOX_BASE_URL;
 }
 
 /**
@@ -84,23 +117,25 @@ export function encodeStandardBase64(bytes: Uint8Array): string {
 }
 
 /**
- * Resolves and validates Cashfree Sandbox credentials from Worker bindings.
- * Strictly blocks production mode during this sandbox backend stage.
+ * Resolves and validates Cashfree PG credentials from server-side Worker bindings.
+ * Strictly supports 'sandbox' and 'production' with fail-closed validation.
  */
-export function getCashfreeSandboxConfig(env: Partial<WorkerEnv>): CashfreeSandboxConfig {
+export function getCashfreeConfig(env: Partial<WorkerEnv>): CashfreeConfig {
   const rawEnv = String(env.CASHFREE_ENV || '').trim().toLowerCase();
 
-  if (rawEnv === 'production' || rawEnv === 'prod' || rawEnv === 'live') {
+  if (rawEnv !== 'sandbox' && rawEnv !== 'production') {
     throw new CashfreeConfigError(
-      'Cashfree production payments are disabled. This stage allows sandbox mode only.',
-      'CASHFREE_PRODUCTION_DISABLED'
+      'CASHFREE_ENV must be explicitly set to "sandbox" or "production".',
+      'CASHFREE_INVALID_ENVIRONMENT'
     );
   }
 
-  if (rawEnv !== 'sandbox') {
+  const environment: CashfreeEnvironment = rawEnv;
+
+  if (environment === 'production' && isIsolatedSandboxWorkerEnvironment(env)) {
     throw new CashfreeConfigError(
-      'CASHFREE_ENV must be explicitly set to "sandbox".',
-      'CASHFREE_INVALID_ENVIRONMENT'
+      'Cashfree production mode is not permitted on an isolated sandbox Worker.',
+      'CASHFREE_SANDBOX_WORKER_PRODUCTION_BLOCKED'
     );
   }
 
@@ -109,22 +144,45 @@ export function getCashfreeSandboxConfig(env: Partial<WorkerEnv>): CashfreeSandb
 
   if (!clientId || !secretKey) {
     throw new CashfreeConfigError(
-      'Cashfree sandbox credentials (CASHFREE_CLIENT_ID and CASHFREE_SECRET_KEY) are not configured on the server.',
+      `Cashfree ${environment} credentials (CASHFREE_CLIENT_ID and CASHFREE_SECRET_KEY) are not configured on the server.`,
       'CASHFREE_NOT_CONFIGURED'
     );
   }
 
+  // Fail closed when clearly mismatched sandbox/production key prefixes are configured
+  const secretLower = secretKey.toLowerCase();
+  const clientUpper = clientId.toUpperCase();
+  if (
+    environment === 'production' &&
+    (secretLower.startsWith('cfsk_ma_test_') || clientUpper.startsWith('TEST'))
+  ) {
+    throw new CashfreeConfigError(
+      'Cashfree sandbox credentials cannot be used when CASHFREE_ENV is set to "production".',
+      'CASHFREE_CREDENTIAL_ENVIRONMENT_MISMATCH'
+    );
+  }
+  if (environment === 'sandbox' && secretLower.startsWith('cfsk_ma_prod_')) {
+    throw new CashfreeConfigError(
+      'Cashfree production credentials cannot be used when CASHFREE_ENV is set to "sandbox".',
+      'CASHFREE_CREDENTIAL_ENVIRONMENT_MISMATCH'
+    );
+  }
+
   const rawApiVersion = String(env.CASHFREE_API_VERSION || '').trim();
-  const apiVersion = /^\d{4}-\d{2}-\d{2}$/.test(rawApiVersion)
-    ? rawApiVersion
-    : CASHFREE_DEFAULT_API_VERSION;
+  if (rawApiVersion && !isValidApiVersionDate(rawApiVersion)) {
+    throw new CashfreeConfigError(
+      'CASHFREE_API_VERSION must be a valid YYYY-MM-DD date (e.g. "2025-01-01").',
+      'CASHFREE_INVALID_API_VERSION'
+    );
+  }
+  const apiVersion = rawApiVersion || CASHFREE_DEFAULT_API_VERSION;
 
   return {
     clientId,
     secretKey,
-    environment: 'sandbox',
+    environment,
     apiVersion,
-    baseUrl: CASHFREE_SANDBOX_BASE_URL,
+    baseUrl: getCashfreeBaseUrl(environment),
   };
 }
 
@@ -206,7 +264,7 @@ export async function verifyCashfreeWebhookSignature(params: {
 }
 
 function buildCashfreeHeaders(
-  config: CashfreeSandboxConfig,
+  config: CashfreeConfig,
   extra?: Record<string, string>
 ): Record<string, string> {
   return {
@@ -236,9 +294,9 @@ function buildSafeErrorMessage(data: unknown, fallback: string): string {
 }
 
 /**
- * Creates a Cashfree Sandbox PG Order strictly locked to ₹299 INR.
+ * Creates a Cashfree PG Order strictly locked to ₹299 INR for the configured environment.
  */
-export async function createCashfreeSandboxOrder(
+export async function createCashfreeOrder(
   params: {
     orderId: string;
     customerId: string;
@@ -250,11 +308,11 @@ export async function createCashfreeSandboxOrder(
     orderExpiryIso: string;
     idempotencyKey?: string;
   },
-  config: CashfreeSandboxConfig,
+  config: CashfreeConfig,
   fetchFn?: FetchLike
 ): Promise<CashfreeApiOrderResponse> {
   const fetchImpl = fetchFn ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
-  const endpoint = `${CASHFREE_SANDBOX_BASE_URL}/orders`;
+  const endpoint = `${config.baseUrl}/orders`;
   const timeoutSignal = createTimeoutSignal();
   const idempotencyKey =
     typeof params.idempotencyKey === 'string' && params.idempotencyKey.trim()
@@ -291,7 +349,7 @@ export async function createCashfreeSandboxOrder(
     });
   } catch {
     throw new CashfreeApiError(
-      'Unable to reach Cashfree sandbox payment server. Please try again.',
+      'Unable to reach Cashfree payment server. Please try again.',
       502,
       'CASHFREE_NETWORK_ERROR'
     );
@@ -300,7 +358,7 @@ export async function createCashfreeSandboxOrder(
   const data = (await response.json().catch(() => ({}))) as CashfreeApiOrderResponse;
   if (!response.ok) {
     throw new CashfreeApiError(
-      buildSafeErrorMessage(data, `Cashfree sandbox order creation failed (HTTP ${response.status}).`),
+      buildSafeErrorMessage(data, `Cashfree order creation failed (HTTP ${response.status}).`),
       502,
       'CASHFREE_ORDER_CREATE_FAILED'
     );
@@ -310,15 +368,15 @@ export async function createCashfreeSandboxOrder(
 }
 
 /**
- * Fetches authoritative order status directly from Cashfree Sandbox PG API.
+ * Fetches authoritative order status directly from Cashfree PG API.
  */
-export async function fetchCashfreeSandboxOrder(
+export async function fetchCashfreeOrder(
   orderId: string,
-  config: CashfreeSandboxConfig,
+  config: CashfreeConfig,
   fetchFn?: FetchLike
 ): Promise<CashfreeApiOrderResponse> {
   const fetchImpl = fetchFn ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
-  const endpoint = `${CASHFREE_SANDBOX_BASE_URL}/orders/${encodeURIComponent(orderId)}`;
+  const endpoint = `${config.baseUrl}/orders/${encodeURIComponent(orderId)}`;
   const timeoutSignal = createTimeoutSignal();
 
   let response: Response;
@@ -330,7 +388,7 @@ export async function fetchCashfreeSandboxOrder(
     });
   } catch {
     throw new CashfreeApiError(
-      'Unable to reach Cashfree sandbox verification server.',
+      'Unable to reach Cashfree verification server.',
       502,
       'CASHFREE_NETWORK_ERROR'
     );
@@ -339,7 +397,7 @@ export async function fetchCashfreeSandboxOrder(
   const data = (await response.json().catch(() => ({}))) as CashfreeApiOrderResponse;
   if (!response.ok) {
     throw new CashfreeApiError(
-      buildSafeErrorMessage(data, `Cashfree sandbox order lookup failed (HTTP ${response.status}).`),
+      buildSafeErrorMessage(data, `Cashfree order lookup failed (HTTP ${response.status}).`),
       response.status === 404 ? 404 : 502,
       response.status === 404 ? 'CASHFREE_ORDER_NOT_FOUND' : 'CASHFREE_ORDER_LOOKUP_FAILED'
     );
@@ -349,15 +407,15 @@ export async function fetchCashfreeSandboxOrder(
 }
 
 /**
- * Fetches authoritative payment attempts for an order directly from Cashfree Sandbox PG API.
+ * Fetches authoritative payment attempts for an order directly from Cashfree PG API.
  */
-export async function fetchCashfreeSandboxOrderPayments(
+export async function fetchCashfreeOrderPayments(
   orderId: string,
-  config: CashfreeSandboxConfig,
+  config: CashfreeConfig,
   fetchFn?: FetchLike
 ): Promise<CashfreeApiPaymentItem[]> {
   const fetchImpl = fetchFn ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
-  const endpoint = `${CASHFREE_SANDBOX_BASE_URL}/orders/${encodeURIComponent(orderId)}/payments`;
+  const endpoint = `${config.baseUrl}/orders/${encodeURIComponent(orderId)}/payments`;
   const timeoutSignal = createTimeoutSignal();
 
   let response: Response;
@@ -369,7 +427,7 @@ export async function fetchCashfreeSandboxOrderPayments(
     });
   } catch {
     throw new CashfreeApiError(
-      'Unable to reach Cashfree sandbox payments verification server.',
+      'Unable to reach Cashfree payments verification server.',
       502,
       'CASHFREE_NETWORK_ERROR'
     );
@@ -378,7 +436,7 @@ export async function fetchCashfreeSandboxOrderPayments(
   const data = (await response.json().catch(() => null)) as unknown;
   if (!response.ok) {
     throw new CashfreeApiError(
-      buildSafeErrorMessage(data, `Cashfree sandbox payments lookup failed (HTTP ${response.status}).`),
+      buildSafeErrorMessage(data, `Cashfree payments lookup failed (HTTP ${response.status}).`),
       502,
       'CASHFREE_PAYMENTS_LOOKUP_FAILED'
     );

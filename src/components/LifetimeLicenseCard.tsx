@@ -10,9 +10,9 @@ import { MagneticWrapper } from './LivingBackground';
 import type { SiteInfoRouteKey } from '../config/legalConfig';
 import type { AuthenticatedUser } from '../types/account';
 import {
-  createCashfreeSandboxOrder,
+  createCashfreeOrder,
   fetchAccountLicenseOwnership,
-  launchCashfreeSandboxCheckout,
+  launchCashfreeCheckout,
   mapVerifiedOrderToUiState,
   normalizeIndianMobileInput,
   verifyCashfreeOrderWithBackend,
@@ -237,7 +237,7 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = ({
     setPhase('creating_order');
 
     try {
-      const orderResult = await createCashfreeSandboxOrder(normalizedPhone);
+      const orderResult = await createCashfreeOrder(normalizedPhone);
       if (!orderResult.ok) {
         if (orderResult.status === 401) {
           onSessionExpired?.();
@@ -266,19 +266,19 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = ({
         return;
       }
 
-      const { orderId, paymentSessionId } = orderResult.order;
+      const { orderId, paymentSessionId, environment } = orderResult.order;
       setActiveOrderId(orderId);
       setPhase('checkout_open');
 
       let checkoutResult;
       try {
-        checkoutResult = await launchCashfreeSandboxCheckout(paymentSessionId || '');
+        checkoutResult = await launchCashfreeCheckout(paymentSessionId || '', environment);
       } catch {
         setActiveOrderId(null);
         setPaymentState({
           kind: 'error',
           title: 'Unable to Load Checkout',
-          message: 'Cashfree Sandbox checkout could not be opened. Please retry in a moment.',
+          message: 'Cashfree checkout could not be opened. Please retry in a moment.',
           terminal: true,
         });
         return;
@@ -288,7 +288,7 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = ({
         setPaymentState({
           kind: 'pending',
           title: 'Redirecting to Checkout',
-          message: 'Completing payment via Cashfree Sandbox. Your payment will be verified automatically on return.',
+          message: 'Completing payment via Cashfree. Your payment will be verified automatically on return.',
           terminal: false,
         });
         return;
@@ -311,7 +311,7 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = ({
     isCheckingOwnership
       ? 'Checking License Status...'
       : phase === 'creating_order'
-        ? 'Starting Sandbox Checkout...'
+        ? 'Starting Checkout...'
         : phase === 'checkout_open'
           ? 'Checkout Open...'
           : phase === 'verifying'
@@ -448,7 +448,7 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = ({
                         htmlFor="cashfree-customer-phone"
                         className="block text-xs font-semibold text-[#4a1942] mb-1.5"
                       >
-                        Mobile number (required for Cashfree Sandbox checkout)
+                        Mobile number (required for secure checkout)
                       </label>
                       <input
                         ref={phoneInputRef}

@@ -1843,9 +1843,12 @@ export const LicenseManager: React.FC<LicenseManagerProps> = ({ token, onUnautho
                       <div className="flex items-center justify-between gap-2 text-slate-400 font-mono text-[10px]">
                         <span
                           className={`uppercase font-semibold ${
-                            entry.action === 'device_unbound' || entry.action === 'device_rebound'
+                            entry.action === 'device_unbound' ||
+                            entry.action === 'device_rebound' ||
+                            entry.action === 'refund_review'
                               ? 'text-amber-300'
-                              : entry.action === 'revoked'
+                              : entry.action === 'revoked' ||
+                                  entry.action === 'chargeback_review'
                                 ? 'text-red-300'
                                 : 'text-teal-300'
                           }`}

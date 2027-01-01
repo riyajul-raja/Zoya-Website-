@@ -1,8 +1,9 @@
 /**
- * Client-side Cashfree Sandbox Web Checkout helper.
+ * Client-side Cashfree Web Checkout helper ('sandbox' | 'production').
  *
  * Security boundaries:
- * - Strictly sandbox mode (`mode: 'sandbox'`). Production checkout is not enabled here.
+ * - Selects checkout SDK mode strictly from the server-returned `order.environment`.
+ * - Maintains an isolated SDK instance cache per environment.
  * - Never holds or references any Cashfree secret key.
  * - Never sends or overrides payment amount/currency/discount from the frontend.
  * - Never treats browser checkout callbacks or redirect query params as proof of payment;
@@ -12,7 +13,8 @@
 import type { CashfreeCheckoutResult, CashfreeInstance } from '@cashfreepayments/cashfree-js';
 import type { AccountDashboardPayload, UserLicenseSummary } from '../types/account';
 
-export const CASHFREE_CHECKOUT_MODE = 'sandbox' as const;
+export type CashfreeEnvironment = 'sandbox' | 'production';
+
 export const EXPECTED_LIFETIME_AMOUNT_INR = 299;
 export const EXPECTED_CURRENCY = 'INR' as const;
 
@@ -25,19 +27,21 @@ export type SafePaymentOrderStatus =
   | 'FAILED'
   | 'EXPIRED'
   | 'AMOUNT_MISMATCH'
-  | 'DUPLICATE_PAYMENT';
+  | 'DUPLICATE_PAYMENT'
+  | 'REFUNDED';
 
 export interface SafePaymentOrderView {
   orderId: string;
   amount: number;
   currency: 'INR';
-  environment: 'sandbox';
+  environment: CashfreeEnvironment;
   status: SafePaymentOrderStatus;
   paymentSessionId?: string | null;
   licenseId: string | null;
   maskedKey: string | null;
   cfPaymentId: string | null;
   fulfilledAt: string | null;
+  reviewRequired?: boolean;
   createdAt: string;
   updatedAt: string;
   expiresAt: string;
@@ -93,14 +97,18 @@ export function extractVerifiedOrderIdFromSearch(search: string): string | null 
   }
 }
 
-export function isValidSandboxOrderPayload(
+export function isValidCashfreeEnvironment(raw: unknown): raw is CashfreeEnvironment {
+  return raw === 'sandbox' || raw === 'production';
+}
+
+export function isValidCashfreeOrderPayload(
   order: unknown,
   options?: { requireSessionId?: boolean }
 ): order is SafePaymentOrderView {
   if (!order || typeof order !== 'object') return false;
   const candidate = order as Partial<SafePaymentOrderView>;
   if (!isSafePaymentOrderId(candidate.orderId)) return false;
-  if (candidate.environment !== 'sandbox') return false;
+  if (!isValidCashfreeEnvironment(candidate.environment)) return false;
   if (candidate.amount !== EXPECTED_LIFETIME_AMOUNT_INR) return false;
   if (candidate.currency !== EXPECTED_CURRENCY) return false;
   if (
@@ -193,7 +201,7 @@ export async function fetchAccountLicenseOwnership(
   };
 }
 
-export async function createCashfreeSandboxOrder(
+export async function createCashfreeOrder(
   customerPhone: string,
   fetchFn: typeof fetch = (...args) => fetch(...args)
 ): Promise<CreateOrderClientResult | PaymentApiErrorResult> {
@@ -244,11 +252,11 @@ export async function createCashfreeSandboxOrder(
       error:
         typeof data.error === 'string' && data.error.trim()
           ? data.error.trim()
-          : 'Unable to initiate sandbox checkout right now. Please try again.',
+          : 'Unable to initiate checkout right now. Please try again.',
     };
   }
 
-  if (!isValidSandboxOrderPayload(data.order, { requireSessionId: true })) {
+  if (!isValidCashfreeOrderPayload(data.order, { requireSessionId: true })) {
     return {
       ok: false,
       status: 502,
@@ -316,12 +324,12 @@ export async function verifyCashfreeOrderWithBackend(
         typeof data.error === 'string' && data.error.trim()
           ? data.error.trim()
           : 'Could not verify payment status with the server.',
-      order: isValidSandboxOrderPayload(data.order) ? data.order : undefined,
+      order: isValidCashfreeOrderPayload(data.order) ? data.order : undefined,
       duplicate: Boolean(data.duplicate),
     };
   }
 
-  if (!isValidSandboxOrderPayload(data.order)) {
+  if (!isValidCashfreeOrderPayload(data.order)) {
     return {
       ok: false,
       status: 502,
@@ -390,12 +398,12 @@ export async function fetchCashfreeOrderStatus(
         typeof data.error === 'string' && data.error.trim()
           ? data.error.trim()
           : 'Could not retrieve payment status.',
-      order: isValidSandboxOrderPayload(data.order) ? data.order : undefined,
+      order: isValidCashfreeOrderPayload(data.order) ? data.order : undefined,
       duplicate: Boolean(data.duplicate),
     };
   }
 
-  if (!isValidSandboxOrderPayload(data.order)) {
+  if (!isValidCashfreeOrderPayload(data.order)) {
     return {
       ok: false,
       status: 502,
@@ -412,33 +420,59 @@ export async function fetchCashfreeOrderStatus(
   };
 }
 
-let cashfreeSdkPromise: Promise<CashfreeInstance> | null = null;
+const cashfreeSdkCache = new Map<CashfreeEnvironment, Promise<CashfreeInstance>>();
 
-export async function loadCashfreeSandboxSdk(): Promise<CashfreeInstance> {
-  if (!cashfreeSdkPromise) {
-    cashfreeSdkPromise = (async () => {
-      const { load } = await import('@cashfreepayments/cashfree-js');
-      const instance = await load({ mode: CASHFREE_CHECKOUT_MODE });
-      if (!instance || typeof instance.checkout !== 'function') {
-        throw new Error('Cashfree Sandbox Web Checkout SDK failed to initialize.');
-      }
-      return instance;
-    })().catch((err) => {
-      cashfreeSdkPromise = null;
-      throw err;
-    });
-  }
-  return cashfreeSdkPromise;
+export function resolveCashfreeSdkCacheSize(): number {
+  return cashfreeSdkCache.size;
 }
 
-export async function launchCashfreeSandboxCheckout(
-  paymentSessionId: string
+export function clearCashfreeSdkCache(): void {
+  cashfreeSdkCache.clear();
+}
+
+export async function loadCashfreeSdk(
+  mode: CashfreeEnvironment,
+  loaderOverride?: (options: { mode: CashfreeEnvironment }) => Promise<CashfreeInstance | null>
+): Promise<CashfreeInstance> {
+  if (!isValidCashfreeEnvironment(mode)) {
+    throw new Error('Invalid Cashfree checkout environment.');
+  }
+
+  const cached = !loaderOverride ? cashfreeSdkCache.get(mode) : undefined;
+  if (cached) {
+    return cached;
+  }
+
+  const initPromise = (async () => {
+    const loadFn =
+      loaderOverride ?? (await import('@cashfreepayments/cashfree-js')).load;
+    const instance = await loadFn({ mode });
+    if (!instance || typeof instance.checkout !== 'function') {
+      throw new Error('Cashfree Web Checkout SDK failed to initialize.');
+    }
+    return instance;
+  })().catch((err) => {
+    if (!loaderOverride) {
+      cashfreeSdkCache.delete(mode);
+    }
+    throw err;
+  });
+
+  if (!loaderOverride) {
+    cashfreeSdkCache.set(mode, initPromise);
+  }
+  return initPromise;
+}
+
+export async function launchCashfreeCheckout(
+  paymentSessionId: string,
+  mode: CashfreeEnvironment
 ): Promise<CashfreeCheckoutResult> {
   const cleanSessionId = typeof paymentSessionId === 'string' ? paymentSessionId.trim() : '';
   if (!cleanSessionId) {
     throw new Error('Missing Cashfree payment session ID.');
   }
-  const cashfree = await loadCashfreeSandboxSdk();
+  const cashfree = await loadCashfreeSdk(mode);
   return cashfree.checkout({
     paymentSessionId: cleanSessionId,
     redirectTarget: '_modal',
@@ -494,7 +528,7 @@ export function mapVerifiedOrderToUiState(
       title: options?.checkoutClosedWithError ? 'Payment Not Completed' : 'Verification Pending',
       message: options?.checkoutClosedWithError
         ? 'Checkout was closed before payment was confirmed. No license has been issued. You can retry payment or check status if you completed it.'
-        : 'Your payment is still awaiting confirmation from Cashfree Sandbox. Tap Check Status again shortly.',
+        : 'Your payment is still awaiting confirmation from Cashfree. Tap Check Status again shortly.',
       terminal: false,
     };
   }
@@ -505,6 +539,16 @@ export function mapVerifiedOrderToUiState(
       title: 'Already Purchased',
       message:
         'Your Google account already has a fulfilled Zoya Lifetime License. Open your Account Dashboard to view it.',
+      terminal: true,
+    };
+  }
+
+  if (order.status === 'REFUNDED') {
+    return {
+      kind: 'error',
+      title: 'Payment Refunded',
+      message:
+        'This payment has been refunded and is flagged for review. No active license can be fulfilled from it.',
       terminal: true,
     };
   }

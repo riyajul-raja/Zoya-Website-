@@ -1,5 +1,5 @@
 /**
- * Cashfree Sandbox Payment Gateway domain service.
+ * Cashfree Payment Gateway domain service ('sandbox' | 'production').
  *
  * Guarantees:
  * - Server-locked ₹299 INR Lifetime License price (rejects tampered client values).
@@ -10,7 +10,8 @@
  *   enforces uniqueness via `payment_orders`, `payment_claims/{cfPaymentId}`,
  *   `payment_user_locks/{userSub}`, and `payment_webhook_events/{eventDocId}`
  *   with `{ exists: false }` preconditions.
- * - Strictly sandbox-only (production mode is blocked).
+ * - Strict environment isolation between 'sandbox' and 'production' orders and webhooks.
+ * - Non-destructive refund/chargeback recording with immutable license audit log and admin review flags.
  */
 
 import { sha256Hex } from '../auth/crypto';
@@ -23,15 +24,17 @@ import {
   assertFirestoreReady,
   getUserOwnedLicenseSummary,
   sanitizeText,
+  type LicenseAuditEntry,
+  type LicenseRecord,
 } from '../licenses/service';
 import type { WorkerEnv } from '../types';
 import {
   CashfreeApiError,
   CashfreeConfigError,
-  createCashfreeSandboxOrder,
-  fetchCashfreeSandboxOrder,
-  fetchCashfreeSandboxOrderPayments,
-  getCashfreeSandboxConfig,
+  createCashfreeOrder,
+  fetchCashfreeOrder,
+  fetchCashfreeOrderPayments,
+  getCashfreeConfig,
   verifyCashfreeWebhookSignature,
 } from './cashfreeClient';
 import {
@@ -43,11 +46,13 @@ import {
   PAYMENT_USER_LOCKS_COLLECTION,
   PAYMENT_WEBHOOK_EVENTS_COLLECTION,
   type CashfreeApiPaymentItem,
+  type CashfreeEnvironment,
   type FulfillmentSource,
   type PaymentClaimRecord,
   type PaymentOrderRecord,
   type PaymentUserLockRecord,
   type PaymentWebhookEventRecord,
+  type PaymentWebhookEventStatus,
   type SafePaymentOrderView,
 } from './types';
 
@@ -183,6 +188,7 @@ export function toSafePaymentOrderView(
     maskedKey: order.maskedKey,
     cfPaymentId: order.cfPaymentId,
     fulfilledAt: order.fulfilledAt,
+    ...(order.reviewRequired ? { reviewRequired: true } : {}),
     createdAt: order.createdAt,
     updatedAt: order.updatedAt,
     expiresAt: order.expiresAt,
@@ -276,7 +282,7 @@ export interface CreateOrderResult {
   order?: SafePaymentOrderView;
 }
 
-export async function createSandboxPaymentOrder(
+export async function createPaymentOrder(
   body: Record<string, unknown>,
   user: ZoyaUserRecord,
   deps: WorkerPaymentServiceDeps
@@ -290,10 +296,10 @@ export async function createSandboxPaymentOrder(
     };
   }
 
-  // Strictly enforce sandbox-only Cashfree config (blocks production mode!)
+  // Resolve and validate environment-aware Cashfree config ('sandbox' | 'production')
   let cfConfig;
   try {
-    cfConfig = getCashfreeSandboxConfig(deps.env);
+    cfConfig = getCashfreeConfig(deps.env);
   } catch (err) {
     if (err instanceof CashfreeConfigError) {
       return { success: false, status: err.status, code: err.code, error: err.message };
@@ -443,7 +449,7 @@ export async function createSandboxPaymentOrder(
     orderId,
     cfOrderId: null,
     paymentSessionId: null,
-    environment: 'sandbox',
+    environment: cfConfig.environment,
     amount: CASHFREE_LIFETIME_ORDER_AMOUNT_INR,
     currency: CASHFREE_ORDER_CURRENCY,
     status: 'PENDING',
@@ -488,7 +494,7 @@ export async function createSandboxPaymentOrder(
 
   let cfOrder;
   try {
-    cfOrder = await createCashfreeSandboxOrder(
+    cfOrder = await createCashfreeOrder(
       {
         orderId,
         customerId: sanitizeCustomerId(user.googleSub),
@@ -507,7 +513,7 @@ export async function createSandboxPaymentOrder(
       await markReservedOrderFailed(err.message);
       return { success: false, status: err.status, code: err.code, error: err.message };
     }
-    await markReservedOrderFailed('Unexpected error while creating Cashfree sandbox order.');
+    await markReservedOrderFailed('Unexpected error while creating Cashfree payment order.');
     throw err;
   }
 
@@ -522,12 +528,12 @@ export async function createSandboxPaymentOrder(
     !isInrCurrency(cfOrder.order_currency) ||
     !paymentSessionId
   ) {
-    await markReservedOrderFailed('Cashfree sandbox returned an invalid or mismatched order payload.');
+    await markReservedOrderFailed('Cashfree returned an invalid or mismatched order payload.');
     return {
       success: false,
       status: 502,
       code: 'CASHFREE_ORDER_RESPONSE_INVALID',
-      error: 'Cashfree sandbox returned an invalid or mismatched order payload.',
+      error: 'Cashfree returned an invalid or mismatched order payload.',
     };
   }
 
@@ -607,6 +613,7 @@ async function fulfillVerifiedOrderAtomically(
     cfPaymentId: string;
     verifiedAmount: number;
     verifiedCurrency: string;
+    expectedEnvironment: CashfreeEnvironment;
     source: FulfillmentSource;
     webhookEventDocId?: string;
     webhookEventType?: string;
@@ -631,13 +638,13 @@ async function fulfillVerifiedOrderAtomically(
 
   const initialOrder = initialSnap.data as PaymentOrderRecord;
 
-  if (initialOrder.environment !== 'sandbox') {
+  if (initialOrder.environment !== params.expectedEnvironment) {
     return {
       outcome: 'environment_mismatch',
       order: initialOrder,
       licenseId: null,
       duplicate: false,
-      error: 'Non-sandbox orders are blocked in this backend stage.',
+      error: `Cross-environment payment mismatch: order belongs to "${initialOrder.environment}" while server is configured for "${params.expectedEnvironment}".`,
     };
   }
 
@@ -651,6 +658,7 @@ async function fulfillVerifiedOrderAtomically(
           {
             eventDocId: params.webhookEventDocId,
             eventType: params.webhookEventType || 'PAYMENT_SUCCESS_WEBHOOK',
+            environment: params.expectedEnvironment,
             orderId: params.orderId,
             cfPaymentId: params.cfPaymentId,
             webhookTimestamp: params.webhookTimestamp || '',
@@ -699,6 +707,7 @@ async function fulfillVerifiedOrderAtomically(
           {
             eventDocId: params.webhookEventDocId,
             eventType: params.webhookEventType || 'PAYMENT_SUCCESS_WEBHOOK',
+            environment: params.expectedEnvironment,
             orderId: params.orderId,
             cfPaymentId: params.cfPaymentId,
             webhookTimestamp: params.webhookTimestamp || '',
@@ -722,17 +731,21 @@ async function fulfillVerifiedOrderAtomically(
 
   // Prepare encrypted license record BEFORE entering transaction (fails closed if secret missing)
   const prepareNowMs = nowMsFn();
+  const envLabel = params.expectedEnvironment === 'production' ? 'Production' : 'Sandbox';
   const prepared = await prepareNewLifetimeLicenseRecord(
     {
       customerName: initialOrder.customerName,
       customerEmail: initialOrder.customerEmail,
       userSub: initialOrder.userSub,
       createdBy: {
-        email: 'cashfree-sandbox@zoya.ai',
-        name: 'Cashfree Sandbox Fulfillment',
+        email:
+          params.expectedEnvironment === 'production'
+            ? 'cashfree-production@zoya.ai'
+            : 'cashfree-sandbox@zoya.ai',
+        name: `Cashfree ${envLabel} Fulfillment`,
       },
-      actorLabel: `Cashfree Sandbox (${params.source})`,
-      auditDetails: `Issued Lifetime license ({{maskedKey}}) via Cashfree Sandbox order ${params.orderId} (payment ${params.cfPaymentId}).`,
+      actorLabel: `Cashfree ${envLabel} (${params.source})`,
+      auditDetails: `Issued Lifetime license ({{maskedKey}}) via Cashfree ${envLabel} order ${params.orderId} (payment ${params.cfPaymentId}).`,
       nowMs: prepareNowMs,
       customKeyGenerator: deps.customKeyGenerator,
     },
@@ -763,13 +776,13 @@ async function fulfillVerifiedOrderAtomically(
 
       const currentOrder = orderSnap.data as PaymentOrderRecord;
 
-      if (currentOrder.environment !== 'sandbox') {
+      if (currentOrder.environment !== params.expectedEnvironment) {
         return {
           outcome: 'environment_mismatch',
           order: currentOrder,
           licenseId: null,
           duplicate: false,
-          error: 'Non-sandbox orders are blocked.',
+          error: `Cross-environment payment mismatch: order belongs to "${currentOrder.environment}" while server is configured for "${params.expectedEnvironment}".`,
         };
       }
 
@@ -840,6 +853,7 @@ async function fulfillVerifiedOrderAtomically(
               {
                 eventDocId: params.webhookEventDocId,
                 eventType: params.webhookEventType || 'PAYMENT_SUCCESS_WEBHOOK',
+                environment: params.expectedEnvironment,
                 orderId: params.orderId,
                 cfPaymentId: params.cfPaymentId,
                 webhookTimestamp: params.webhookTimestamp || '',
@@ -903,7 +917,7 @@ async function fulfillVerifiedOrderAtomically(
         userSub: currentOrder.userSub,
         amount: CASHFREE_LIFETIME_ORDER_AMOUNT_INR,
         currency: CASHFREE_ORDER_CURRENCY,
-        environment: 'sandbox',
+        environment: params.expectedEnvironment,
         source: params.source,
         createdAt: txNowIso,
       };
@@ -913,7 +927,7 @@ async function fulfillVerifiedOrderAtomically(
         orderId: params.orderId,
         licenseId: licenseRecord.id,
         cfPaymentId: params.cfPaymentId,
-        environment: 'sandbox',
+        environment: params.expectedEnvironment,
         createdAt: txNowIso,
       };
 
@@ -939,6 +953,7 @@ async function fulfillVerifiedOrderAtomically(
           {
             eventDocId: params.webhookEventDocId,
             eventType: params.webhookEventType || 'PAYMENT_SUCCESS_WEBHOOK',
+            environment: params.expectedEnvironment,
             orderId: params.orderId,
             cfPaymentId: params.cfPaymentId,
             webhookTimestamp: params.webhookTimestamp || '',
@@ -1056,10 +1071,10 @@ export interface VerifyOrderResult {
 }
 
 /**
- * Authoritative server-side verification against Cashfree Sandbox PG API.
+ * Authoritative server-side verification against Cashfree PG API ('sandbox' | 'production').
  * Browser redirects/query strings are never trusted as proof of payment.
  */
-export async function verifySandboxPaymentOrder(
+export async function verifyPaymentOrder(
   orderId: string,
   user: ZoyaUserRecord,
   deps: WorkerPaymentServiceDeps
@@ -1104,12 +1119,23 @@ export async function verifySandboxPaymentOrder(
     };
   }
 
-  if (order.environment !== 'sandbox') {
+  let cfConfig;
+  try {
+    cfConfig = getCashfreeConfig(deps.env);
+  } catch (err) {
+    if (err instanceof CashfreeConfigError) {
+      return { success: false, status: err.status, code: err.code, error: err.message };
+    }
+    throw err;
+  }
+
+  // Strictly block cross-environment verification (sandbox <-> production)
+  if (order.environment !== cfConfig.environment) {
     return {
       success: false,
-      status: 503,
-      code: 'CASHFREE_PRODUCTION_DISABLED',
-      error: 'Non-sandbox orders are blocked in this backend stage.',
+      status: 409,
+      code: 'ENVIRONMENT_MISMATCH',
+      error: `Payment order belongs to "${order.environment}" and cannot be verified under "${cfConfig.environment}" mode.`,
     };
   }
 
@@ -1124,22 +1150,12 @@ export async function verifySandboxPaymentOrder(
     };
   }
 
-  let cfConfig;
-  try {
-    cfConfig = getCashfreeSandboxConfig(deps.env);
-  } catch (err) {
-    if (err instanceof CashfreeConfigError) {
-      return { success: false, status: err.status, code: err.code, error: err.message };
-    }
-    throw err;
-  }
-
   let cfOrder;
   let cfPayments;
   try {
     [cfOrder, cfPayments] = await Promise.all([
-      fetchCashfreeSandboxOrder(cleanOrderId, cfConfig, deps.fetchFn),
-      fetchCashfreeSandboxOrderPayments(cleanOrderId, cfConfig, deps.fetchFn),
+      fetchCashfreeOrder(cleanOrderId, cfConfig, deps.fetchFn),
+      fetchCashfreeOrderPayments(cleanOrderId, cfConfig, deps.fetchFn),
     ]);
   } catch (err) {
     if (err instanceof CashfreeApiError) {
@@ -1191,10 +1207,21 @@ export async function verifySandboxPaymentOrder(
         cfPaymentId,
         verifiedAmount,
         verifiedCurrency,
+        expectedEnvironment: cfConfig.environment,
         source: 'server_verify',
       },
       deps
     );
+
+    if (result.outcome === 'environment_mismatch') {
+      return {
+        success: false,
+        status: 409,
+        code: 'ENVIRONMENT_MISMATCH',
+        error: result.error || 'Payment order environment mismatch.',
+        verifiedWithCashfree: true,
+      };
+    }
 
     if (result.outcome === 'amount_mismatch') {
       return {
@@ -1273,17 +1300,21 @@ export interface WebhookHandlingResult {
 }
 
 /**
- * Handles official Cashfree Sandbox Webhook callbacks (`POST /api/payments/cashfree/webhook`).
- * Strictly verifies raw-body HMAC-SHA256 Base64 signature before parsing JSON.
+ * Handles official Cashfree Webhook callbacks (`POST /api/payments/cashfree/webhook`)
+ * across both 'sandbox' and 'production' environments.
+ * - Strictly verifies raw-body HMAC-SHA256 Base64 signature + replay window before parsing JSON.
+ * - Handles SUCCESS, FAILED, USER_DROPPED, REFUND, and CHARGEBACK/DISPUTE events securely.
+ * - Rejects cross-environment mismatches fail closed.
+ * - Records refund/chargeback events persistently and flags linked orders/licenses for admin review.
  */
-export async function handleCashfreeSandboxWebhook(
+export async function handleCashfreeWebhook(
   rawBody: string,
   headers: Headers,
   deps: WorkerPaymentServiceDeps
 ): Promise<WebhookHandlingResult> {
   let cfConfig;
   try {
-    cfConfig = getCashfreeSandboxConfig(deps.env);
+    cfConfig = getCashfreeConfig(deps.env);
   } catch (err) {
     if (err instanceof CashfreeConfigError) {
       return {
@@ -1337,22 +1368,37 @@ export async function handleCashfreeSandboxWebhook(
   }
 
   const eventType = sanitizeText(payload.type, 80).toUpperCase();
-  const orderData = payload.data?.order && typeof payload.data.order === 'object' ? payload.data.order : {};
+  const orderData =
+    payload.data?.order && typeof payload.data.order === 'object' ? payload.data.order : {};
   const paymentData =
     payload.data?.payment && typeof payload.data.payment === 'object' ? payload.data.payment : {};
+  const refundData =
+    payload.data?.refund && typeof payload.data.refund === 'object' ? payload.data.refund : {};
+  const disputeData =
+    payload.data?.dispute && typeof payload.data.dispute === 'object' ? payload.data.dispute : {};
 
-  const orderId = typeof orderData.order_id === 'string' ? orderData.order_id.trim() : '';
-  const cfPaymentId = sanitizeCfPaymentId(paymentData.cf_payment_id);
+  const orderId =
+    (typeof orderData.order_id === 'string' && orderData.order_id.trim()) ||
+    (typeof refundData.order_id === 'string' && refundData.order_id.trim()) ||
+    (typeof disputeData.order_id === 'string' && disputeData.order_id.trim()) ||
+    '';
+  const cfPaymentId =
+    sanitizeCfPaymentId(paymentData.cf_payment_id) ||
+    sanitizeCfPaymentId(refundData.cf_payment_id) ||
+    sanitizeCfPaymentId(disputeData.cf_payment_id);
   const paymentStatus = sanitizeText(paymentData.payment_status, 40).toUpperCase();
 
-  // Handle validly signed non-payment test / informational events immediately (before Firestore
-  // readiness checks) so Cashfree Dashboard webhook tests never fail with 503 if storage is unavailable.
+  const isSuccessEvent = eventType === 'PAYMENT_SUCCESS_WEBHOOK';
+  const isFailureEvent =
+    eventType === 'PAYMENT_FAILED_WEBHOOK' || eventType === 'PAYMENT_USER_DROPPED_WEBHOOK';
+  const isRefundEvent = eventType.includes('REFUND');
+  const isDisputeEvent = eventType.includes('CHARGEBACK') || eventType.includes('DISPUTE');
   const isFailureWebhookForOrder =
-    Boolean(orderId) &&
-    isValidPaymentOrderId(orderId) &&
-    (eventType === 'PAYMENT_FAILED_WEBHOOK' || eventType === 'PAYMENT_USER_DROPPED_WEBHOOK');
+    Boolean(orderId) && isValidPaymentOrderId(orderId) && isFailureEvent;
 
-  if (eventType !== 'PAYMENT_SUCCESS_WEBHOOK' && !isFailureWebhookForOrder) {
+  // Handle validly signed non-payment test / informational events immediately (before Firestore
+  // readiness checks) so Cashfree Dashboard webhook tests return HTTP 200 without issuing licenses.
+  if (!isSuccessEvent && !isFailureWebhookForOrder && !isRefundEvent && !isDisputeEvent) {
     return {
       httpStatus: 200,
       body: {
@@ -1363,27 +1409,216 @@ export async function handleCashfreeSandboxWebhook(
     };
   }
 
+  const db = assertFirestoreReady(deps.firestore);
+
+  // Handle refund, chargeback, and dispute webhooks with persistent audit logging and admin review flags.
+  if (isRefundEvent || isDisputeEvent) {
+    const cfRefundId =
+      sanitizeCfPaymentId(refundData.cf_refund_id) ||
+      sanitizeCfPaymentId(refundData.refund_id) ||
+      sanitizeCfPaymentId(disputeData.dispute_id);
+    const refundStatus = sanitizeText(
+      refundData.refund_status || disputeData.dispute_status,
+      40
+    ).toUpperCase();
+    const rawRefundAmount = isRefundEvent ? refundData.refund_amount : disputeData.dispute_amount;
+    const refundAmount =
+      typeof rawRefundAmount === 'number' && Number.isFinite(rawRefundAmount) && rawRefundAmount >= 0
+        ? rawRefundAmount
+        : null;
+
+    const eventDocId = (
+      await sha256Hex(
+        `${eventType}:${orderId || 'none'}:${cfPaymentId || 'none'}:${cfRefundId || 'none'}:${refundStatus || 'none'}`
+      )
+    ).slice(0, 48);
+
+    const eventStatus: PaymentWebhookEventStatus = isDisputeEvent
+      ? 'DISPUTE_REVIEW_REQUIRED'
+      : refundStatus === 'SUCCESS'
+        ? 'REFUND_RECORDED'
+        : 'REFUND_REVIEW_REQUIRED';
+    const auditAction = isDisputeEvent ? 'chargeback_review' : 'refund_review';
+    const nowIso = new Date(nowMs).toISOString();
+    const envLabel = cfConfig.environment === 'production' ? 'Production' : 'Sandbox';
+    const reviewSummary = isDisputeEvent
+      ? `Cashfree ${envLabel} dispute/chargeback (${eventType}${cfRefundId ? `, ref ${cfRefundId}` : ''}${refundStatus ? `, status ${refundStatus}` : ''}). Admin review required.`
+      : `Cashfree ${envLabel} refund event (${eventType}${refundStatus ? `, status ${refundStatus}` : ''}${cfRefundId ? `, refund ${cfRefundId}` : ''}${refundAmount !== null ? `, amount ₹${refundAmount}` : ''}). Admin review required.`;
+
+    const txResult = await db.runTransaction(async (tx) => {
+      // Firestore rule: all reads before writes
+      const existingEvent = await tx.get(PAYMENT_WEBHOOK_EVENTS_COLLECTION, eventDocId);
+      if (existingEvent.exists) {
+        return {
+          outcome: 'duplicate_event' as const,
+          licenseId: (existingEvent.data?.licenseId as string | null) ?? null,
+        };
+      }
+
+      const validOrder = Boolean(orderId) && isValidPaymentOrderId(orderId);
+      const orderSnap = validOrder
+        ? await tx.get(PAYMENT_ORDERS_COLLECTION, orderId)
+        : null;
+
+      if (orderSnap && orderSnap.exists && orderSnap.data) {
+        const orderRecord = orderSnap.data as PaymentOrderRecord;
+        if (orderRecord.environment !== cfConfig.environment) {
+          return {
+            outcome: 'environment_mismatch' as const,
+            orderEnvironment: orderRecord.environment,
+          };
+        }
+      }
+
+      const orderRecord =
+        orderSnap && orderSnap.exists && orderSnap.data
+          ? (orderSnap.data as PaymentOrderRecord)
+          : null;
+      const linkedLicenseId = orderRecord?.licenseId || null;
+      const licenseSnap = linkedLicenseId ? await tx.get('licenses', linkedLicenseId) : null;
+
+      if (orderRecord) {
+        const updatedOrder: PaymentOrderRecord = {
+          ...orderRecord,
+          status:
+            isRefundEvent && refundStatus === 'SUCCESS'
+              ? 'REFUNDED'
+              : orderRecord.status,
+          reviewRequired: true,
+          reviewReason: sanitizeText(reviewSummary, 240),
+          ...(isRefundEvent
+            ? {
+                lastRefundId: cfRefundId || orderRecord.lastRefundId || null,
+                lastRefundStatus: refundStatus || orderRecord.lastRefundStatus || null,
+                lastRefundAmount: refundAmount ?? orderRecord.lastRefundAmount ?? null,
+                lastRefundAt: nowIso,
+              }
+            : {
+                disputeStatus: refundStatus || eventType,
+              }),
+          updatedAt: nowIso,
+        };
+        tx.set(PAYMENT_ORDERS_COLLECTION, orderId, updatedOrder);
+      }
+
+      let adminReviewFlagged = false;
+      if (licenseSnap && licenseSnap.exists && licenseSnap.data) {
+        const currentLicense = licenseSnap.data as LicenseRecord;
+        const reviewEntry: LicenseAuditEntry = {
+          id: `aud_${nowMs}_${randomHexBytes(4)}`,
+          action: auditAction,
+          timestamp: nowIso,
+          actor: `Cashfree ${envLabel} (webhook)`,
+          details: sanitizeText(
+            `${reviewSummary} Order ${orderId || 'unknown'}${cfPaymentId ? ` (payment ${cfPaymentId})` : ''}.`,
+            300
+          ),
+        };
+        tx.set('licenses', currentLicense.id, {
+          ...currentLicense,
+          paymentReviewRequired: true,
+          paymentReviewReason: sanitizeText(reviewSummary, 240),
+          paymentReviewAt: nowIso,
+          updatedAt: nowIso,
+          auditLog: [...(Array.isArray(currentLicense.auditLog) ? currentLicense.auditLog : []), reviewEntry],
+        });
+        adminReviewFlagged = true;
+      }
+
+      tx.set(
+        PAYMENT_WEBHOOK_EVENTS_COLLECTION,
+        eventDocId,
+        {
+          eventDocId,
+          eventType,
+          environment: cfConfig.environment,
+          orderId: orderId || null,
+          cfPaymentId: cfPaymentId || null,
+          cfRefundId: cfRefundId || null,
+          refundStatus: refundStatus || null,
+          refundAmount,
+          reviewRequired: true,
+          webhookTimestamp: String(webhookTimestamp || '').trim(),
+          status: eventStatus,
+          licenseId: linkedLicenseId,
+          processedAt: nowIso,
+        } satisfies PaymentWebhookEventRecord,
+        { precondition: { exists: false } }
+      );
+
+      return {
+        outcome: 'recorded' as const,
+        adminReviewFlagged,
+        licenseId: linkedLicenseId,
+      };
+    });
+
+    if (txResult.outcome === 'environment_mismatch') {
+      return {
+        httpStatus: 409,
+        body: {
+          received: false,
+          code: 'ENVIRONMENT_MISMATCH',
+          error: `Cross-environment webhook mismatch: order belongs to "${txResult.orderEnvironment}" while server is configured for "${cfConfig.environment}".`,
+        },
+      };
+    }
+
+    if (txResult.outcome === 'duplicate_event') {
+      return {
+        httpStatus: 200,
+        body: {
+          received: true,
+          eventType,
+          status: 'duplicate_event',
+          duplicate: true,
+          licenseIssued: false,
+          reviewRequired: true,
+          orderId: orderId || null,
+        },
+      };
+    }
+
+    return {
+      httpStatus: 200,
+      body: {
+        received: true,
+        eventType,
+        status: eventStatus,
+        duplicate: false,
+        licenseIssued: false,
+        reviewRequired: true,
+        adminReviewFlagged: txResult.adminReviewFlagged,
+        orderId: orderId || null,
+      },
+    };
+  }
+
   // Deterministic event key prevents duplicate processing on webhook retries
   const eventDocId = (
     await sha256Hex(`${eventType}:${orderId || 'none'}:${cfPaymentId || 'none'}`)
   ).slice(0, 48);
 
-  const db = assertFirestoreReady(deps.firestore);
-
   // Handle non-success failure events cleanly without issuing licenses or overwriting fulfilled orders
-  if (eventType !== 'PAYMENT_SUCCESS_WEBHOOK') {
+  if (!isSuccessEvent) {
     const nowIso = new Date(nowMs).toISOString();
-    await db
+    const failOutcome = await db
       .runTransaction(async (tx) => {
         const snap = await tx.get(PAYMENT_ORDERS_COLLECTION, orderId);
-        if (snap.exists && snap.data && snap.data.status === 'PENDING') {
-          tx.set(PAYMENT_ORDERS_COLLECTION, orderId, {
-            ...(snap.data as PaymentOrderRecord),
-            status: 'FAILED',
-            cfPaymentId: cfPaymentId || snap.data.cfPaymentId || null,
-            failureReason: sanitizeText(paymentData.payment_message, 200) || eventType,
-            updatedAt: nowIso,
-          });
+        if (snap.exists && snap.data) {
+          const current = snap.data as PaymentOrderRecord;
+          if (current.environment !== cfConfig.environment) {
+            return { type: 'environment_mismatch' as const, orderEnv: current.environment };
+          }
+          if (current.status === 'PENDING') {
+            tx.set(PAYMENT_ORDERS_COLLECTION, orderId, {
+              ...current,
+              status: 'FAILED',
+              cfPaymentId: cfPaymentId || current.cfPaymentId || null,
+              failureReason: sanitizeText(paymentData.payment_message, 200) || eventType,
+              updatedAt: nowIso,
+            });
+          }
         }
         tx.set(
           PAYMENT_WEBHOOK_EVENTS_COLLECTION,
@@ -1391,6 +1626,7 @@ export async function handleCashfreeSandboxWebhook(
           {
             eventDocId,
             eventType,
+            environment: cfConfig.environment,
             orderId,
             cfPaymentId,
             webhookTimestamp: String(webhookTimestamp || '').trim(),
@@ -1400,10 +1636,23 @@ export async function handleCashfreeSandboxWebhook(
           } satisfies PaymentWebhookEventRecord,
           { precondition: { exists: false } }
         );
+        return { type: 'ok' as const };
       })
       .catch((err) => {
         if (!isStoragePreconditionError(err)) throw err;
+        return { type: 'duplicate' as const };
       });
+
+    if (failOutcome.type === 'environment_mismatch') {
+      return {
+        httpStatus: 409,
+        body: {
+          received: false,
+          code: 'ENVIRONMENT_MISMATCH',
+          error: `Cross-environment webhook mismatch: order belongs to "${failOutcome.orderEnv}" while server is configured for "${cfConfig.environment}".`,
+        },
+      };
+    }
 
     return {
       httpStatus: 200,
@@ -1453,6 +1702,7 @@ export async function handleCashfreeSandboxWebhook(
       cfPaymentId,
       verifiedAmount,
       verifiedCurrency,
+      expectedEnvironment: cfConfig.environment,
       source: 'webhook',
       webhookEventDocId: eventDocId,
       webhookEventType: eventType,
@@ -1460,6 +1710,17 @@ export async function handleCashfreeSandboxWebhook(
     },
     deps
   );
+
+  if (result.outcome === 'environment_mismatch') {
+    return {
+      httpStatus: 409,
+      body: {
+        received: false,
+        code: 'ENVIRONMENT_MISMATCH',
+        error: result.error || 'Cross-environment webhook mismatch.',
+      },
+    };
+  }
 
   if (result.outcome === 'order_not_found') {
     return {

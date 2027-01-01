@@ -5,7 +5,15 @@ import { hashSessionId, signSessionCookieValue } from '../server/worker/auth/cry
 import { USER_SESSION_COOKIE_NAME } from '../server/worker/auth/userAuth';
 import type { WorkerFirestoreAdapter } from '../server/worker/firestore/adapter';
 import type { FetchLike } from '../server/worker/firestore/auth';
-import { computeCashfreeWebhookSignature } from '../server/worker/payments/cashfreeClient';
+import {
+  isIsolatedSandboxWorkerEnvironment,
+  resolveWorkerServiceAccountCredentials,
+} from '../server/worker/firestore/auth';
+import {
+  CashfreeConfigError,
+  computeCashfreeWebhookSignature,
+  getCashfreeConfig,
+} from '../server/worker/payments/cashfreeClient';
 import { resetWorkerRateLimits } from '../server/worker/rateLimit';
 import { handleWorkerApiRequest } from '../server/worker/router';
 import type { WorkerEnv, WorkerExecutionContext } from '../server/worker/types';
@@ -302,53 +310,94 @@ async function runTests() {
     assert.equal(workerSig, nodeSig);
   });
 
-  // 2. Production Cashfree mode strictly blocked
-  await check('CASHFREE_ENV=production strictly blocked across all endpoints', async () => {
-    const { adapter, collections } = createStrictMockFirestoreAdapter();
-    const cookie = await seedUserSession({
-      collections,
-      userSub: 'google_sub_prod_block',
-      email: 'prodblock@example.com',
-      name: 'Prod Block User',
-      nowMs,
+  // 2. Fail-closed configuration validation across environments, credentials, and API versions
+  await check('Invalid env, missing/mismatched credentials, malformed API version, and sandbox-worker prod mode fail closed', async () => {
+    // Unknown environments rejected
+    for (const badEnv of ['', 'staging', 'prod', 'live', 'preview']) {
+      assert.throws(
+        () => getCashfreeConfig(makeBaseEnv({ CASHFREE_ENV: badEnv })),
+        (err: unknown) =>
+          err instanceof CashfreeConfigError && err.code === 'CASHFREE_INVALID_ENVIRONMENT'
+      );
+    }
+
+    // Missing credentials rejected
+    assert.throws(
+      () => getCashfreeConfig(makeBaseEnv({ CASHFREE_ENV: 'production', CASHFREE_CLIENT_ID: '' })),
+      (err: unknown) =>
+        err instanceof CashfreeConfigError && err.code === 'CASHFREE_NOT_CONFIGURED'
+    );
+    assert.throws(
+      () => getCashfreeConfig(makeBaseEnv({ CASHFREE_ENV: 'production', CASHFREE_SECRET_KEY: '' })),
+      (err: unknown) =>
+        err instanceof CashfreeConfigError && err.code === 'CASHFREE_NOT_CONFIGURED'
+    );
+
+    // Malformed API version rejected
+    for (const badVer of ['2025-13-01', '2025-02-30', 'v1', '2025/01/01']) {
+      assert.throws(
+        () => getCashfreeConfig(makeBaseEnv({ CASHFREE_API_VERSION: badVer })),
+        (err: unknown) =>
+          err instanceof CashfreeConfigError && err.code === 'CASHFREE_INVALID_API_VERSION'
+      );
+    }
+
+    // Credential environment prefix mismatch rejected
+    assert.throws(
+      () =>
+        getCashfreeConfig(
+          makeBaseEnv({
+            CASHFREE_ENV: 'production',
+            CASHFREE_CLIENT_ID: 'TEST_CF_APP_ID_123456',
+            CASHFREE_SECRET_KEY: 'cfsk_ma_test_secret_123',
+          })
+        ),
+      (err: unknown) =>
+        err instanceof CashfreeConfigError &&
+        err.code === 'CASHFREE_CREDENTIAL_ENVIRONMENT_MISMATCH'
+    );
+    assert.throws(
+      () =>
+        getCashfreeConfig(
+          makeBaseEnv({
+            CASHFREE_ENV: 'sandbox',
+            CASHFREE_CLIENT_ID: 'PROD_APP_ID_123456',
+            CASHFREE_SECRET_KEY: 'cfsk_ma_prod_secret_123',
+          })
+        ),
+      (err: unknown) =>
+        err instanceof CashfreeConfigError &&
+        err.code === 'CASHFREE_CREDENTIAL_ENVIRONMENT_MISMATCH'
+    );
+
+    // Valid production config resolves production endpoint & preserves 2025-01-01
+    const prodCfg = getCashfreeConfig(
+      makeBaseEnv({
+        CASHFREE_ENV: 'production',
+        CASHFREE_CLIENT_ID: 'PROD_CF_APP_ID_987654',
+        CASHFREE_SECRET_KEY: 'cfsk_ma_prod_secret_key_for_unit_test_only_987654321',
+      })
+    );
+    assert.equal(prodCfg.environment, 'production');
+    assert.equal(prodCfg.baseUrl, 'https://api.cashfree.com/pg');
+    assert.equal(prodCfg.apiVersion, '2025-01-01');
+
+    // Isolated sandbox Worker blocks Cashfree production mode fail-closed
+    const sandboxWorkerProdCfEnv = makeBaseEnv({
+      ZOYA_ENVIRONMENT: 'sandbox',
+      ALLOW_ISOLATED_SANDBOX_WORKER: 'true',
+      FIREBASE_PROJECT_ID: 'zoya-sandbox',
+      FIRESTORE_DATABASE_ID: 'zoya-sandbox',
+      CASHFREE_ENV: 'production',
+      CASHFREE_CLIENT_ID: 'PROD_CF_APP_ID_987654',
+      CASHFREE_SECRET_KEY: 'cfsk_ma_prod_secret_key_for_unit_test_only_987654321',
     });
-    const env = makeBaseEnv({ CASHFREE_ENV: 'production' });
-
-    const createRes = await handleWorkerApiRequest(
-      new Request(`${SITE_ORIGIN}/api/payments/cashfree/orders`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Origin: SITE_ORIGIN,
-          Cookie: cookie,
-        },
-        body: JSON.stringify({ customerPhone: '9876543210' }),
-      }),
-      env,
-      makeCtx(),
-      { firestore: adapter, nowMsFn: nowFn }
+    assert.throws(
+      () => getCashfreeConfig(sandboxWorkerProdCfEnv),
+      (err: unknown) =>
+        err instanceof CashfreeConfigError &&
+        err.code === 'CASHFREE_SANDBOX_WORKER_PRODUCTION_BLOCKED'
     );
-    assert.equal(createRes.status, 503);
-    const createBody = (await createRes.json()) as any;
-    assert.equal(createBody.code, 'CASHFREE_PRODUCTION_DISABLED');
-
-    const webhookRes = await handleWorkerApiRequest(
-      new Request(`${SITE_ORIGIN}/api/payments/cashfree/webhook`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-webhook-timestamp': String(nowMs),
-          'x-webhook-signature': 'anything',
-        },
-        body: '{}',
-      }),
-      env,
-      makeCtx(),
-      { firestore: adapter, nowMsFn: nowFn }
-    );
-    assert.equal(webhookRes.status, 503);
-    const webhookBody = (await webhookRes.json()) as any;
-    assert.equal(webhookBody.code, 'CASHFREE_PRODUCTION_DISABLED');
   });
 
   // 3. Google session auth & CSRF protection mandatory
@@ -2298,7 +2347,420 @@ async function runTests() {
     assert.equal(getCol('payment_webhook_events').size, 3);
   });
 
-  console.log(`\nALL ${passed} CASHFREE SANDBOX PAYMENT TESTS PASSED.`);
+  // 19. Production mode end-to-end flow (mocked) uses https://api.cashfree.com/pg, persists production env everywhere, and rejects cross-environment mismatches
+  await check('Production mode uses api.cashfree.com/pg, persists environment=production, and rejects cross-environment verify/webhook mismatches', async () => {
+    const PROD_CLIENT_ID = 'PROD_CF_APP_ID_555666';
+    const PROD_SECRET = 'cfsk_ma_prod_secret_key_for_unit_tests_only_123456';
+    const prodEnv = makeBaseEnv({
+      CASHFREE_ENV: 'production',
+      CASHFREE_CLIENT_ID: PROD_CLIENT_ID,
+      CASHFREE_SECRET_KEY: PROD_SECRET,
+    });
+    const sandboxEnv = makeBaseEnv({ CASHFREE_ENV: 'sandbox' });
+
+    const { adapter, collections, getCol } = createStrictMockFirestoreAdapter();
+    const cookie = await seedUserSession({
+      collections,
+      userSub: 'google_sub_prod_flow_1',
+      email: 'prodflow@example.com',
+      name: 'Prod Flow User',
+      nowMs,
+    });
+
+    const calledUrls: string[] = [];
+    const mockFetch: FetchLike = async (input, init) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (init?.method === 'POST' && url.endsWith('/orders')) {
+        const body = JSON.parse(String(init.body || '{}'));
+        return new Response(
+          JSON.stringify({
+            order_id: body.order_id,
+            cf_order_id: 'cf_prod_ord_1',
+            order_amount: 299,
+            order_currency: 'INR',
+            order_status: 'ACTIVE',
+            payment_session_id: 'session_prod_abc',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    };
+
+    const createRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/payments/cashfree/orders`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: SITE_ORIGIN,
+          Cookie: cookie,
+        },
+        body: JSON.stringify({ customerPhone: '9876543210' }),
+      }),
+      prodEnv,
+      makeCtx(),
+      { firestore: adapter, fetchFn: mockFetch, nowMsFn: nowFn }
+    );
+    assert.equal(createRes.status, 201);
+    assert.deepEqual(calledUrls, ['https://api.cashfree.com/pg/orders']);
+    const prodOrder = ((await createRes.json()) as any).order;
+    assert.equal(prodOrder.environment, 'production');
+    assert.equal(JSON.stringify(prodOrder).includes(PROD_SECRET), false);
+
+    // Cross-env verify: production order queried under sandbox config -> 409 ENVIRONMENT_MISMATCH
+    const crossVerifyRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/payments/cashfree/verify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: SITE_ORIGIN,
+          Cookie: cookie,
+        },
+        body: JSON.stringify({ orderId: prodOrder.orderId }),
+      }),
+      sandboxEnv,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(crossVerifyRes.status, 409);
+    assert.equal(((await crossVerifyRes.json()) as any).code, 'ENVIRONMENT_MISMATCH');
+
+    // Cross-env webhook: production order hit with sandbox-signed webhook -> 409 ENVIRONMENT_MISMATCH (no license issued)
+    const crossWhBody = buildWebhookPayload({
+      orderId: prodOrder.orderId,
+      cfPaymentId: 'pay_cross_env_1',
+    });
+    const ts = String(nowMs);
+    const sandboxSig = nodeSignCashfreeWebhook(ts, crossWhBody, TEST_CF_SECRET_KEY);
+    const crossWhRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/payments/cashfree/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-webhook-timestamp': ts,
+          'x-webhook-signature': sandboxSig,
+        },
+        body: crossWhBody,
+      }),
+      sandboxEnv,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(crossWhRes.status, 409);
+    assert.equal(((await crossWhRes.json()) as any).code, 'ENVIRONMENT_MISMATCH');
+    assert.equal(getCol('licenses').size, 0);
+
+    // Production-signed webhook with invalid signature -> 401
+    const badProdWhRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/payments/cashfree/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-webhook-timestamp': ts,
+          'x-webhook-signature': sandboxSig, // signed with sandbox secret, NOT prod secret
+        },
+        body: crossWhBody,
+      }),
+      prodEnv,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(badProdWhRes.status, 401);
+
+    // Valid production-signed webhook fulfills license and persists environment='production' everywhere
+    const prodSig = nodeSignCashfreeWebhook(ts, crossWhBody, PROD_SECRET);
+    const okProdWhRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/payments/cashfree/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-webhook-timestamp': ts,
+          'x-webhook-signature': prodSig,
+        },
+        body: crossWhBody,
+      }),
+      prodEnv,
+      makeCtx(),
+      { firestore: adapter, nowMsFn: nowFn }
+    );
+    assert.equal(okProdWhRes.status, 200);
+    assert.equal(((await okProdWhRes.json()) as any).licenseIssued, true);
+    assert.equal(getCol('payment_orders').get(prodOrder.orderId)?.environment, 'production');
+    assert.equal(getCol('payment_claims').get('pay_cross_env_1')?.environment, 'production');
+    assert.equal(
+      getCol('payment_user_locks').get('google_sub_prod_flow_1')?.environment,
+      'production'
+    );
+    const [whEvent] = Array.from(getCol('payment_webhook_events').values());
+    assert.equal(whEvent?.environment, 'production');
+  });
+
+  // 20. Health endpoint reports generic cashfreePayments & cashfreeEnvironment without leaking secrets
+  await check('Health endpoint reports generic cashfreePayments and cashfreeEnvironment with zero secret leakage', async () => {
+    const prodEnv = makeBaseEnv({
+      CASHFREE_ENV: 'production',
+      CASHFREE_CLIENT_ID: 'PROD_CF_APP_ID_777',
+      CASHFREE_SECRET_KEY: 'cfsk_ma_prod_secret_do_not_leak_777',
+    });
+    const prodHealthRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/health`, { method: 'GET' }),
+      prodEnv,
+      makeCtx(),
+      { firestore: null, nowMsFn: nowFn }
+    );
+    assert.equal(prodHealthRes.status, 200);
+    const prodHealthText = await prodHealthRes.text();
+    assert.equal(prodHealthText.includes('cfsk_ma_prod_secret_do_not_leak_777'), false);
+    assert.equal(prodHealthText.includes('PROD_CF_APP_ID_777'), false);
+    const prodHealth = JSON.parse(prodHealthText);
+    assert.equal(prodHealth.capabilities.cashfreePayments, true);
+    assert.equal(prodHealth.capabilities.cashfreeEnvironment, 'production');
+    assert.equal('cashfreeSandboxPayments' in prodHealth.capabilities, false);
+
+    // Missing credentials reports cashfreePayments: false
+    const unconfHealthRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/health`, { method: 'GET' }),
+      makeBaseEnv({ CASHFREE_ENV: 'production', CASHFREE_SECRET_KEY: '' }),
+      makeCtx(),
+      { firestore: null, nowMsFn: nowFn }
+    );
+    const unconfHealth = (await unconfHealthRes.json()) as any;
+    assert.equal(unconfHealth.capabilities.cashfreePayments, false);
+    assert.equal(unconfHealth.capabilities.cashfreeEnvironment, 'production');
+  });
+
+  // 21. Refund, chargeback/dispute, FAILED, and USER_DROPPED webhooks record audit history and flag admin review
+  await check('Webhook handles FAILED, USER_DROPPED, REFUND, and CHARGEBACK events with persistent recording, admin review flags, and replay protection', async () => {
+    const { adapter, collections, getCol } = createStrictMockFirestoreAdapter();
+    const env = makeBaseEnv({ CASHFREE_ENV: 'sandbox' });
+    const cookie = await seedUserSession({
+      collections,
+      userSub: 'google_sub_refund_1',
+      email: 'refund@example.com',
+      name: 'Refund Customer',
+      nowMs,
+    });
+
+    const mockFetch: FetchLike = async (_input, init) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      return new Response(
+        JSON.stringify({
+          order_id: body.order_id,
+          cf_order_id: 'cf_ord_ref_1',
+          order_amount: 299,
+          order_currency: 'INR',
+          order_status: 'ACTIVE',
+          payment_session_id: 'session_ref_1',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const createOrder = async () => {
+      const res = await handleWorkerApiRequest(
+        new Request(`${SITE_ORIGIN}/api/payments/cashfree/orders`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: SITE_ORIGIN,
+            Cookie: cookie,
+          },
+          body: JSON.stringify({ customerPhone: '9876543210' }),
+        }),
+        env,
+        makeCtx(),
+        { firestore: adapter, fetchFn: mockFetch, nowMsFn: nowFn }
+      );
+      assert.equal(res.status, 201);
+      return ((await res.json()) as any).order.orderId as string;
+    };
+
+    const sendSigned = async (bodyObj: Record<string, unknown>, secret = TEST_CF_SECRET_KEY) => {
+      const raw = JSON.stringify(bodyObj);
+      const ts = String(nowMs);
+      const sig = nodeSignCashfreeWebhook(ts, raw, secret);
+      return handleWorkerApiRequest(
+        new Request(`${SITE_ORIGIN}/api/payments/cashfree/webhook`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-webhook-timestamp': ts,
+            'x-webhook-signature': sig,
+          },
+          body: raw,
+        }),
+        env,
+        makeCtx(),
+        { firestore: adapter, nowMsFn: nowFn }
+      );
+    };
+
+    // USER_DROPPED marks PENDING order FAILED
+    const droppedOrderId = await createOrder();
+    const dropRes = await sendSigned({
+      type: 'PAYMENT_USER_DROPPED_WEBHOOK',
+      data: {
+        order: { order_id: droppedOrderId },
+        payment: { cf_payment_id: 'pay_drop_1', payment_message: 'User dropped checkout' },
+      },
+    });
+    assert.equal(dropRes.status, 200);
+    assert.equal(getCol('payment_orders').get(droppedOrderId)?.status, 'FAILED');
+    assert.equal(getCol('licenses').size, 0);
+
+    // Fulfill a valid order so we can test REFUND and DISPUTE/CHARGEBACK against a real license
+    const orderId = await createOrder();
+    const fulfillRes = await sendSigned(
+      JSON.parse(buildWebhookPayload({ orderId, cfPaymentId: 'pay_ref_ok_1' }))
+    );
+    assert.equal(fulfillRes.status, 200);
+    const licenseId = getCol('payment_orders').get(orderId)?.licenseId as string;
+    assert.ok(licenseId);
+
+    // PENDING refund records event and flags admin review WITHOUT overwriting FULFILLED status
+    const pendingRefRes = await sendSigned({
+      type: 'REFUND_STATUS_WEBHOOK',
+      data: {
+        refund: {
+          order_id: orderId,
+          cf_payment_id: 'pay_ref_ok_1',
+          cf_refund_id: 'cf_refund_1',
+          refund_status: 'PENDING',
+          refund_amount: 299,
+        },
+      },
+    });
+    assert.equal(pendingRefRes.status, 200);
+    const pendingRefJson = (await pendingRefRes.json()) as any;
+    assert.equal(pendingRefJson.reviewRequired, true);
+    assert.equal(pendingRefJson.adminReviewFlagged, true);
+    assert.equal(pendingRefJson.status, 'REFUND_REVIEW_REQUIRED');
+    assert.equal(getCol('payment_orders').get(orderId)?.status, 'FULFILLED');
+    assert.equal(getCol('payment_orders').get(orderId)?.reviewRequired, true);
+    assert.equal(getCol('licenses').get(licenseId)?.paymentReviewRequired, true);
+
+    // Duplicate replay of same PENDING refund event is idempotent
+    const replayRefRes = await sendSigned({
+      type: 'REFUND_STATUS_WEBHOOK',
+      data: {
+        refund: {
+          order_id: orderId,
+          cf_payment_id: 'pay_ref_ok_1',
+          cf_refund_id: 'cf_refund_1',
+          refund_status: 'PENDING',
+          refund_amount: 299,
+        },
+      },
+    });
+    assert.equal(replayRefRes.status, 200);
+    assert.equal(((await replayRefRes.json()) as any).duplicate, true);
+
+    // SUCCESS refund transitions order to REFUNDED, preserves license record + appends audit log
+    const okRefRes = await sendSigned({
+      type: 'REFUND_STATUS_WEBHOOK',
+      data: {
+        refund: {
+          order_id: orderId,
+          cf_payment_id: 'pay_ref_ok_1',
+          cf_refund_id: 'cf_refund_1',
+          refund_status: 'SUCCESS',
+          refund_amount: 299,
+        },
+      },
+    });
+    assert.equal(okRefRes.status, 200);
+    assert.equal(((await okRefRes.json()) as any).status, 'REFUND_RECORDED');
+    assert.equal(getCol('payment_orders').get(orderId)?.status, 'REFUNDED');
+    assert.equal(getCol('payment_orders').get(orderId)?.lastRefundStatus, 'SUCCESS');
+    assert.equal(getCol('licenses').has(licenseId), true);
+    const licAfterRefund = getCol('licenses').get(licenseId);
+    assert.ok(
+      licAfterRefund?.auditLog?.some((e: any) => e.action === 'refund_review')
+    );
+
+    // DISPUTE / CHARGEBACK event recorded with chargeback_review audit entry
+    const disputeRes = await sendSigned({
+      type: 'DISPUTE_CREATED_WEBHOOK',
+      data: {
+        dispute: {
+          order_id: orderId,
+          cf_payment_id: 'pay_ref_ok_1',
+          dispute_id: 'cf_disp_1',
+          dispute_status: 'OPEN',
+          dispute_amount: 299,
+        },
+      },
+    });
+    assert.equal(disputeRes.status, 200);
+    assert.equal(((await disputeRes.json()) as any).status, 'DISPUTE_REVIEW_REQUIRED');
+    const licAfterDispute = getCol('licenses').get(licenseId);
+    assert.ok(
+      licAfterDispute?.auditLog?.some((e: any) => e.action === 'chargeback_review')
+    );
+  });
+
+  // 22. Isolated sandbox Worker Firestore routing guard
+  await check('Isolated sandbox Worker allows non-production Firestore only when explicitly opted in and isolated from zoya-updates/(default)', async () => {
+    const fakeKey = '-----BEGIN PRIVATE KEY-----\\nMOCK\\n-----END PRIVATE KEY-----';
+
+    // Without ALLOW_ISOLATED_SANDBOX_WORKER -> blocked
+    assert.equal(
+      isIsolatedSandboxWorkerEnvironment({
+        ZOYA_ENVIRONMENT: 'sandbox',
+        FIREBASE_PROJECT_ID: 'zoya-sandbox',
+        FIRESTORE_DATABASE_ID: 'zoya-sandbox',
+      }),
+      false
+    );
+
+    // Even with opt-in, targeting production zoya-updates/(default) -> strictly blocked
+    assert.equal(
+      isIsolatedSandboxWorkerEnvironment({
+        ZOYA_ENVIRONMENT: 'sandbox',
+        ALLOW_ISOLATED_SANDBOX_WORKER: 'true',
+        FIREBASE_PROJECT_ID: 'zoya-updates',
+        FIRESTORE_DATABASE_ID: '(default)',
+      }),
+      false
+    );
+
+    // Opt-in + isolated project & DB -> allowed
+    const isolatedEnv = {
+      ZOYA_ENVIRONMENT: 'sandbox',
+      ALLOW_ISOLATED_SANDBOX_WORKER: 'true',
+      FIREBASE_PROJECT_ID: 'zoya-sandbox',
+      FIRESTORE_DATABASE_ID: 'zoya-sandbox',
+      FIREBASE_CLIENT_EMAIL: 'svc@zoya-sandbox.iam.gserviceaccount.com',
+      FIREBASE_PRIVATE_KEY: fakeKey,
+    };
+    assert.equal(isIsolatedSandboxWorkerEnvironment(isolatedEnv), true);
+    const creds = resolveWorkerServiceAccountCredentials(isolatedEnv);
+    assert.ok(creds);
+    assert.equal(creds.projectId, 'zoya-sandbox');
+    assert.equal(creds.databaseId, 'zoya-sandbox');
+
+    // Sandbox worker health reports environment: 'sandbox'
+    const healthRes = await handleWorkerApiRequest(
+      new Request(`${SITE_ORIGIN}/api/health`, { method: 'GET' }),
+      makeBaseEnv({
+        ZOYA_ENVIRONMENT: 'sandbox',
+        ALLOW_ISOLATED_SANDBOX_WORKER: 'true',
+        FIREBASE_PROJECT_ID: 'zoya-sandbox',
+        FIRESTORE_DATABASE_ID: 'zoya-sandbox',
+        CASHFREE_ENV: 'sandbox',
+      }),
+      makeCtx(),
+      { firestore: null, nowMsFn: nowFn }
+    );
+    assert.equal(healthRes.status, 200);
+    const healthJson = (await healthRes.json()) as any;
+    assert.equal(healthJson.environment, 'sandbox');
+    assert.equal(healthJson.capabilities.cashfreeEnvironment, 'sandbox');
+    assert.equal(healthJson.capabilities.cashfreePayments, true);
+  });
+
+  console.log(`\nALL ${passed} CASHFREE PAYMENT TESTS PASSED.`);
 }
 
 runTests().catch((err) => {

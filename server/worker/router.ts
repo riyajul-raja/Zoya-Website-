@@ -3,9 +3,12 @@ import { handleWorkerAuthRoutes } from './auth/routes';
 import { createWorkerFirestoreAdapterFromEnv } from './firestore/adapter';
 import {
   PRODUCTION_ENVIRONMENT,
+  SANDBOX_ENVIRONMENT,
+  isIsolatedSandboxWorkerEnvironment,
   isNonProductionEnvironment,
 } from './firestore/auth';
 import { handleWorkerAccountRoutes, handleWorkerLicenseRoutes } from './licenses/routes';
+import { getCashfreeConfig } from './payments/cashfreeClient';
 import { handleWorkerPaymentRoutes } from './payments/routes';
 import { handleWorkerReleaseRoutes } from './releases/routes';
 import { errorResponse, jsonResponse } from './response';
@@ -51,13 +54,29 @@ function handleHealthCheck(context: WorkerRequestContext): Response {
     );
   }
 
+  const isIsolatedSandbox = isIsolatedSandboxWorkerEnvironment(context.env);
+  const rawCashfreeEnv = String(context.env.CASHFREE_ENV || '').trim().toLowerCase();
+  const cashfreeEnvironment =
+    rawCashfreeEnv === 'sandbox' || rawCashfreeEnv === 'production'
+      ? rawCashfreeEnv
+      : 'unconfigured';
+  let cashfreePayments = false;
+  if (cashfreeEnvironment !== 'unconfigured') {
+    try {
+      getCashfreeConfig(context.env);
+      cashfreePayments = true;
+    } catch {
+      cashfreePayments = false;
+    }
+  }
+
   const payload = {
     ok: true,
     success: true,
     service: 'zoyalive-worker',
     status: 'healthy',
     runtime: 'cloudflare-workers',
-    environment: PRODUCTION_ENVIRONMENT,
+    environment: isIsolatedSandbox ? SANDBOX_ENVIRONMENT : PRODUCTION_ENVIRONMENT,
     phase: 'free-tier-github-stream',
     timestamp: new Date(context.nowMsFn()).toISOString(),
     capabilities: {
@@ -78,8 +97,8 @@ function handleHealthCheck(context: WorkerRequestContext): Response {
       deviceRegistration: true,
       adminLicenses: true,
       trialSync: true,
-      cashfreeSandboxPayments:
-        String(context.env.CASHFREE_ENV || '').trim().toLowerCase() === 'sandbox',
+      cashfreePayments,
+      cashfreeEnvironment,
     },
   };
 
@@ -100,7 +119,7 @@ export async function handleWorkerApiRequest(
   ctx: WorkerExecutionContext,
   overrides?: WorkerRuntimeOverrides
 ): Promise<Response> {
-  if (isNonProductionEnvironment(env)) {
+  if (isNonProductionEnvironment(env) && !isIsolatedSandboxWorkerEnvironment(env)) {
     return errorResponse(
       503,
       'This Worker is production-only and refuses to run in a non-production environment.',

@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
 import {
-  CASHFREE_CHECKOUT_MODE,
-  createCashfreeSandboxOrder,
+  clearCashfreeSdkCache,
+  createCashfreeOrder,
   extractVerifiedOrderIdFromSearch,
   fetchAccountLicenseOwnership,
   fetchCashfreeOrderStatus,
   hasValidLifetimeLicenseOwnership,
   isSafePaymentOrderId,
+  isValidCashfreeEnvironment,
+  isValidCashfreeOrderPayload,
+  loadCashfreeSdk,
   mapVerifiedOrderToUiState,
   normalizeIndianMobileInput,
+  resolveCashfreeSdkCacheSize,
   verifyCashfreeOrderWithBackend,
   type SafePaymentOrderView,
 } from '../src/utils/cashfreeCheckout';
@@ -41,8 +45,36 @@ async function runTests() {
     console.log(`PASS: ${name}`);
   };
 
-  await check('Checkout mode is locked strictly to sandbox', () => {
-    assert.equal(CASHFREE_CHECKOUT_MODE, 'sandbox');
+  await check('Environment validator accepts only sandbox and production', () => {
+    assert.equal(isValidCashfreeEnvironment('sandbox'), true);
+    assert.equal(isValidCashfreeEnvironment('production'), true);
+    assert.equal(isValidCashfreeEnvironment('staging'), false);
+    assert.equal(isValidCashfreeEnvironment('prod'), false);
+    assert.equal(isValidCashfreeEnvironment(''), false);
+    assert.equal(isValidCashfreeOrderPayload(makeOrder({ environment: 'sandbox' })), true);
+    assert.equal(isValidCashfreeOrderPayload(makeOrder({ environment: 'production' })), true);
+    assert.equal(
+      isValidCashfreeOrderPayload(makeOrder({ environment: 'staging' as 'sandbox' })),
+      false
+    );
+  });
+
+  await check('SDK loader selects mode strictly and rejects invalid modes', async () => {
+    const loadedModes: string[] = [];
+    const mockLoader = async ({ mode }: { mode: 'sandbox' | 'production' }) => {
+      loadedModes.push(mode);
+      return {
+        checkout: async () => ({}),
+      };
+    };
+
+    clearCashfreeSdkCache();
+    await loadCashfreeSdk('sandbox', mockLoader);
+    await loadCashfreeSdk('production', mockLoader);
+    assert.deepEqual(loadedModes, ['sandbox', 'production']);
+    assert.equal(resolveCashfreeSdkCacheSize(), 0);
+
+    await assert.rejects(() => loadCashfreeSdk('staging' as 'sandbox', mockLoader));
   });
 
   await check('Mobile normalization accepts valid Indian formats and rejects invalid input', () => {
@@ -66,30 +98,41 @@ async function runTests() {
     assert.equal(isSafePaymentOrderId('not_a_zoya_order'), false);
   });
 
-  await check('Order creation sends ONLY customerPhone (never amount/currency) and validates sandbox response', async () => {
+  await check('Order creation sends ONLY customerPhone (never amount/currency) and validates sandbox & production responses', async () => {
     let sentUrl = '';
     let sentInit: RequestInit | undefined;
-    const mockFetch: typeof fetch = async (input, init) => {
+    const sandboxResult = await createCashfreeOrder('+91 98765 43210', async (input, init) => {
       sentUrl = String(input);
       sentInit = init;
-      return new Response(JSON.stringify({ success: true, order: makeOrder() }), {
+      return new Response(JSON.stringify({ success: true, order: makeOrder({ environment: 'sandbox' }) }), {
         status: 201,
         headers: { 'Content-Type': 'application/json' },
       });
-    };
-
-    const result = await createCashfreeSandboxOrder('+91 98765 43210', mockFetch);
-    assert.equal(result.ok, true);
+    });
+    assert.equal(sandboxResult.ok, true);
+    if (sandboxResult.ok) assert.equal(sandboxResult.order.environment, 'sandbox');
     assert.equal(sentUrl, '/api/payments/cashfree/orders');
     assert.equal(sentInit?.method, 'POST');
     assert.equal(sentInit?.credentials, 'include');
     const body = JSON.parse(String(sentInit?.body || '{}')) as Record<string, unknown>;
     assert.deepEqual(Object.keys(body), ['customerPhone']);
     assert.equal(body.customerPhone, '9876543210');
+
+    const prodResult = await createCashfreeOrder('9876543210', async () =>
+      new Response(
+        JSON.stringify({
+          success: true,
+          order: makeOrder({ environment: 'production', paymentSessionId: 'session_prod_123' }),
+        }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    assert.equal(prodResult.ok, true);
+    if (prodResult.ok) assert.equal(prodResult.order.environment, 'production');
   });
 
-  await check('Order creation rejects unauthenticated 401, duplicate 409, upstream 503, and tampered/production payloads', async () => {
-    const unauth = await createCashfreeSandboxOrder('9876543210', async () =>
+  await check('Order creation rejects unauthenticated 401, duplicate 409, upstream 503, and tampered/unknown-env payloads', async () => {
+    const unauth = await createCashfreeOrder('9876543210', async () =>
       new Response(JSON.stringify({ success: false, code: 'AUTH_REQUIRED', error: 'Sign in required' }), {
         status: 401,
       })
@@ -100,7 +143,7 @@ async function runTests() {
       assert.equal(unauth.code, 'AUTH_REQUIRED');
     }
 
-    const dup = await createCashfreeSandboxOrder('9876543210', async () =>
+    const dup = await createCashfreeOrder('9876543210', async () =>
       new Response(
         JSON.stringify({ success: false, code: 'LICENSE_ALREADY_OWNED', error: 'Already owned' }),
         { status: 409 }
@@ -112,7 +155,7 @@ async function runTests() {
       assert.equal(dup.code, 'LICENSE_ALREADY_OWNED');
     }
 
-    const fail = await createCashfreeSandboxOrder('9876543210', async () =>
+    const fail = await createCashfreeOrder('9876543210', async () =>
       new Response(JSON.stringify({ success: false, code: 'CASHFREE_NOT_CONFIGURED' }), {
         status: 503,
       })
@@ -120,11 +163,11 @@ async function runTests() {
     assert.equal(fail.ok, false);
     if (!fail.ok) assert.equal(fail.status, 503);
 
-    const wrongEnv = await createCashfreeSandboxOrder('9876543210', async () =>
+    const wrongEnv = await createCashfreeOrder('9876543210', async () =>
       new Response(
         JSON.stringify({
           success: true,
-          order: makeOrder({ environment: 'production' as 'sandbox' }),
+          order: makeOrder({ environment: 'staging' as 'sandbox' }),
         }),
         { status: 201 }
       )
@@ -132,7 +175,7 @@ async function runTests() {
     assert.equal(wrongEnv.ok, false);
     if (!wrongEnv.ok) assert.equal(wrongEnv.code, 'INVALID_ORDER_RESPONSE');
 
-    const wrongAmt = await createCashfreeSandboxOrder('9876543210', async () =>
+    const wrongAmt = await createCashfreeOrder('9876543210', async () =>
       new Response(JSON.stringify({ success: true, order: makeOrder({ amount: 1 }) }), {
         status: 201,
       })
@@ -140,7 +183,7 @@ async function runTests() {
     assert.equal(wrongAmt.ok, false);
     if (!wrongAmt.ok) assert.equal(wrongAmt.code, 'INVALID_ORDER_RESPONSE');
 
-    const missingSession = await createCashfreeSandboxOrder('9876543210', async () =>
+    const missingSession = await createCashfreeOrder('9876543210', async () =>
       new Response(JSON.stringify({ success: true, order: makeOrder({ paymentSessionId: '' }) }), {
         status: 201,
       })
@@ -149,8 +192,9 @@ async function runTests() {
     if (!missingSession.ok) assert.equal(missingSession.code, 'INVALID_ORDER_RESPONSE');
   });
 
-  await check('Verification and status calls enforce sandbox payload validation and handle terminal states', async () => {
+  await check('Verification and status calls enforce payload validation and handle terminal/refund states', async () => {
     const fulfilledOrder = makeOrder({
+      environment: 'production',
       status: 'FULFILLED',
       licenseId: 'lic_1',
       maskedKey: 'ZOYA-••••-••••-TEST',
@@ -177,6 +221,9 @@ async function runTests() {
     );
     assert.equal(statusCheck.ok, true);
     if (statusCheck.ok) {
+      const pendingUi = mapVerifiedOrderToUiState(statusCheck.order);
+      assert.equal(pendingUi.message.toLowerCase().includes('sandbox'), false);
+
       const cancelledUi = mapVerifiedOrderToUiState(statusCheck.order, {
         checkoutClosedWithError: true,
       });
@@ -188,6 +235,8 @@ async function runTests() {
     assert.equal(mapVerifiedOrderToUiState(makeOrder({ status: 'FAILED' })).kind, 'error');
     assert.equal(mapVerifiedOrderToUiState(makeOrder({ status: 'EXPIRED' })).kind, 'error');
     assert.equal(mapVerifiedOrderToUiState(makeOrder({ status: 'AMOUNT_MISMATCH' })).kind, 'error');
+    assert.equal(mapVerifiedOrderToUiState(makeOrder({ status: 'REFUNDED' })).kind, 'error');
+    assert.equal(mapVerifiedOrderToUiState(makeOrder({ status: 'REFUNDED' })).title, 'Payment Refunded');
     assert.equal(
       mapVerifiedOrderToUiState(makeOrder({ status: 'DUPLICATE_PAYMENT' })).kind,
       'already_owned'
@@ -255,7 +304,6 @@ async function runTests() {
     assert.equal(hasValidLifetimeLicenseOwnership(noneSummary), false);
     assert.equal(hasValidLifetimeLicenseOwnership(null), false);
 
-    // fetchAccountLicenseOwnership uses GET /api/account/dashboard with credentials: 'include' and no-store
     let requestedUrl = '';
     let requestedInit: RequestInit | undefined;
     const ownedRes = await fetchAccountLicenseOwnership(async (input, init) => {

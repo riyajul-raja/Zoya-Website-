@@ -762,7 +762,7 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                   </p>
                   <p className="text-xs mt-0.5 break-words">
                     {verifyingPayment
-                      ? 'Confirming your ₹299 Sandbox payment directly with the Zoya server. Please wait.'
+                      ? 'Confirming your ₹299 payment directly with the Zoya server. Please wait.'
                       : paymentReturnState?.message}
                   </p>
                 </div>

@@ -1,5 +1,5 @@
 /**
- * Cloudflare Worker HTTP handlers for Cashfree Sandbox Payment Gateway:
+ * Cloudflare Worker HTTP handlers for Cashfree Payment Gateway ('sandbox' | 'production'):
  * - POST /api/payments/cashfree/orders (verified Google session + CSRF same-origin)
  * - GET  /api/payments/cashfree/orders/:orderId/status (verified Google session + owner check)
  * - POST /api/payments/cashfree/verify (verified Google session + CSRF same-origin + owner check)
@@ -15,9 +15,9 @@ import { WorkerLicenseStorageError } from '../licenses/service';
 import { applyWorkerRateLimitHeaders, checkWorkerRateLimit } from '../rateLimit';
 import type { WorkerRequestContext } from '../types';
 import {
-  createSandboxPaymentOrder,
-  handleCashfreeSandboxWebhook,
-  verifySandboxPaymentOrder,
+  createPaymentOrder,
+  handleCashfreeWebhook,
+  verifyPaymentOrder,
 } from './service';
 
 const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1 MB cap
@@ -119,7 +119,7 @@ export async function handleWorkerPaymentRoutes(
     }
 
     try {
-      const result = await handleCashfreeSandboxWebhook(rawBody, request.headers, paymentDeps);
+      const result = await handleCashfreeWebhook(rawBody, request.headers, paymentDeps);
       return writeJson(headers, result.httpStatus, result.body);
     } catch (err) {
       if (err instanceof WorkerLicenseStorageError) {
@@ -221,12 +221,12 @@ export async function handleWorkerPaymentRoutes(
         );
       }
 
-      const result = await createSandboxPaymentOrder(body, authState.user, paymentDeps);
+      const result = await createPaymentOrder(body, authState.user, paymentDeps);
       if (!result.success) {
         return writeError(
           headers,
           result.status,
-          result.error || 'Failed to create Cashfree sandbox order.',
+          result.error || 'Failed to create Cashfree payment order.',
           result.code || 'ORDER_CREATE_FAILED'
         );
       }
@@ -280,7 +280,7 @@ export async function handleWorkerPaymentRoutes(
             ? body.order_id.trim()
             : '';
 
-      const result = await verifySandboxPaymentOrder(orderId, authState.user, paymentDeps);
+      const result = await verifyPaymentOrder(orderId, authState.user, paymentDeps);
       if (!result.success) {
         return writeError(
           headers,
@@ -324,7 +324,7 @@ export async function handleWorkerPaymentRoutes(
           'INVALID_ORDER_ID'
         );
       }
-      const result = await verifySandboxPaymentOrder(orderId, authState.user, paymentDeps);
+      const result = await verifyPaymentOrder(orderId, authState.user, paymentDeps);
       if (!result.success) {
         return writeError(
           headers,
