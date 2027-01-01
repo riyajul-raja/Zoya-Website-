@@ -19,13 +19,20 @@ import {
   type MappedPaymentUiState,
 } from '../utils/cashfreeCheckout';
 
+export interface ResumePurchaseSignal {
+  nonce: number;
+  customerPhone?: string;
+}
+
 interface LifetimeLicenseCardProps {
   onNavigateLegal?: (route: SiteInfoRouteKey) => void;
   authUser?: AuthenticatedUser | null;
   authLoading?: boolean;
-  onRequireLogin?: (message?: string) => void;
+  onRequireLogin?: (message?: string, options?: { customerPhone?: string }) => void;
   onSessionExpired?: () => void;
   onOpenAccount?: () => void;
+  resumePurchaseSignal?: ResumePurchaseSignal | null;
+  onResumePurchaseHandled?: () => void;
 }
 
 type CheckoutPhase =
@@ -42,10 +49,13 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = ({
   onRequireLogin,
   onSessionExpired,
   onOpenAccount,
+  resumePurchaseSignal = null,
+  onResumePurchaseHandled,
 }) => {
   const sectionRef = useRef<HTMLElement>(null);
   const phoneInputRef = useRef<HTMLInputElement>(null);
   const inFlightRef = useRef(false);
+  const lastHandledResumeNonceRef = useRef<number | null>(null);
   const shouldReduceMotion = useReducedMotion();
 
   const [showPhoneInput, setShowPhoneInput] = useState(false);
@@ -55,6 +65,8 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = ({
   const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
   const [paymentState, setPaymentState] = useState<MappedPaymentUiState | null>(null);
   const [ownershipState, setOwnershipState] = useState<'none' | 'checking' | 'owned'>('none');
+  const [ownershipCheckedForUserId, setOwnershipCheckedForUserId] = useState<string | null>(null);
+  const [resumedNotice, setResumedNotice] = useState(false);
 
   const { scrollYProgress } = useScroll({
     target: sectionRef,
@@ -79,11 +91,14 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = ({
       setPaymentState(null);
       setPhase('idle');
       setOwnershipState('none');
+      setOwnershipCheckedForUserId(null);
+      setResumedNotice(false);
       return;
     }
 
     let cancelled = false;
     setOwnershipState('checking');
+    setOwnershipCheckedForUserId(null);
     setShowPhoneInput(false);
     setPhoneError(null);
 
@@ -92,11 +107,13 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = ({
       if (!result.ok) {
         if (result.status === 401) {
           setOwnershipState('none');
+          setOwnershipCheckedForUserId(null);
           onSessionExpired?.();
           return;
         }
         // Fail open to 'none' in UI only; backend strictly enforces duplicate-purchase prevention on order creation.
         setOwnershipState('none');
+        setOwnershipCheckedForUserId(authUser.id);
         return;
       }
 
@@ -107,9 +124,11 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = ({
         setPhoneError(null);
         setActiveOrderId(null);
         setPaymentState(null);
+        setResumedNotice(false);
       } else {
         setOwnershipState('none');
       }
+      setOwnershipCheckedForUserId(authUser.id);
     });
 
     return () => {
@@ -197,43 +216,13 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = ({
     }
   };
 
-  const handlePaymentClick = async () => {
-    if (inFlightRef.current || phase !== 'idle' || authLoading || ownershipState === 'checking') {
-      return;
-    }
-
-    if (!authUser) {
-      onRequireLogin?.('Please sign in with Google to purchase your Zoya Lifetime License.');
-      return;
-    }
-
-    if (ownershipState === 'owned') {
-      onOpenAccount?.();
-      return;
-    }
-
-    if (paymentState?.kind === 'success' || paymentState?.kind === 'already_owned') {
-      onOpenAccount?.();
-      return;
-    }
-
-    if (!showPhoneInput) {
-      setShowPhoneInput(true);
-      setPhoneError(null);
-      setPaymentState(null);
-      return;
-    }
-
-    const normalizedPhone = normalizeIndianMobileInput(customerPhone);
-    if (!normalizedPhone) {
-      setPhoneError('Enter a valid 10-digit Indian mobile number.');
-      phoneInputRef.current?.focus();
-      return;
-    }
+  const startCheckoutWithPhone = async (normalizedPhone: string) => {
+    if (inFlightRef.current) return;
 
     inFlightRef.current = true;
     setPhoneError(null);
     setPaymentState(null);
+    setResumedNotice(false);
     setPhase('creating_order');
 
     try {
@@ -253,6 +242,7 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = ({
           return;
         }
         if (orderResult.code === 'INVALID_CUSTOMER_PHONE') {
+          setShowPhoneInput(true);
           setPhoneError(orderResult.error);
           phoneInputRef.current?.focus();
           return;
@@ -302,6 +292,86 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = ({
       inFlightRef.current = false;
       setPhase('idle');
     }
+  };
+
+  useEffect(() => {
+    if (!resumePurchaseSignal) return;
+    if (!authUser || authLoading) return;
+    if (ownershipCheckedForUserId !== authUser.id) return;
+    if (lastHandledResumeNonceRef.current === resumePurchaseSignal.nonce) return;
+
+    lastHandledResumeNonceRef.current = resumePurchaseSignal.nonce;
+    onResumePurchaseHandled?.();
+
+    sectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+
+    if (ownershipState === 'owned') {
+      return;
+    }
+
+    const normalizedSavedPhone = resumePurchaseSignal.customerPhone
+      ? normalizeIndianMobileInput(resumePurchaseSignal.customerPhone)
+      : null;
+
+    if (normalizedSavedPhone) {
+      setCustomerPhone(normalizedSavedPhone);
+      setShowPhoneInput(false);
+      void startCheckoutWithPhone(normalizedSavedPhone);
+      return;
+    }
+
+    setShowPhoneInput(true);
+    setPhoneError(null);
+    setPaymentState(null);
+    setResumedNotice(true);
+  }, [
+    resumePurchaseSignal,
+    authUser,
+    authLoading,
+    ownershipCheckedForUserId,
+    ownershipState,
+    onResumePurchaseHandled,
+  ]);
+
+  const handlePaymentClick = async () => {
+    if (inFlightRef.current || phase !== 'idle' || authLoading || ownershipState === 'checking') {
+      return;
+    }
+
+    if (!authUser) {
+      const normalizedDraftPhone = normalizeIndianMobileInput(customerPhone);
+      onRequireLogin?.(
+        'Sign in with Google to purchase your Zoya Lifetime License.',
+        normalizedDraftPhone ? { customerPhone: normalizedDraftPhone } : undefined
+      );
+      return;
+    }
+
+    if (ownershipState === 'owned') {
+      onOpenAccount?.();
+      return;
+    }
+
+    if (paymentState?.kind === 'success' || paymentState?.kind === 'already_owned') {
+      onOpenAccount?.();
+      return;
+    }
+
+    if (!showPhoneInput) {
+      setShowPhoneInput(true);
+      setPhoneError(null);
+      setPaymentState(null);
+      return;
+    }
+
+    const normalizedPhone = normalizeIndianMobileInput(customerPhone);
+    if (!normalizedPhone) {
+      setPhoneError('Enter a valid 10-digit Indian mobile number.');
+      phoneInputRef.current?.focus();
+      return;
+    }
+
+    await startCheckoutWithPhone(normalizedPhone);
   };
 
   const isBusy = phase !== 'idle';
@@ -450,6 +520,11 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = ({
                       >
                         Mobile number (required for secure checkout)
                       </label>
+                      {resumedNotice && (
+                        <p className="mb-1.5 text-xs text-[#4a1942]/80">
+                          Signed in. Enter your 10-digit mobile number to open ₹299 checkout.
+                        </p>
+                      )}
                       <input
                         ref={phoneInputRef}
                         id="cashfree-customer-phone"
@@ -461,6 +536,7 @@ export const LifetimeLicenseCard: React.FC<LifetimeLicenseCardProps> = ({
                         onChange={(e) => {
                           setCustomerPhone(e.target.value);
                           if (phoneError) setPhoneError(null);
+                          if (resumedNotice) setResumedNotice(false);
                         }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter') {

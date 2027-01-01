@@ -7,7 +7,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { Loader2 } from 'lucide-react';
 import { Navbar } from './components/Navbar';
 import { Hero } from './components/Hero';
-import { LifetimeLicenseCard } from './components/LifetimeLicenseCard';
+import { LifetimeLicenseCard, type ResumePurchaseSignal } from './components/LifetimeLicenseCard';
 import { ApkDownload } from './components/ApkDownload';
 import { FeatureGrid } from './components/FeatureGrid';
 import { InstallationGuide } from './components/InstallationGuide';
@@ -50,6 +50,70 @@ function resolveLegalRouteFromPath(pathname: string): SiteInfoRouteKey | null {
   return null;
 }
 
+const PENDING_PURCHASE_STORAGE_KEY = 'zoya_pending_lifetime_purchase';
+const PENDING_PURCHASE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+
+interface PendingPurchaseIntent {
+  intent: 'lifetime_license';
+  createdAt: number;
+  customerPhone?: string;
+}
+
+function savePendingPurchaseIntent(customerPhone?: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const payload: PendingPurchaseIntent = {
+      intent: 'lifetime_license',
+      createdAt: Date.now(),
+      ...(customerPhone ? { customerPhone } : {}),
+    };
+    window.sessionStorage.setItem(PENDING_PURCHASE_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota/privacy restrictions
+  }
+}
+
+function readPendingPurchaseIntent(): PendingPurchaseIntent | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_PURCHASE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingPurchaseIntent> | null;
+    if (
+      !parsed ||
+      parsed.intent !== 'lifetime_license' ||
+      typeof parsed.createdAt !== 'number' ||
+      !Number.isFinite(parsed.createdAt)
+    ) {
+      window.sessionStorage.removeItem(PENDING_PURCHASE_STORAGE_KEY);
+      return null;
+    }
+    const ageMs = Date.now() - parsed.createdAt;
+    if (ageMs < 0 || ageMs > PENDING_PURCHASE_TTL_MS) {
+      window.sessionStorage.removeItem(PENDING_PURCHASE_STORAGE_KEY);
+      return null;
+    }
+    return {
+      intent: 'lifetime_license',
+      createdAt: parsed.createdAt,
+      ...(typeof parsed.customerPhone === 'string' && parsed.customerPhone.trim()
+        ? { customerPhone: parsed.customerPhone.trim() }
+        : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function clearPendingPurchaseIntent(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(PENDING_PURCHASE_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export default function App() {
   const [latestRelease, setLatestRelease] = useState<ReleaseMetadata | null>(null);
   const [loadingRelease, setLoadingRelease] = useState(true);
@@ -62,12 +126,18 @@ export default function App() {
   const [authUser, setAuthUser] = useState<AuthenticatedUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [loginOpen, setLoginOpen] = useState(false);
+  const [loginMessage, setLoginMessage] = useState<string | null>(null);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [resumePurchaseSignal, setResumePurchaseSignal] = useState<ResumePurchaseSignal | null>(
+    null
+  );
   const [activeView, setActiveView] = useState<AppView>(() => {
     if (typeof window === 'undefined') return 'home';
     const legalRoute = resolveLegalRouteFromPath(window.location.pathname);
     if (legalRoute) return legalRoute;
-    if (isAccountPath(window.location.pathname)) return 'account';
+    if (isAccountPath(window.location.pathname)) {
+      return readPendingPurchaseIntent() ? 'home' : 'account';
+    }
     return 'home';
   });
 
@@ -169,6 +239,7 @@ export default function App() {
   const navigateToAccount = useCallback((replaceHistory = false) => {
     setActiveView('account');
     setLoginOpen(false);
+    setLoginMessage(null);
     setLoginError(null);
     if (typeof window !== 'undefined' && !isAccountPath(window.location.pathname)) {
       if (replaceHistory) {
@@ -225,11 +296,21 @@ export default function App() {
     const normalizedAuthError = authErrorParam ? authErrorParam.trim().toLowerCase() : null;
     const isInvalidStateError = normalizedAuthError === 'invalid_state';
 
+    const pendingPurchaseAtLoad = readPendingPurchaseIntent();
     if (authErrorParam && !isInvalidStateError) {
       const mapped = mapAuthErrorCode(authErrorParam);
+      setLoginMessage(
+        pendingPurchaseAtLoad
+          ? 'Sign in with Google to purchase your Zoya Lifetime License.'
+          : null
+      );
       setLoginError(mapped);
       setLoginOpen(true);
       stripAuthErrorParam();
+      if (pendingPurchaseAtLoad) {
+        setActiveView('home');
+        window.history.replaceState({ view: 'home' }, '', '/#pricing');
+      }
     }
 
     const requestedAccountRoute = isAccountPath(window.location.pathname);
@@ -237,20 +318,36 @@ export default function App() {
     verifyUserSession().then((verifiedUser) => {
       if (isCancelled) return;
 
+      const pendingPurchase = readPendingPurchaseIntent();
+
       if (isInvalidStateError) {
         stripAuthErrorParam();
         if (verifiedUser) {
           setAuthUser(verifiedUser);
           setLoginError(null);
+          setLoginMessage(null);
           setLoginOpen(false);
+          if (pendingPurchase) {
+            clearPendingPurchaseIntent();
+            setActiveView('home');
+            window.history.replaceState({ view: 'home' }, '', '/#pricing');
+            setResumePurchaseSignal({
+              nonce: Date.now(),
+              customerPhone: pendingPurchase.customerPhone,
+            });
+            return;
+          }
           navigateToAccount(true);
           return;
         }
 
-        if (requestedAccountRoute) {
+        if (requestedAccountRoute || pendingPurchase) {
           setActiveView('home');
-          window.history.replaceState({ view: 'home' }, '', '/');
+          window.history.replaceState({ view: 'home' }, '', pendingPurchase ? '/#pricing' : '/');
         }
+        setLoginMessage(
+          pendingPurchase ? 'Sign in with Google to purchase your Zoya Lifetime License.' : null
+        );
         setLoginError(mapAuthErrorCode(authErrorParam));
         setLoginOpen(true);
         return;
@@ -258,13 +355,31 @@ export default function App() {
 
       if (requestedAccountRoute) {
         if (verifiedUser) {
+          if (pendingPurchase) {
+            clearPendingPurchaseIntent();
+            setActiveView('home');
+            setLoginOpen(false);
+            setLoginMessage(null);
+            setLoginError(null);
+            window.history.replaceState({ view: 'home' }, '', '/#pricing');
+            setResumePurchaseSignal({
+              nonce: Date.now(),
+              customerPhone: pendingPurchase.customerPhone,
+            });
+            return;
+          }
           setActiveView('account');
         } else {
           // Direct unauthenticated access to /account redirects to homepage and opens Login Card
           setActiveView('home');
-          window.history.replaceState({ view: 'home' }, '', '/');
+          window.history.replaceState({ view: 'home' }, '', pendingPurchase ? '/#pricing' : '/');
+          setLoginMessage(
+            pendingPurchase
+              ? 'Sign in with Google to purchase your Zoya Lifetime License.'
+              : 'Sign in with Google to access your account dashboard.'
+          );
           if (!authErrorParam) {
-            setLoginError('Please sign in with Google to access your Zoya Voice Assistant account dashboard.');
+            setLoginError(null);
           }
           setLoginOpen(true);
         }
@@ -305,7 +420,8 @@ export default function App() {
         } else {
           setActiveView('home');
           window.history.replaceState({ view: 'home' }, '', '/');
-          setLoginError('Please sign in with Google to access your Zoya Voice Assistant account dashboard.');
+          setLoginMessage('Sign in with Google to access your account dashboard.');
+          setLoginError(null);
           setLoginOpen(true);
         }
       } else {
@@ -336,9 +452,26 @@ export default function App() {
 
   const handleAuthSuccess = useCallback(async () => {
     const verified = await verifyUserSession();
-    if (verified) {
-      navigateToAccount(false);
+    if (!verified) return;
+
+    const pendingPurchase = readPendingPurchaseIntent();
+    if (pendingPurchase) {
+      clearPendingPurchaseIntent();
+      setLoginOpen(false);
+      setLoginMessage(null);
+      setLoginError(null);
+      setActiveView('home');
+      if (typeof window !== 'undefined' && window.location.hash !== '#pricing') {
+        window.history.replaceState({ view: 'home' }, '', '/#pricing');
+      }
+      setResumePurchaseSignal({
+        nonce: Date.now(),
+        customerPhone: pendingPurchase.customerPhone,
+      });
+      return;
     }
+
+    navigateToAccount(false);
   }, [verifyUserSession, navigateToAccount]);
 
   const handleSignOut = useCallback(async () => {
@@ -352,7 +485,10 @@ export default function App() {
     } catch {
       // Clear local state even if network hiccups
     } finally {
+      clearPendingPurchaseIntent();
+      setResumePurchaseSignal(null);
       setAuthUser(null);
+      setLoginMessage(null);
       setLoginError(null);
       navigateToHome(true);
     }
@@ -362,6 +498,7 @@ export default function App() {
     setAuthUser(null);
     setActiveView('home');
     window.history.replaceState({ view: 'home' }, '', '/');
+    setLoginMessage(null);
     setLoginError('Your sign-in session has expired. Please sign in with Google again.');
     setLoginOpen(true);
   }, []);
@@ -450,6 +587,9 @@ export default function App() {
           <Navbar
             onOpenAdmin={() => setAdminOpen(true)}
             onOpenLogin={() => {
+              clearPendingPurchaseIntent();
+              setResumePurchaseSignal(null);
+              setLoginMessage(null);
               setLoginError(null);
               setLoginOpen(true);
             }}
@@ -477,12 +617,18 @@ export default function App() {
               onNavigateLegal={(route) => navigateToLegal(route, false)}
               authUser={authUser}
               authLoading={authLoading}
-              onRequireLogin={(message) => {
-                setLoginError(message || 'Please sign in with Google to continue.');
+              onRequireLogin={(message, options) => {
+                savePendingPurchaseIntent(options?.customerPhone);
+                setLoginError(null);
+                setLoginMessage(
+                  message || 'Sign in with Google to purchase your Zoya Lifetime License.'
+                );
                 setLoginOpen(true);
               }}
               onSessionExpired={handleSessionExpired}
               onOpenAccount={() => navigateToAccount(false)}
+              resumePurchaseSignal={resumePurchaseSignal}
+              onResumePurchaseHandled={() => setResumePurchaseSignal(null)}
             />
 
             {/* Section 1 — Simple Setup */}
@@ -533,7 +679,10 @@ export default function App() {
       <LoginModal
         isOpen={loginOpen}
         onClose={() => {
+          clearPendingPurchaseIntent();
+          setResumePurchaseSignal(null);
           setLoginOpen(false);
+          setLoginMessage(null);
           setLoginError(null);
         }}
         onAuthSuccess={handleAuthSuccess}
@@ -542,6 +691,7 @@ export default function App() {
           navigateToPrivacy(false);
         }}
         onOpenTerms={() => setTermsOpen(true)}
+        initialMessage={loginMessage}
         initialError={loginError}
       />
 

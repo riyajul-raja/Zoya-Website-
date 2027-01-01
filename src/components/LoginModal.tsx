@@ -11,6 +11,7 @@ interface LoginModalProps {
   onAuthSuccess: () => Promise<void> | void;
   onOpenPrivacy: () => void;
   onOpenTerms: () => void;
+  initialMessage?: string | null;
   initialError?: string | null;
 }
 
@@ -40,6 +41,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   onAuthSuccess,
   onOpenPrivacy,
   onOpenTerms,
+  initialMessage = null,
   initialError = null,
 }) => {
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -242,7 +244,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
             }
             transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
             onClick={(e) => e.stopPropagation()}
-            className="relative w-full max-w-[420px] max-h-[92dvh] overflow-y-auto rounded-[24px] sm:rounded-[28px] bg-[#110c1b]/94 backdrop-blur-2xl border border-pink-300/20 shadow-[0_28px_90px_-15px_rgba(219,39,119,0.34),0_0_0_1px_rgba(168,85,247,0.14)] text-zinc-100"
+            className="relative w-full max-w-[400px] overflow-hidden rounded-[24px] sm:rounded-[28px] bg-[#110c1b]/94 backdrop-blur-2xl border border-pink-300/20 shadow-[0_28px_90px_-15px_rgba(219,39,119,0.34),0_0_0_1px_rgba(168,85,247,0.14)] text-zinc-100"
           >
             {/* Subtle Pink & Purple Ambient Glow */}
             <div
@@ -265,16 +267,16 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                 if (!isSubmitting) onClose();
               }}
               disabled={isSubmitting}
-              className="absolute top-3.5 right-3.5 sm:top-4 sm:right-4 z-20 p-2 min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-400 hover:text-white hover:bg-white/10 transition-colors focus-visible:outline-pink-400 cursor-pointer disabled:opacity-50"
+              className="absolute top-3 right-3 sm:top-3.5 sm:right-3.5 z-20 p-2 min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-400 hover:text-white hover:bg-white/10 transition-colors focus-visible:outline-pink-400 cursor-pointer disabled:opacity-50"
               aria-label="Close sign-in dialog"
             >
               <X className="w-5 h-5" aria-hidden="true" />
             </button>
 
             {/* Card Body */}
-            <div className="relative z-10 px-5 sm:px-8 pt-8 sm:pt-9 pb-6 sm:pb-7 flex flex-col items-center text-center">
+            <div className="relative z-10 px-5 sm:px-7 pt-6 sm:pt-7 pb-4 sm:pb-5 flex flex-col items-center text-center min-w-0">
               {/* 1. Official Zoya Logo */}
-              <div className="relative mb-3">
+              <div className="relative mb-2.5 sm:mb-3">
                 <div
                   aria-hidden="true"
                   className="absolute -inset-2 rounded-full bg-gradient-to-tr from-pink-500/30 via-fuchsia-500/20 to-purple-500/30 blur-xl"
@@ -284,32 +286,32 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                 </div>
               </div>
 
-              {/* 2. Brand Name */}
-              <span className="text-[11px] sm:text-xs font-semibold uppercase tracking-[0.22em] text-pink-300/90 mb-2">
-                Zoya Voice Assistant
+              {/* 2. Brand Name (only once) */}
+              <span className="text-[11px] sm:text-xs font-semibold uppercase tracking-[0.22em] text-pink-300/90 mb-1.5">
+                ZOYA VOICE ASSISTANT
               </span>
 
               {/* 3. Heading */}
               <h2
                 id="zoyalive-login-heading"
-                className="text-fluid-h3 sm:text-[26px] font-bold tracking-tight text-white text-balance"
+                className="text-xl sm:text-[24px] font-bold tracking-tight text-white text-balance"
               >
-                Welcome to Zoya Voice Assistant
+                Sign in to Continue
               </h2>
 
-              {/* 4. Subtitle */}
+              {/* 4. Description (clean informational copy, never error-styled) */}
               <p
                 id="zoyalive-login-subtitle"
-                className="mt-1.5 text-sm text-zinc-300/90 max-w-[280px]"
+                className="mt-1.5 text-sm text-zinc-300/90 leading-relaxed max-w-[300px]"
               >
-                Your personal Zoya AI account.
+                {initialMessage || 'Your personal Zoya AI account.'}
               </p>
 
-              {/* Error Banner */}
+              {/* Auth Failure Banner (strictly for real OAuth cancellation/errors only) */}
               {errorMessage && (
                 <div
                   role="alert"
-                  className="mt-5 w-full rounded-2xl bg-rose-500/12 border border-rose-400/30 px-4 py-3 text-left flex items-start gap-2.5 text-xs text-rose-200 leading-relaxed"
+                  className="mt-4 w-full rounded-2xl bg-rose-500/12 border border-rose-400/30 px-3.5 py-2.5 text-left flex items-start gap-2.5 text-xs text-rose-200 leading-relaxed"
                 >
                   <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
                   <span>{errorMessage}</span>
@@ -317,12 +319,12 @@ export const LoginModal: React.FC<LoginModalProps> = ({
               )}
 
               {/* 5. Main Google OAuth Button */}
-              <div className="mt-7 w-full">
+              <div className="mt-5 sm:mt-6 w-full">
                 <button
                   type="button"
                   onClick={handleContinueWithGoogle}
                   disabled={isSubmitting}
-                  className="group relative w-full min-h-[50px] px-5 py-3 rounded-2xl bg-white hover:bg-zinc-50 active:scale-[0.99] text-zinc-900 font-semibold text-sm sm:text-[15px] shadow-[0_10px_30px_-8px_rgba(255,255,255,0.28)] hover:shadow-[0_14px_36px_-8px_rgba(244,114,182,0.35)] border border-white/80 flex items-center justify-center gap-3 transition-all duration-200 cursor-pointer disabled:opacity-75 disabled:cursor-wait focus-visible:outline-pink-400"
+                  className="group relative w-full min-h-[48px] sm:min-h-[50px] px-5 py-2.5 sm:py-3 rounded-2xl bg-white hover:bg-zinc-50 active:scale-[0.99] text-zinc-900 font-semibold text-sm sm:text-[15px] shadow-[0_10px_30px_-8px_rgba(255,255,255,0.28)] hover:shadow-[0_14px_36px_-8px_rgba(244,114,182,0.35)] border border-white/80 flex items-center justify-center gap-3 transition-all duration-200 cursor-pointer disabled:opacity-75 disabled:cursor-wait focus-visible:outline-pink-400"
                 >
                   {isSubmitting ? (
                     <>
@@ -339,13 +341,13 @@ export const LoginModal: React.FC<LoginModalProps> = ({
               </div>
 
               {/* 6. Security Message */}
-              <p className="mt-4 inline-flex items-center justify-center gap-1.5 text-xs text-zinc-400">
+              <p className="mt-3.5 inline-flex items-center justify-center gap-1.5 text-xs text-zinc-400">
                 <ShieldCheck className="w-3.5 h-3.5 text-pink-400 shrink-0" aria-hidden="true" />
                 <span>Secure sign-in with your Google account.</span>
               </p>
 
               {/* 7. Footer Links */}
-              <div className="mt-6 pt-4 w-full border-t border-white/10 flex items-center justify-center gap-2 text-xs text-zinc-400">
+              <div className="mt-4 sm:mt-5 pt-3 w-full border-t border-white/10 flex items-center justify-center gap-2 text-xs text-zinc-400">
                 <button
                   type="button"
                   onClick={onOpenPrivacy}
